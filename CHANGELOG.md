@@ -26,7 +26,22 @@ Compared: the 0.4.1 suite, unchanged in what it asserts, under the default set, 
 `read,write,fits,xisf`, and under `read,fits,xisf,checksum`, the exhaustive
 `tests/normalization.rs` included, which also runs with no feature at all.
 
+**Reported keywords move for three shapes of commentary,** listed under Changed. No sample, no
+geometry, no decline and no error class moves with them, except that a FITS header whose
+`COMMENT`, `HISTORY` or blank-named record held `= ` followed by text no value parser accepts
+was `Malformed` and is read. `tests/commentary.rs` holds one hand-built fixture per rule.
+
 ### Changed
+
+- **A FITS record named `COMMENT`, `HISTORY` or blank is commentary whatever follows the name**
+  (FITS 4.0 §4.4.2.4). `COMMENT = 'x' / y` was a keyword with the value `x` and the comment `y`.
+  It is `ValueKind::Commentary` with an empty value and the text `= 'x' / y`: bytes 9 to 80,
+  trimmed at the end.
+- **An XISF `COMMENT` or `HISTORY` keyword with an empty value is `ValueKind::Commentary`,** and
+  so is a keyword with an empty `name` and an empty value. Each was `ValueKind::Other`. The
+  value stays empty and the text stays in `comment`, the empty text when the element has no
+  such attribute. An empty value is a `value` attribute that is absent, empty or ASCII blanks
+  only. `value="''"` is the null string and stays a valued keyword.
 
 - **The reading API sits behind a `read` feature, on by default.** `Reader`, `Chunk`, `Chunks`,
   `DecodeOptions`, `EqualLengthSubblocks`, `Source`, `Sequential`, `Seekable` and `Image` exist

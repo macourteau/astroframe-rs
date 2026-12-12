@@ -2,7 +2,7 @@
 //!
 //! A keyword is a name, a value text, a comment and a value kind, and it is the same keyword
 //! whether a FITS card or an XISF `FITSKeyword` element carried it. What decides that is here:
-//! how the three texts are packed, how a `HIERARCH` name folds,
+//! which names are commentary, how the three texts are packed, how a `HIERARCH` name folds,
 //! what a quoted value holds, and what a value text lexes to (FITS 4.0 §4.2). A decoder calls
 //! these to report a keyword; anything that has to know what a decoder will report calls the
 //! same functions, which is the only way the two answers stay one answer.
@@ -13,6 +13,16 @@
 use std::borrow::Cow;
 
 use crate::metadata::{Keyword, KeywordOrigin, KeywordSet, ValueKind};
+
+/// Whether a keyword name is one of the three FITS 4.0 §4.4.2.4 gives to commentary:
+/// `COMMENT`, `HISTORY`, and the blank name.
+///
+/// The name arrives trimmed, as both containers report it, so the blank name is the empty
+/// string. One predicate for both containers: a commentary keyword has to be the same thing
+/// read from a card and read from a `FITSKeyword` element.
+pub(crate) fn is_commentary_name(name: &str) -> bool {
+    matches!(name, "COMMENT" | "HISTORY" | "")
+}
 
 impl Keyword {
     /// Pack the three texts into one allocation.
@@ -254,6 +264,19 @@ pub(crate) fn unquote(text: &str) -> Option<Cow<'_, str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_commentary_names_are_comment_history_and_blank() {
+        for name in ["COMMENT", "HISTORY", ""] {
+            assert!(is_commentary_name(name), "{name:?}");
+        }
+        // Exact, like every other keyword lookup: no case fold, no padding, no prefix.
+        for name in [
+            "comment", "History", "COMMENTS", " ", "CONTINUE", "HIERARCH", "END",
+        ] {
+            assert!(!is_commentary_name(name), "{name:?}");
+        }
+    }
 
     #[test]
     fn lex_integer_accepts_the_conforming_forms_only() {

@@ -14,7 +14,7 @@
 //! [`fold_cards`].
 
 use crate::error::{Error, Result};
-use crate::keyword_text::collapse_whitespace;
+use crate::keyword_text::{collapse_whitespace, is_commentary_name};
 use crate::metadata::{Keyword, KeywordOrigin, ValueKind};
 
 /// Where a card-level fault was found: the card's ordinal in the header region, counted from
@@ -189,7 +189,11 @@ pub(crate) fn fold_cards(
         // `Keyword::new` then copies again into its packed buffer.
         let name = String::from_utf8_lossy(trimmed_name);
 
-        if field(card, NAME, NAME + 2) == b"= " {
+        // §4.4.2.4 gives `COMMENT`, `HISTORY` and the blank name to commentary, and a
+        // commentary record has no value whatever follows the name: under those three names
+        // `= ` in bytes 9 and 10 is the start of the text. So the name is asked first, and
+        // the value indicator only of a name that can carry a value.
+        if !is_commentary_name(&name) && field(card, NAME, NAME + 2) == b"= " {
             let (value, comment, kind) = parse_value(field(card, NAME + 2, CARD), at)?;
             push(&mut out, &mut chain, &name, value, comment, kind, origin);
         } else {

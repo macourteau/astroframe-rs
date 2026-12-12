@@ -41,9 +41,12 @@ pub enum ValueKind {
     /// A value field that is not a character string — §4.2.2's logical through §4.2.6's
     /// complex floating value, and the undefined value of a blank field.
     Other,
-    /// The card carries no value field at all: a commentary card (`COMMENT`, `HISTORY`, a
-    /// blank keyword name), or any card whose bytes 9 and 10 are not the value indicator.
-    /// The card's text is reported as the [comment](Keyword::comment).
+    /// The keyword carries no value field at all. In a FITS header that is a record under a
+    /// commentary name (`COMMENT`, `HISTORY`, the blank name; §4.4.2.4) whatever follows the
+    /// name, and any other card whose bytes 9 and 10 are not the value indicator. In an XISF
+    /// header it is a `FITSKeyword` element under one of those three names whose `value`
+    /// attribute is absent, empty or blanks; `value="''"` is the null string and a value.
+    /// The text is reported as the [comment](Keyword::comment).
     Commentary,
 }
 

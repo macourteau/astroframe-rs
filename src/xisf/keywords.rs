@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 
 use crate::error::{Error, Result};
-use crate::keyword_text::{hierarch, quoted_content, unquote, unquoted_shape};
+use crate::keyword_text::{hierarch, is_commentary_name, quoted_content, unquote, unquoted_shape};
 use crate::limits::Limits;
 use crate::metadata::{Keyword, KeywordOrigin, ValueKind};
 use crate::xisf::cache::{Cache, memoized};
@@ -322,6 +322,21 @@ pub(super) fn fold_records<'a>(
         // Looked up **before** the unquoting below, which is the allocation being avoided: it
         // copies the value text, and copying it 49 000 times is the gigabyte.
         let keyword = memoized(&mut cache.keywords, record.node, referenced, || {
+            // A `COMMENT` or `HISTORY` element, or one with an empty name, that carries an
+            // empty value is commentary, with `comment` as its text: what FITS 4.0 §4.4.2.4
+            // makes of a record under those names, so the keyword is the same keyword read
+            // from either container. "Empty" is one test: the attribute is absent, empty, or
+            // ASCII blanks only. `value="''"` is the null string, which is a value, and stays
+            // a valued keyword here as under every other name.
+            if is_commentary_name(record.name) && record.value.trim_ascii().is_empty() {
+                return Keyword::new(
+                    record.name,
+                    "",
+                    Some(record.comment),
+                    record.origin,
+                    ValueKind::Commentary,
+                );
+            }
             let (name, value_text) = hierarch(record.name, record.value);
             // XISF stores FITS keywords with their FITS quoting intact — the specification's
             // own example is `value="'2012-03-15T02:55:15'"` — so the unquoting rule applies
