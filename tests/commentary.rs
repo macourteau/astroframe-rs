@@ -249,6 +249,20 @@ mod xisf {
         }
     }
 
+    /// A blank is the space, the character FITS pads a field with. A tab written as a
+    /// character reference is a value of one character, and the keyword stays valued.
+    #[test]
+    fn an_xisf_value_holding_other_white_space_is_not_empty() {
+        let header = header_with(r#"<FITSKeyword name="COMMENT" value="&#9;" comment="text"/>"#);
+        let got = added(&header, &[]);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].0.as_str(), got[0].2.as_deref()),
+            ("COMMENT", Some("text"))
+        );
+        assert_ne!(got[0].3, ValueKind::Commentary);
+    }
+
     /// The rule is about three names. An empty value under any other name is not commentary.
     #[test]
     fn an_xisf_empty_value_under_any_other_name_is_not_commentary() {

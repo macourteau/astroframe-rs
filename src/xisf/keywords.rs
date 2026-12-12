@@ -326,9 +326,10 @@ pub(super) fn fold_records<'a>(
             // empty value is commentary, with `comment` as its text: what FITS 4.0 §4.4.2.4
             // makes of a record under those names, so the keyword is the same keyword read
             // from either container. "Empty" is one test: the attribute is absent, empty, or
-            // ASCII blanks only. `value="''"` is the null string, which is a value, and stays
-            // a valued keyword here as under every other name.
-            if is_commentary_name(record.name) && record.value.trim_ascii().is_empty() {
+            // ASCII blanks only, the blank being the space FITS pads a field with and no other
+            // white space. `value="''"` is the null string, which is a value, and stays a
+            // valued keyword here as under every other name.
+            if is_commentary_name(record.name) && record.value.bytes().all(|b| b == b' ') {
                 return Keyword::new(
                     record.name,
                     "",
