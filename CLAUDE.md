@@ -151,6 +151,14 @@ ASTROFRAME_CORPUS=/path/to/corpus cargo test --release -- --ignored
 # frame. This is the other half of that contract: it sweeps every example over a spread of
 # corpus frames and grades the exit status. Unset variable, and it skips and exits 0.
 ASTROFRAME_CORPUS=/path/to/corpus tools/run-examples.sh
+
+# The cross-revision half of "decoded output does not move". It writes one line per image
+# position, with a digest of the native and the normalized samples, the granularity, and the
+# class of anything refused; an XISF file is walked under each `EqualLengthSubblocks` reading.
+# Run it at the released tag and at the candidate and `diff` the two files. In a checkout that
+# predates the `read` feature, delete the `#![cfg(feature = "read")]` line from the copy.
+ASTROFRAME_CORPUS=/path/to/corpus ASTROFRAME_DIGESTS=/path/to/this-revision.txt \
+  cargo test --release --locked --test corpus_digests -- --ignored --nocapture
 ```
 
 No CI lane may set that variable — the `build-test` job fails if it is set. The corpus carries
