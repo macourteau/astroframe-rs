@@ -152,13 +152,27 @@ ASTROFRAME_CORPUS=/path/to/corpus cargo test --release -- --ignored
 # corpus frames and grades the exit status. Unset variable, and it skips and exits 0.
 ASTROFRAME_CORPUS=/path/to/corpus tools/run-examples.sh
 
-# The cross-revision half of "decoded output does not move". It writes one line per image
-# position, with a digest of the native and the normalized samples, the granularity, and the
-# class of anything refused; an XISF file is walked under each `EqualLengthSubblocks` reading.
-# Run it at the released tag and at the candidate and `diff` the two files. In a checkout that
-# predates the `read` feature, delete the `#![cfg(feature = "read")]` line from the copy.
-ASTROFRAME_CORPUS=/path/to/corpus ASTROFRAME_DIGESTS=/path/to/this-revision.txt \
+# The cross-revision half of "decoded output does not move". With `ASTROFRAME_DIGESTS` naming
+# a file, `tests/corpus_digests.rs` writes one line per image position: a digest of the native
+# and of the normalized samples, the granularity, and the class of anything refused. An XISF
+# file is walked under each `EqualLengthSubblocks` reading. With that variable unset the test
+# skips and says so, which is why the sweep above stays green on the corpus variable alone.
+ASTROFRAME_CORPUS=/path/to/corpus ASTROFRAME_DIGESTS=/path/to/candidate.txt \
   cargo test --release --locked --test corpus_digests -- --ignored --nocapture
+
+# The same test at the released tag, in a worktree beside the checkout. The file uses the
+# reading API alone, so it compiles there; `sed` drops its `read` gate, because a release
+# that has no such feature would compile the file to nothing and report a pass.
+git worktree add --detach ../astroframe-released v0.4.1
+sed '/^#!\[cfg(feature = "read")\]$/d' tests/corpus_digests.rs \
+  > ../astroframe-released/tests/corpus_digests.rs
+(cd ../astroframe-released && \
+  ASTROFRAME_CORPUS=/path/to/corpus ASTROFRAME_DIGESTS=/path/to/released.txt \
+  cargo test --release --locked --test corpus_digests -- --ignored --nocapture)
+
+# An empty diff is the statement the changelog entry makes. `--nocapture` prints the file and
+# line counts, which is what tells a run that wrote from one that skipped.
+diff /path/to/released.txt /path/to/candidate.txt
 ```
 
 No CI lane may set that variable — the `build-test` job fails if it is set. The corpus carries

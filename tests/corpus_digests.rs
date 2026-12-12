@@ -24,8 +24,10 @@
 //! message is not a moved bit.
 //!
 //! Like `tests/corpus.rs`, this skips when `ASTROFRAME_CORPUS` is unset and no CI lane may
-//! set it. The digest file names corpus paths, so it stays on the machine that holds the
-//! corpus.
+//! set it. It also skips when `ASTROFRAME_DIGESTS` is unset, and says so: the corpus tier's
+//! own command, `cargo test --release -- --ignored`, runs every ignored test with the corpus
+//! variable alone, and this one has nothing to assert without a file to write. The digest
+//! file names corpus paths, so it stays on the machine that holds the corpus.
 
 // The reading API exists under `read`; without it this file compiles to nothing.
 #![cfg(feature = "read")]
@@ -244,11 +246,16 @@ fn write_the_corpus_digests() {
         "ASTROFRAME_CORPUS is not a directory: {}",
         root.display()
     );
-    // A corpus with nowhere to write is a run that would decode everything and keep nothing,
-    // so it fails here instead of reporting a pass.
-    let target = std::env::var_os("ASTROFRAME_DIGESTS")
-        .map(PathBuf::from)
-        .expect("set ASTROFRAME_DIGESTS to the file the digests are written to");
+    // Asked before anything is decoded: a corpus with nowhere to write would be decoded whole
+    // and kept nowhere. The skip is printed because it reports `ok` like a run that wrote.
+    let Some(target) = std::env::var_os("ASTROFRAME_DIGESTS").map(PathBuf::from) else {
+        println!("ASTROFRAME_DIGESTS is unset: skipped, no digest file was written");
+        return;
+    };
+    // Created before the walk, so a target that cannot be written fails in a moment and not
+    // after the corpus has been decoded.
+    let mut file = std::fs::File::create(&target)
+        .unwrap_or_else(|e| panic!("cannot write the digests to {}: {e}", target.display()));
 
     let files = frames_under(&root);
     assert!(!files.is_empty(), "no frame under {}", root.display());
@@ -285,7 +292,8 @@ fn write_the_corpus_digests() {
     let unreadable = lines.iter().filter(|l| l.ends_with("error=Io")).count();
     let mut text = lines.join("\n");
     text.push('\n');
-    std::fs::write(&target, text).expect("write the digest file");
+    std::io::Write::write_all(&mut file, text.as_bytes())
+        .unwrap_or_else(|e| panic!("cannot write the digests to {}: {e}", target.display()));
     println!(
         "{} files, {} lines, written to {}",
         files.len(),
