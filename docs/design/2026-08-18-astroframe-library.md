@@ -18,8 +18,9 @@ That shared decode step is the subject of this document.
 `astroframe` is a Rust library that reads a FITS or XISF frame and produces two
 things: the header metadata a tool needs (geometry, exposure, gain, pixel scale,
 pointing, timestamps) and the pixels themselves — either in the file's own sample
-type, or normalized to `f32` in `[0,1]`, row-major and channel-planar. It is
-decode-only: nothing in it writes a frame.
+type, or normalized to `f32` in `[0,1]`, row-major and channel-planar. This document
+specifies that decoding and nothing else: writing a frame is specified in
+[the write design](2026-12-12-astroframe-write.md).
 
 **It is a separate library so that several projects can share it.** That is the
 reason, and it is the whole reason: decoding FITS and XISF is work every
@@ -46,6 +47,9 @@ is normative, rather than here, where a paraphrase can drift. What this document
 its length on is the residue: the conventions the specifications are silent about, the
 divergences taken deliberately, the API, the memory and safety mechanisms, and the
 tests that make all of it checkable.
+
+Writing is scoped by the same rule in [the write design](2026-12-12-astroframe-write.md),
+§ How this document is scoped.
 
 Local copies: FITS Standard 4.0 is public
 (<https://fits.gsfc.nasa.gov/fits_standard.html>); the XISF specification is converted
@@ -231,6 +235,14 @@ equals `+0.0 - lo` for every `lo`; and step 3 ends by normalizing any zero resul
 `+0.0`. Both spellings are kept because the unscaled path is a genuine identity and
 writing it as an arithmetic no-op invites someone to "simplify" the *scaled* path to
 match — not because a test could tell them apart.
+
+**Step 1 is one function.** `src/normalize.rs` holds it as a crate-private function, with
+no public item, and `Normalizer::normalize` calls it. It is the only definition of a
+sample's physical value in the crate: the built-in sample converters of
+[the write design](2026-12-12-astroframe-write.md) call the same function and restate
+nothing. For that design's `Conversion::map`, the sealed half of `Sample` carries the
+type's `SampleFormat` and the projection of a typed run back to a `SampleSlice`, and
+`Sample` is `'static` (§ Module layout there). None of that is arithmetic.
 
 **Why the required form falls out.** For an unsigned integer image at its default
 representable range, `lo = 0` and `hi = 2ⁿ − 1`, so step 2 becomes `physical as f32`
@@ -453,6 +465,12 @@ outside the `[0,1]` such a contract claims. Constraining both is what closes tha
 Three tiers, in order of how much a caller wants. "Tier" is about how much of the file
 a caller asks for; it is unrelated to the two *layers* above, which are about what the
 bytes have been turned into.
+
+Everything in this section that reads a file exists under the `read` cargo feature. The
+header and metadata types, the errors, `Limits` and the normalization primitive exist in
+every configuration, and so does `PropertyType::as_str`, which gives a property type its
+§8.4.4 name. The write surface is listed in [the write design](2026-12-12-astroframe-write.md),
+§ The API.
 
 ```
   constructors:  Reader::open(path)        ·  options.open(path)
@@ -947,6 +965,12 @@ samples for all channels, so the decoder never has to hold more of the *input*. 
 is one row-sized staging buffer, not an image-sized one: a chunk is a contiguous run of a
 single channel, so interleaved input is transposed a row at a time to produce one.
 
+**The chunk order of `Normal` storage is a contract.** For `Normal` storage with several
+channels, chunks arrive row-major across channels: each channel's part of row 0 in channel
+order, then each channel's part of row 1. A chunk never spans rows. A consumer that puts
+the rows back together as they arrive holds one row, and `FeedOrder::RowInterleaved` of
+[the write design](2026-12-12-astroframe-write.md) relies on it.
+
 **An uncompressed subblock streams on every codec, and holds nothing.** §10.6.1's
 uncompressed subblock is read straight from the source into the row being assembled, through
 the same cursor a compressed subblock's codec reads through, so on `zlib` and `zstd` it keeps
@@ -1078,6 +1102,9 @@ implementations:
 `Reader::seekable(Cursor::new(bytes))`; no separate constructor exists, because a `Cursor`
 already is a seekable source and a third entry point would only be an alias. FITS never
 needs `Seek` in either mode.
+
+The same split on the output side is [the write design](2026-12-12-astroframe-write.md)'s
+§ Sinks: `Write` versus `Write + Seek`.
 
 ### Format support matrix
 
@@ -2068,7 +2095,7 @@ section, not a local substitution in `Cargo.toml`.
 | Crate | Licence | Role | Feature |
 | --- | --- | --- | --- |
 | `quick-xml` | MIT | XISF XML header, pull-parsed. Chosen partly for what it does *not* do: it skips DTDs rather than processing them, and resolves only the five predefined entities, non-recursively | `xisf` |
-| `lz4_flex` | MIT | LZ4 block decompression. `default-features = false` with `std`, `safe-decode`, `checked-decode`. `std` must be listed explicitly — it is what pulls `alloc`, without which the allocating decompress entry points do not exist. Dropping the default set sheds the `frame` feature and its hash dependency, which serve LZ4's framed format; XISF stores bare blocks | `xisf` |
+| `lz4_flex` | MIT | LZ4 block decompression. `default-features = false` with `std`, `safe-decode`, `checked-decode`. `std` must be listed explicitly — it is what pulls `alloc`, without which the allocating decompress entry points do not exist. Dropping the default set sheds the `frame` feature and its hash dependency, which serve LZ4's framed format; XISF stores bare blocks. The `write` feature adds `safe-encode`, the block compressor, as `lz4_flex?/safe-encode`: a weak dependency feature, so `write` alone does not bring the crate in | `xisf` |
 | `flate2` | MIT/Apache-2.0 | zlib. Its default `rust_backend` (`miniz_oxide`) is required, not incidental — the alternative backends are C, which the pure-Rust rule above rules out | `xisf` |
 | `ruzstd` | MIT | `zstd` decompression, decode-only and pure Rust. `default-features = false` plus `std`: its default set enables `hash`, which pulls `twox-hash` — the very dependency the `lz4_flex` line sheds. Its `dict_builder` feature is also left off; that module is the one place in the whole graph that does floating-point arithmetic. It sets this crate's MSRV | `xisf` |
 | `base64` | MIT/Apache-2.0 | `embedded` blocks in Base64. `default-features = false` and `std`, which keeps its hand-written SIMD path out of the build: this crate does not put SIMD `unsafe` on an attacker-reachable decode path to save microseconds. Confirm the exact feature name against the pinned manifest. The Base16 alternative needs no dependency at all | `xisf` |
@@ -2113,8 +2140,11 @@ Versions are pinned in `Cargo.toml`, not here. No C dependency anywhere — that
 deliberate; a cfitsio binding was rejected partly because it lists Windows MSVC as
 unsupported.
 
-**Crate layout: one crate, per-format cargo features** (`fits`, `xisf`, both on by
-default; `checksum` on by default). Not `astroframe-fits` + `astroframe-xisf` behind a
+**Crate layout: one crate, five cargo features, all on by default.** `read` and `write`
+name the directions, `fits` and `xisf` the formats, and `checksum` the XISF block
+verification. A direction gates its public items; a format gates none and is a run-time
+answer, `Unsupported` ([the write design](2026-12-12-astroframe-write.md), § Features and
+packaging, owns the table). Not `astroframe-fits` + `astroframe-xisf` behind a
 facade. The decisive argument is invariant I1 itself: the normalization primitive
 must be *the same code* for both formats. A split puts it in a third crate that the two
 format crates depend on by version range, which admits a build where the two are compiled
@@ -2156,7 +2186,9 @@ rustup's shim loses and the check silently runs on the wrong compiler. That fail
 
 There is no migration story and no deployment: this is a library, starting at `0.1`. Its
 build-time configuration surface is its cargo features, which means the features *are* the
-untested configuration unless CI builds their powerset; its runtime one is `Limits`
+untested configuration unless CI builds their powerset: 32 combinations of the five
+features, none pruned, from a loop generated over the feature list
+(`tools/feature-powerset.sh`) so the count cannot drift from the list. Its runtime one is `Limits`
 (§ The caps), covered by the *Every cap has a test that trips it* criterion and by the fuzz
 targets, which run tightened.
 
@@ -2180,7 +2212,7 @@ stage carries grep-shaped checks, and few libraries this size fuzz.
 | Lane | Runs | Contents |
 | --- | --- | --- |
 | `build-test` | every push | `cargo fmt --check`, `cargo clippy -D warnings`, rustdoc with `-D warnings`, and `cargo test` — the exhaustive normalization tests, the full adversarial suite, the allocation half of the peak-memory criterion, and the committed fuzz corpus replayed on stable. Then `cargo package`, which catches an `exclude` that drops a file the build needs |
-| `build` | every push | The feature powerset, and the examples compiled with `-D warnings` |
+| `build` | every push | The feature powerset: all 32 combinations, from the generated loop, each linted with `--all-targets`, so the examples are compiled with `-D warnings` in every configuration that has them. Then what the powerset compiles and never runs: the tests without `checksum`, without `read`, and without a format; rustdoc with each direction off; the `lz4_flex` encoder feature following `write` in a tree without dev edges; and a binary built for every declared example |
 | `msrv` | every push | `cargo check` on the floor the manifest declares, read *from* the manifest so the two cannot disagree |
 | `targets` | every push | The exhaustive numeric tests on **32-bit** (`i686`, exercising the `usize` narrowing) and on `wasm32` (the NaN carve-out). Without it the bit-exactness guarantee is only ever proved on whichever architecture CI happens to run |
 | `greps` | every push | The grep-shaped criteria over tracked files — banned constructs, fixture coordinates, machine-local paths, derived names, no committed frame, no redistributed specification, and a `use` of any format module inside `src/normalize.rs`, without which invariant I1's "mechanical enforcement" is enforcement by review |
@@ -2226,6 +2258,8 @@ mine, not behavior to inherit — its adversarial corpus is ported wholesale whi
 *decisions* are re-taken here. Each row below is a choice, and every one of them changes an
 observable outcome. Any behavioral difference not listed is still deliberate until this
 table or § Alternatives says otherwise; the list is the known set, not a closed one.
+What a writer does differently from the specifications is
+[the write design](2026-12-12-astroframe-write.md)'s § Deliberate departures from the specifications.
 
 | Prior art does | `astroframe` does | Why |
 | --- | --- | --- |
@@ -2250,7 +2284,8 @@ table or § Alternatives says otherwise; the list is the known set, not a closed
 
 Each row is an approach that was seriously considered and rejected. They are recorded so
 they are not re-litigated, and because several of them are the *obvious* answer — a future
-reader who does not find the argument here will reach for them again.
+reader who does not find the argument here will reach for them again. The alternatives
+weighed for writing are in [the write design](2026-12-12-astroframe-write.md), § Alternatives.
 
 | Alternative | Why it was rejected |
 | --- | --- |
@@ -2686,7 +2721,8 @@ Most criteria check that a particular behavior is right. These five are differen
 properties the design promises to hold **everywhere**, so a single counter-example anywhere
 in the crate falsifies them. Each maps to named tests, and the implementation materializes
 that mapping as a coverage map at `tests/COVERAGE.md`. Criteria not listed here are ordinary
-behavioral checks and are not owned by an invariant.
+behavioral checks and are not owned by an invariant. The invariants of writing are
+[the write design](2026-12-12-astroframe-write.md)'s § Invariants.
 
 | Invariant | Criteria that check it |
 | --- | --- |
@@ -2705,11 +2741,12 @@ here are the implementer's.
 
 ### Module layout
 
-The file layout is the implementer's, with three exceptions that carry decisions:
+The file layout is the implementer's, with these exceptions that carry decisions:
 
 | Path | Why it is named here |
 | --- | --- |
 | `src/normalize.rs` | **Layer 2 lives alone.** It holds the three-step primitive and the range type, and contains no `use` of any format module. That import ban is the mechanical enforcement of invariant I1: a format cannot grow its own arithmetic without the dependency edge becoming visible in review. It is also the file the exhaustive tests target, which is why it must not depend on I/O |
+| `src/keyword_text.rs`, `src/xisf/scalars.rs` | **The FITS value lexers and the XISF scalar grammars of §8.3 are shared with the writer.** It calls them to decide agreement and validity, and never to format: whether a keyword's text states what the image states, and whether a property's text is a serialization of its type, must be the answer the reader gives when it reads the file back. So they sit outside the `read` gate, and no formatter sits beside them ([the write design](2026-12-12-astroframe-write.md), § Module layout) |
 | `docs/intentional-patterns.md` | Why the normalization line looks the way it does. Written **before** the first review, not after — its whole purpose is to be found by the next person who wants to simplify that line |
 | `tests/COVERAGE.md` | The invariant-to-test map required by § Invariants |
 
@@ -2781,6 +2818,15 @@ give access to them transparently, as if the original data were stored in the FI
 Keyword *names* are trimmed of the space-filling FITS mandates. `HISTORY` and `COMMENT`
 carry an empty `value` by specification and their text lives in `comment`.
 
+**Commentary is the same keyword in both containers.** FITS 4.0 §4.4.2.4 gives three names
+to commentary: `COMMENT`, `HISTORY` and the blank name. Three reporting rules follow, and
+each reports `ValueKind::Commentary` with an empty value. A FITS record under one of the
+three names is commentary whatever follows the name. An XISF `COMMENT` or `HISTORY`
+keyword with an empty value is commentary. So is an XISF keyword with an empty `name` and
+an empty `value`, the form a blank-named record takes there. § FITS decisions and § XISF
+decisions hold the rows. [The write design](2026-12-12-astroframe-write.md), § Operations →
+Release, gives the text each reports and the one test for an empty value.
+
 **Geometry lives in struct fields, never in keyword lookup.** A consumer must not read
 `NAXIS1` to learn the width, because an XISF frame need not carry that keyword at all. The
 structural cards themselves remain in `keywords()`, because they are keywords like any others
@@ -2813,6 +2859,7 @@ FITS decision* criterion.
 | **`BLANK` is reported and no sample is substituted** | Deliberately *not* symmetric with NaN preservation: a NaN survives normalization intact, whereas a `BLANK` integer normalizes to an ordinary value and — at `UInt32`/`UInt64` widths where the map is lossy — cannot be recovered from the normalized output. A consumer needing blank masking reads the keyword and applies it against native samples, the only place the information is still exact |
 | **`CHECKSUM`/`DATASUM` are reported and not verified** | Unlike XISF's block checksums, FITS makes these advisory rather than mandatory-when-present |
 | **`CONTINUE` and `HIERARCH` are the one folding exception, and both are folded.** §4.2.1.2's two edge cases are honoured rather than smoothed over: a value ending in `&` that is *not* immediately followed by a conforming `CONTINUE` record keeps the `&` as a literal final character, and an orphaned `CONTINUE` record is interpreted as commentary text | Neither fabricates a name: a `CONTINUE` chain carries its name on the first card and `&`-terminates each continued value, so only the *value* is assembled, and leaving it literal returns a value truncated at the card boundary ending in `&`; a `HIERARCH` card carries its full multi-word name in the card itself, so folding yields `ESO DET EXP` where *not* folding gives every such card the name `HIERARCH` and collides them all. FITS 4.0 §4.2.1.2 makes `CONTINUE` standard and defines both edge cases, which are reachable on real files; `HIERARCH` appears nowhere in FITS 4.0, so it is an ESO convention and the collision argument for folding it is this design's own. Public BSD-3-Clause FITS libraries fold both, so **on conforming input** this is not a regression against established practice. Their fold is typically unconditional — a character is stripped from the previous value without checking that the value ends in `&`, and an orphaned `CONTINUE` is not treated as commentary — so on non-conforming input this design is stricter and correct where they are not |
+| **A record named `COMMENT`, `HISTORY` or blank is commentary whatever follows the name**, `= ` in bytes 9 and 10 included. It has an empty value, and its text is bytes 9 to 80 trimmed at the end, so `COMMENT = 'x' / y` reports the text `= 'x' / y` | §4.4.2.4 gives the three names to commentary and gives such a record no value, so the value indicator of §4.1.2.2 is not one under them. Named because the indicator is the first thing a card parser asks about: asking it before the name reports a value the standard says is not there, and fails the header when the text after `= ` is no value at all |
 
 **Where the `INHERIT` rule comes from.** `INHERIT` is a *reserved* keyword (§4.4.2.6)
 whose semantics live in Appendix K, which the standard opens by stating is not part of
@@ -2894,6 +2941,8 @@ criterion.
 | **The core elements this crate meets and does not read are dispositioned explicitly** rather than left to fall through the ignore-unknown rule: `Resolution` (§11.11) and `DisplayFunction` (§11.9) are **reported** as attribute-valued metadata; `ICCProfile` (§11.7) and `RGBWorkingSpace` (§11.8) are **declined**; `Table` (§11.3) is declined with its properties; `Structure` (§11.2) is declined and, carrying no metadata a consumer reads, is not reported | The two colour elements exist to drive colour conversion, which is out of scope, and `ICCProfile` additionally carries a data block whose bytes are always big-endian and which §10.4 forbids from carrying `byteOrder` — a special case worth not inheriting. `DisplayFunction` is reported on report-don't-interpret grounds alone: it is metadata the file states and no consumer can recover otherwise |
 | **Unknown elements and attributes are ignored, which §7 requires.** Unknown values of the enumerations decoding *depends on* (`sampleFormat`, `pixelStorage`, `colorSpace`) are hard errors; unknown values of `imageType`, `orientation` and a `Resolution`'s `unit` degrade to "unknown" and are reported as text | §7 states it outright: XML elements, attributes and properties a decoder does not recognize *shall* be ignored. It is also the only reading under which a 1.0 decoder survives a later revision adding elements. All three of the degrading ones are closed enumerations too (§11.5.1 Table 12, §11.5.2, §11.11.2), so the criterion is what decoding depends on, not whether the enumeration is closed. Each keeps absence distinct from an unrecognized spelling, `unit` most sharply: absent is §11.11.2's pixels-per-inch default, and folding an unrecognized spelling into it would report a unit the file never named |
 | **`pixelStorage` absent means `Planar`, `colorSpace` absent means `Gray`** — never inferred from channel count. **Channel count is never validated against the colour space**: channels beyond its nominal count are alpha channels and are delivered as ordinary channels | §8.5.1 adds that for images with a visual representation role the first alpha channel *should* define transparency; this crate has no visual role and assigns them none. The second half is the load-bearing one — a decoder that defaults correctly and then checks "`Gray` implies one channel" rejects three legal combinations, which is exactly what prior art does (§ Deliberate divergences from prior art) |
+| **A `COMMENT` or `HISTORY` keyword with an empty value is `ValueKind::Commentary`**, with the `comment` attribute as its text and the empty text when the attribute is absent. **So is a keyword with an empty `name` and an empty `value`** | §11.6 asks that keywords be reachable as if the data were stored in FITS, and there these are the commentary records of FITS 4.0 §4.4.2.4; an empty `name` is the form the blank name takes. Reporting them as valued keywords with nothing in the value would make the same keyword two kinds in the two containers |
+| **An empty value is one test: the `value` attribute is absent, empty, or ASCII blanks only.** `value="''"` is the null string and stays a valued keyword under the three names | The three commentary rules share the test. The null string is a value FITS 4.0 §4.2.1.1 keeps apart from an absent one, and it is kept apart under these names as under every other |
 
 ### Local corpus validation
 
@@ -2902,7 +2951,9 @@ are the acceptance evidence for the format support matrix, and they are **never 
 never run in CI** — 84 GB, and real observatory data throughout. Site coordinates appear at
 full precision, most of them under `LAT-OBS`/`LONG-OBS` rather than `SITELAT`/`SITELONG`, and
 ride into the XISF variants as `Observation:Location:*` properties. That keyword spread is why
-the hygiene grep checks the list it does rather than the obvious two names.
+the hygiene grep checks the list it does rather than the obvious two names. What the
+corpus grades on the write side is [the write design](2026-12-12-astroframe-write.md)'s
+§ Local corpus validation.
 
 The matrix is five sample formats crossed with nine compression modes and four checksum modes,
 over a handful of source frames, plus a CFITSIO tile-compressed family and the masters. What
@@ -3032,14 +3083,16 @@ rest: distributed XISF adds a source that resolves sibling files, which is a sou
 implementation rather than a decoder change; `CIELab` adds a colour-space conversion between
 layer 1 and layer 2 without touching either. Complex sample formats are the one family that
 does *not* fit — they are not scalar pixel data, so they would widen the output type — which
-is why that entry's reason is worded differently from the others.
+is why that entry's reason is worded differently from the others. Writing these families
+waits on reading them: [the write design](2026-12-12-astroframe-write.md), § Deferred and out
+of scope.
 
 ## Deferred and out of scope
 
 Questions considered during design and explicitly not answered. Each entry is a decision, not a gap: do not treat these as missing design, and do not re-litigate them without genuinely new evidence.
 
-1. **Out of scope** — Should v1 support encoding/writing FITS or XISF?
-   _Reason: No consumer writes frames; the decode contract is what carries the bit-exactness requirement, and an encoder shares none of it._
+1. **Specified elsewhere** — Encoding and writing FITS or XISF.
+   _Reason: Writing is the subject of [the write design](2026-12-12-astroframe-write.md), which specifies it under this document's rules and restates none of them._
 2. **Out of scope** — Should v1 support distributed XISF (`.xish` header file plus `.xisb` data-block files), and the `url(...)` / `path(...)` block locations that go with it?
    _Reason: `url(...)` and `path(...)` mean performing network fetches and filesystem traversal driven by attacker-controlled header content, which the XISF specification gives no guidance on securing; the monolithic-only decoder stays conformant without it (XISF §7.2 baseline)._
 3. **Out of scope** — Should the library demosaic CFA/Bayer frames?

@@ -222,9 +222,39 @@ leave, so `size_of::<Keyword>()` is 48 bytes with it and was 48 bytes without;
 distinguishes only what the parse distinguishes: §4.2.1's character string is separated from
 everything else because unquoting is where the fact would otherwise be lost, while §4.2.2's
 logical through §4.2.6's complex floating are a parse of the reported text and are reported as
-`Other` together. `Commentary` is the card with no value indicator at all, which is a third
+`Other` together. `Commentary` is the keyword with no value field at all, which is a third
 state rather than an empty value — a `COMMENT` card and a card carrying an empty value field
-are different cards.
+are different cards. The next entry says which keywords those are.
+
+### Commentary is the same keyword in both containers
+
+Three reporting rules, and each reports `ValueKind::Commentary` with an empty value and the
+text as the comment:
+
+- A FITS record named `COMMENT`, `HISTORY` or blank is commentary whatever follows the name,
+  `= ` in bytes 9 and 10 included. Its text is bytes 9 to 80 trimmed at the end, so
+  `COMMENT = 'x' / y` reports the text `= 'x' / y`.
+- An XISF `COMMENT` or `HISTORY` keyword with an empty value is commentary. Its text is the
+  `comment` attribute, and the empty text when the element has none.
+- An XISF keyword with an empty `name` and an empty `value` is commentary by the same rule. It
+  is the form a blank-named FITS record takes there.
+
+An empty value is one test for all three names: the `value` attribute is absent, empty, or
+ASCII blanks only. `value="''"` is the null string, which FITS 4.0 §4.2.1.1 keeps apart from an
+absent value, and it stays a valued keyword under these names as under every other.
+
+The reason is the one behind every rule about keywords here: a keyword means the same thing
+whichever container it came from. FITS 4.0 §4.4.2.4 gives the three names to commentary and
+gives such a record no value, so a card parser that asks about the value indicator before the
+name reports a value the standard says is not there. On the XISF side, reporting the same
+keywords as valued keywords with nothing in the value would give one thing two kinds. For
+commentary to cross from one format to the other, the two must agree on what a commentary
+keyword is.
+
+One predicate, `keyword_text::is_commentary_name`, names the three names for both decoders.
+`tests/commentary.rs` holds one hand-built fixture per rule and asserts the whole reported
+tuple. An assembled `CONTINUE` string is not part of this: it is not trimmed where its chain
+ends, and the same file pins that in each format.
 
 ### The five sizing keywords are read once per HDU, and the reasons stay separate
 
@@ -338,6 +368,21 @@ The stored bytes of a subblock held whole — a bare LZ4 subblock, or one attemp
 option — are read from the source before any codec sees them, so a source failing there is
 `Io`, as it is for an uncompressed block's rows, and never a codec's complaint about bytes it
 did not get.
+
+### The chunk order of `Normal` storage is a contract
+
+For XISF `Normal` storage with several channels, chunks arrive row-major across channels: each
+channel's part of row 0 in channel order, then each channel's part of row 1. A chunk never
+spans rows. The transposition produces that order because it stages one input row and every
+input row holds samples for all channels, so the order could be read as an accident of the
+implementation. It is a contract instead. A consumer that puts rows back together as they
+arrive holds one row and no more, and only because no part of row `r + 1` is delivered before
+every channel's part of row `r`. A decoder that delivered a channel at a time would still
+satisfy the chunk contract of § Streaming and would make that consumer hold the image.
+
+`pipeline::normal_storage_delivers_chunks_row_major_across_channels` asserts the order on each
+route a `Normal` block takes: read directly, through a codec that streams by rows, and through
+one decoded whole.
 
 ## Dependency policy: one reviewed exception
 
