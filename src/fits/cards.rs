@@ -1,8 +1,9 @@
-//! FITS header cards: parsing, folding and value lexing (FITS 4.0 §4.1, §4.2).
+//! FITS header cards: parsing and folding (FITS 4.0 §4.1, §4.2).
 //!
 //! Nothing here knows where the bytes came from. A caller hands over a header region and
 //! gets back the keyword list; the source layer decides how the region was found and the
-//! header layer decides what the keywords mean.
+//! header layer decides what the keywords mean. What a value text lexes to is
+//! `crate::keyword_text`'s, which serves both containers.
 //!
 //! Two card conventions are folded rather than reported literally, and both are folds of
 //! the *assembled keyword list*: a `CONTINUE` chain (§4.2.1.2) assembles one value from
@@ -13,7 +14,8 @@
 //! [`fold_cards`].
 
 use crate::error::{Error, Result};
-use crate::metadata::{Keyword, KeywordOrigin, ValueKind, collapse_whitespace};
+use crate::keyword_text::collapse_whitespace;
+use crate::metadata::{Keyword, KeywordOrigin, ValueKind};
 
 /// Where a card-level fault was found: the card's ordinal in the header region, counted from
 /// one, and the keyword name the card carries.
@@ -216,86 +218,6 @@ pub(crate) fn fold_cards(
         return Err(Error::malformed("FITS header region has no END card"));
     }
     Ok(out)
-}
-
-/// Lex an integer-valued keyword. `None` if the text is not a conforming integer value.
-///
-/// §4.2.3, and nothing beyond it: no radix prefix, no digit separator, no surrounding
-/// blanks — a valued card's text arrives already trimmed. A value too large for `i64`
-/// is `None` rather than a wrapped number; [`lex_number`] is what reads it.
-pub(crate) fn lex_integer(value: &str) -> Option<i64> {
-    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
-}
-
-/// Lex a real-valued keyword, accepting FITS's `D` exponent character as well as `E`.
-/// `None` if the text is not a conforming numeric value.
-///
-/// §4.2.4's grammar is checked here rather than delegated: Rust's float parser accepts
-/// `inf`, `NaN` and `1_0`, none of which are FITS values. An integer-spelled value is a
-/// valid real value, which is what reads the unsigned-64 convention's `BZERO` of 2^63 —
-/// it exceeds `i64::MAX` and has no integer lexing.
-pub(crate) fn lex_number(value: &str) -> Option<f64> {
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    if matches!(bytes.first(), Some(b'+' | b'-')) {
-        i = 1;
-    }
-    let mantissa_start = i;
-    while matches!(bytes.get(i), Some(b) if b.is_ascii_digit()) {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'.') {
-        i += 1;
-        while matches!(bytes.get(i), Some(b) if b.is_ascii_digit()) {
-            i += 1;
-        }
-    }
-    // At least one digit, wherever the decimal point sits.
-    if !value
-        .get(mantissa_start..i)?
-        .bytes()
-        .any(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    if matches!(bytes.get(i), Some(b'E' | b'e' | b'D' | b'd')) {
-        i += 1;
-        if matches!(bytes.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        let exponent_start = i;
-        while matches!(bytes.get(i), Some(b) if b.is_ascii_digit()) {
-            i += 1;
-        }
-        if i == exponent_start {
-            return None;
-        }
-    }
-    if i != bytes.len() {
-        return None;
-    }
-    // The rewrite only where there is something to rewrite: `D` is the rare spelling, and an
-    // ordinary `1.234E+02` — or a plain integer — would otherwise allocate a copy of itself to
-    // hand to a parser that would have taken the original.
-    let parsed: f64 = match value.contains(['D', 'd']) {
-        true => value.replace(['D', 'd'], "E").parse().ok()?,
-        false => value.parse().ok()?,
-    };
-    // A grammatical value whose magnitude no `f64` holds is not a value this can report.
-    parsed.is_finite().then_some(parsed)
-}
-
-/// Lex a logical-valued keyword (`T` / `F`). `None` otherwise.
-pub(crate) fn lex_logical(value: &str) -> Option<bool> {
-    match value.trim() {
-        "T" => Some(true),
-        "F" => Some(false),
-        _ => None,
-    }
 }
 
 /// The open end of a `CONTINUE` chain: which keyword is being assembled, and the comment
@@ -908,66 +830,5 @@ mod tests {
         assert!(!block_has_end(&[]));
         assert!(!block_has_end(b"END"));
         assert!(block_has_end(&region(&[])));
-    }
-
-    #[test]
-    fn lex_integer_accepts_the_conforming_forms_only() {
-        assert_eq!(lex_integer("0"), Some(0));
-        assert_eq!(lex_integer("42"), Some(42));
-        assert_eq!(lex_integer("+42"), Some(42));
-        assert_eq!(lex_integer("-32768"), Some(-32768));
-        assert_eq!(lex_integer("9223372036854775807"), Some(i64::MAX));
-        for reject in [
-            "",
-            "+",
-            "-",
-            " 42",
-            "42 ",
-            "4 2",
-            "42.0",
-            "1e3",
-            "0x10",
-            "T",
-            "9223372036854775808",
-            "-9223372036854775809",
-        ] {
-            assert_eq!(lex_integer(reject), None, "{reject:?} should not lex");
-        }
-    }
-
-    #[test]
-    fn lex_number_accepts_both_exponent_characters_and_integer_spellings() {
-        assert_eq!(lex_number("300"), Some(300.0));
-        assert_eq!(lex_number("-0.5"), Some(-0.5));
-        assert_eq!(lex_number("+.5"), Some(0.5));
-        assert_eq!(lex_number("2."), Some(2.0));
-        assert_eq!(lex_number("3.0E+02"), Some(300.0));
-        assert_eq!(lex_number("3.0e2"), Some(300.0));
-        assert_eq!(lex_number("1.234D+02"), Some(123.4));
-        assert_eq!(lex_number("1.234d+02"), Some(123.4));
-        for reject in [
-            "", "+", ".", "E5", "1e", "1e+", "1.0.0", "1 0", " 1", "inf", "NaN", "1_0", "T",
-            "1e999",
-        ] {
-            assert_eq!(lex_number(reject), None, "{reject:?} should not lex");
-        }
-    }
-
-    #[test]
-    fn lex_number_reads_the_unsigned_64_convention_bzero() {
-        // 2^63 exceeds `i64::MAX`, so only the float lexer reaches it.
-        let bzero = lex_number("9223372036854775808").expect("2^63 lexes as a real value");
-        assert_eq!(bzero, 9_223_372_036_854_775_808.0f64);
-        assert_eq!(lex_integer("9223372036854775808"), None);
-    }
-
-    #[test]
-    fn lex_logical_accepts_t_and_f_only() {
-        assert_eq!(lex_logical("T"), Some(true));
-        assert_eq!(lex_logical("F"), Some(false));
-        assert_eq!(lex_logical("  T "), Some(true));
-        for reject in ["", "t", "f", "true", "TF", "1", "0"] {
-            assert_eq!(lex_logical(reject), None, "{reject:?} should not lex");
-        }
     }
 }

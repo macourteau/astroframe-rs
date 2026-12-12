@@ -115,35 +115,6 @@ impl Samples {
         }
     }
 
-    /// [`Samples::zeroed`], reusing `spare`'s allocation where it is the same format and
-    /// already large enough.
-    ///
-    /// The buffer handed back is the one `zeroed` would have built, sample for sample; only
-    /// the allocation holding it differs. Anything else — another format, or too small — is
-    /// dropped *before* the replacement is allocated, so the two are never live together.
-    #[cfg(feature = "xisf")]
-    pub(crate) fn refit(spare: Option<Samples>, format: SampleFormat, len: usize) -> Samples {
-        match spare {
-            Some(mut s) if s.format() == format && s.capacity() >= len => {
-                samples_dispatch!(Samples, &mut s, v => {
-                    v.clear();
-                    v.resize(len, Default::default());
-                });
-                s
-            }
-            other => {
-                drop(other);
-                Samples::zeroed(format, len)
-            }
-        }
-    }
-
-    /// How many samples the buffer can hold without allocating.
-    #[cfg(feature = "xisf")]
-    pub(crate) fn capacity(&self) -> usize {
-        samples_dispatch!(Samples, self, v => v.capacity())
-    }
-
     /// Which variant this is.
     pub fn format(&self) -> SampleFormat {
         match self {
@@ -172,8 +143,8 @@ impl Samples {
     ///
     /// The two enums mirror each other — owned and borrowed — and this is what lets code
     /// written against one take the other. That matters because the two halves of the API hand
-    /// you different ones: [`crate::Reader::read_samples_into`] fills a `Samples` you own,
-    /// while [`crate::Chunk::samples`] lends a `SampleSlice`, so a routine meant to serve both
+    /// you different ones: `Reader::read_samples_into` fills a `Samples` you own,
+    /// while `Chunk::samples` lends a `SampleSlice`, so a routine meant to serve both
     /// tiers would otherwise need its match duplicated.
     ///
     /// ```
@@ -358,9 +329,10 @@ impl std::iter::FusedIterator for F64Iter<'_> {}
 /// bug, and handing back fewer samples than the chunk claims is the same silent repair the
 /// pixel path refuses everywhere else. It lives here rather than in either decoder because
 /// both need exactly this and it is about `Samples` and `SampleSlice`, which this module owns.
-// Gated on the formats, not unconditional: both callers are decoders, so with neither format
-// compiled in this is dead — and § Operations makes the empty feature set a supported build.
-#[cfg(any(feature = "fits", feature = "xisf"))]
+// The reading direction's: both callers are decoders. With `read` on and neither format
+// compiled in it is dead, and § Operations makes that a supported build.
+#[cfg(feature = "read")]
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
 pub(crate) fn slice_samples(s: &Samples, len: usize) -> SampleSlice<'_> {
     match s {
         Samples::U8(v) => SampleSlice::U8(&v[..len]),
@@ -375,7 +347,7 @@ pub(crate) fn slice_samples(s: &Samples, len: usize) -> SampleSlice<'_> {
     }
 }
 
-#[cfg(all(test, any(feature = "fits", feature = "xisf")))]
+#[cfg(all(test, feature = "read"))]
 mod slice_tests {
     use super::*;
 

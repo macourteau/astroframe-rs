@@ -14,6 +14,9 @@
 //! Linux only. It **skips cleanly** elsewhere rather than failing, since `/proc` is where the
 //! figure comes from.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 mod common;
 
 use astroframe::Reader;

@@ -107,7 +107,12 @@ impl Error {
             Error::Io(_) | Error::InvalidRequest(_) => None,
         }
     }
+}
 
+// The reader raises these. With `read` off nothing does, and a supported build must not be a
+// noisy one, so the constructors go with the direction that calls them.
+#[cfg(feature = "read")]
+impl Error {
     pub(crate) fn malformed(reason: impl Into<String>) -> Self {
         Error::Malformed(reason.into())
     }
@@ -122,15 +127,6 @@ impl Error {
 
     pub(crate) fn invalid_request(reason: impl Into<String>) -> Self {
         Error::InvalidRequest(reason.into())
-    }
-
-    // Gated on both features, not on `checksum` alone: the only caller is the XISF block
-    // reader, and FITS verifies no digest. `checksum` without `xisf` is a supported member of
-    // the powerset -- § Operations makes the whole powerset supported -- and gating on one
-    // feature left it warning there.
-    #[cfg(all(feature = "checksum", feature = "xisf"))]
-    pub(crate) fn checksum(reason: impl Into<String>) -> Self {
-        Error::ChecksumMismatch(reason.into())
     }
 }
 

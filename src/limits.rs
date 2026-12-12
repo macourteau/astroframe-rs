@@ -1,12 +1,10 @@
 //! The caps. The user-facing prose lives on [`Limits`] itself, which is where a caller meets
 //! it.
 
-use crate::error::{Error, Result};
-
-/// Per-`Reader` caps, handed to a reader inside [`DecodeOptions`](crate::DecodeOptions). Tripping
-/// one is [`Error::LimitExceeded`].
+/// Per-`Reader` caps, handed to a reader inside `DecodeOptions`. Tripping
+/// one is [`Error::LimitExceeded`](crate::Error::LimitExceeded).
 ///
-/// A per-[`Reader`](crate::Reader) parameter rather than a compile-time constant or a global,
+/// A per-`Reader` parameter rather than a compile-time constant or a global,
 /// because **both directions are real**. A service accepting uploads wants them tighter than
 /// the defaults; a workstation tool wants the output-byte cap raised, since 2³⁰ bytes is 268
 /// megapixels at `f32` and an ordinary 3× drizzle of a 61 MP frame is refused by the default.
@@ -209,11 +207,14 @@ impl Default for Limits {
 ///
 /// Checked rather than infallible, because a caller may raise a cap past what a 32-bit target
 /// can address: 549 megapixels of `f32` is 2.2 GB and fits no 32-bit `usize`. A `u64` that
-/// does not fit is [`Error::LimitExceeded`], the same class the cap itself raises. The
-/// defaults keep it unreachable, which is what their sub-`i32::MAX` values buy.
-pub(crate) fn narrow(bytes: u64, what: &str) -> Result<usize> {
+/// does not fit is [`Error::LimitExceeded`](crate::Error::LimitExceeded), the same class the
+/// cap itself raises. The defaults keep it unreachable, which is what their sub-`i32::MAX`
+/// values buy.
+// The reading direction's: every caller is the reader or a decoder.
+#[cfg(feature = "read")]
+pub(crate) fn narrow(bytes: u64, what: &str) -> crate::error::Result<usize> {
     usize::try_from(bytes).map_err(|_| {
-        Error::limit(format!(
+        crate::error::Error::limit(format!(
             "{what}: {bytes} bytes does not fit this target's usize"
         ))
     })
@@ -290,12 +291,13 @@ mod tests {
 
     /// The narrowing is checked rather than infallible, and refuses with the same class the
     /// cap itself raises.
+    #[cfg(feature = "read")]
     #[test]
     fn narrowing_a_size_beyond_usize_is_limit_exceeded() {
         assert!(narrow(1024, "probe").is_ok());
         if usize::BITS < 64 {
             let err = narrow(u64::MAX, "probe").expect_err("cannot fit a 32-bit usize");
-            assert!(matches!(err, Error::LimitExceeded(_)));
+            assert!(matches!(err, crate::error::Error::LimitExceeded(_)));
         }
     }
 }

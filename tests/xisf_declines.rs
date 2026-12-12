@@ -15,6 +15,8 @@
 //! Fixtures are built byte by byte through `tests/common/xisf.rs`, and every class is derived
 //! from § Errors' rules rather than from a case name.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
 #![forbid(unsafe_code)]
 
 mod common;

@@ -8,6 +8,8 @@
 //! Fixtures are built byte by byte through `tests/common`. Everything is synthetic: no real
 //! frame header, no observatory coordinate at real precision, no absolute path.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
 #![forbid(unsafe_code)]
 
 mod common;

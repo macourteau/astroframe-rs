@@ -5,6 +5,9 @@
 //! floor rather than a backstop. The two places the source mode is itself the thing under
 //! test say so at the test.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 mod common;
 
 use std::io::Cursor;

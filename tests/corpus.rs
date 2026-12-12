@@ -27,6 +27,9 @@
 //! points inside this repository — a corpus gate that falls back to a checked-in directory is
 //! how a real frame gets committed by accident.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 use astroframe::{Bounds, Error, Reader, Samples};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};

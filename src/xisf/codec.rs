@@ -24,6 +24,15 @@ use crate::xisf::block::{Codec, Compression, PairKind, Subblock, classify};
 #[cfg(feature = "checksum")]
 use crate::xisf::block::{Algorithm, Checksum};
 
+// Defined here, beside its one caller: FITS verifies no digest, so only this module raises the
+// class, and only in a build that can compute one.
+#[cfg(feature = "checksum")]
+impl Error {
+    fn checksum(reason: impl Into<String>) -> Self {
+        Error::ChecksumMismatch(reason.into())
+    }
+}
+
 /// Verify a stored block against its declared digest.
 ///
 /// The digest covers the *entire* contents of the block as stored — for a compressed block

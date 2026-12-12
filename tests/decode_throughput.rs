@@ -13,6 +13,9 @@
 //! ASTROFRAME_CORPUS=/path/to/corpus cargo test --release --test decode_throughput -- --ignored --nocapture
 //! ```
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 use astroframe::{Reader, Samples};
 use std::time::Instant;
 

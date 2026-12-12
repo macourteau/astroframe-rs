@@ -240,7 +240,7 @@ impl Normalizer {
 
     /// The range in force.
     ///
-    /// A tier-3 caller holding the primitive [`Reader::normalizer`](crate::Reader::normalizer)
+    /// A tier-3 caller holding the primitive `Reader::normalizer`
     /// built for it reads the endpoints back here rather than re-deriving them from
     /// [`Header::bounds`](crate::Header::bounds) — which is the point, since the reader folds
     /// `set_bounds` in and the header a caller happens to be holding may predate that.

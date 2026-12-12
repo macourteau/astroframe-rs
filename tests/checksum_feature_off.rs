@@ -15,7 +15,7 @@
 //! This file runs only in the configuration it describes. `cargo test --all-features` skips
 //! it entirely, which is why the CI lane that builds without the feature also runs the tests.
 
-#![cfg(all(feature = "xisf", not(feature = "checksum")))]
+#![cfg(all(feature = "read", feature = "xisf", not(feature = "checksum")))]
 #![forbid(unsafe_code)]
 
 mod common;

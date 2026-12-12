@@ -11,12 +11,13 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::fits::cards::{BLOCK, block_has_end, fold_cards, lex_logical};
+use crate::fits::cards::{BLOCK, block_has_end, fold_cards};
 use crate::fits::hdu::{
     Sizing, UnitSize, build_header, data_unit_size, is_image_position, keyword_value,
     structural_value,
 };
 use crate::header::{Header, RowOrder};
+use crate::keyword_text::lex_logical;
 use crate::limits::{Limits, narrow};
 use crate::metadata::{Keyword, KeywordOrigin};
 use crate::reader::{ChunkMeta, PixelPlan};

@@ -150,7 +150,7 @@ silently change, "Checksum before decompression, always"; XISF §10.6.2). A mism
 attachment. A checksummed block is never streamed (`is_streamable`), so no chunk precedes
 verification. With the feature **off**, `codec::verify` returns `Unsupported` and the position
 declines, so nothing unverified is delivered; `tests/checksum_feature_off.rs` covers this and runs
-only under `--no-default-features --features fits,xisf`. The checksum is read from the element that
+only under `--no-default-features --features read,write,fits,xisf`. The checksum is read from the element that
 serializes the block, the `<Image>` (§10.5); for `embedded` only `compression` and `subblocks` move
 to `<Data>`. Blocks the crate never reads (thumbnails, property blocks) are not verified, which
 §10.5's on-demand rule permits. FITS `CHECKSUM` / `DATASUM` are reported and deliberately not
@@ -209,11 +209,11 @@ hashes are in scope only when astroframe hands the dependency input it was suppo
 The checkout is at `/src`. The image is offline (`CARGO_NET_OFFLINE=true`) with every dependency of
 the root crate and of `fuzz/` (its own workspace) fetched. Already built: `cargo test --locked
 --all-features --all-targets --no-run` and `cargo test --locked --no-default-features --features
-fits,xisf --no-run`. `cargo +nightly fuzz build` (AddressSanitizer) is attempted too; nightly
+read,write,fits,xisf --no-run`. `cargo +nightly fuzz build` (AddressSanitizer) is attempted too; nightly
 drift can make it fail, and that failure is not a finding.
 
 - **Tests.** `cargo test --locked --all-features` runs the suite, and `cargo test --locked
-  --no-default-features --features fits,xisf` runs the checksum-off configuration. For one file:
+  --no-default-features --features read,write,fits,xisf` runs the checksum-off configuration. For one file:
   `cargo test --locked --all-features --test <name> -- <filter>` (`ls tests/`).
   `tests/COVERAGE.md` maps each invariant to its tests.
 - **Overflow.** The test profile has `opt-level = 2` with overflow checks on, so an arithmetic

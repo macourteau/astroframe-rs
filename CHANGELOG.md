@@ -16,6 +16,34 @@ A *decline* is not a decode: a position the crate refuses with a stated reason h
 output to move. Entries that change what is declined say so, because that is visible to a
 caller even though no sample changes.
 
+## [Unreleased]
+
+**Decoded output does not move.** The reader's files are regrouped behind a feature and no
+arithmetic, cap, error class or validation order changed: step 1 of the normalization is one
+crate-private function with the body it had, and the FITS value lexers, the keyword packing and
+the text-level `HIERARCH` fold moved to `src/keyword_text.rs` with their bodies unchanged.
+Compared: the 0.4.1 suite, unchanged in what it asserts, under the default set, under
+`read,write,fits,xisf`, and under `read,fits,xisf,checksum`, the exhaustive
+`tests/normalization.rs` included, which also runs with no feature at all.
+
+### Changed
+
+- **The reading API sits behind a `read` feature, on by default.** `Reader`, `Chunk`, `Chunks`,
+  `DecodeOptions`, `EqualLengthSubblocks`, `Source`, `Sequential`, `Seekable` and `Image` exist
+  under it. A build with `default-features = false, features = ["fits"]` has no `Reader` until
+  it adds `"read"`: a compile error naming `Reader`, fixed by one word. `fits` and `xisf` gate
+  no public item, as before, and a file in a format the build lacks is `Unsupported`.
+- **A `write` feature exists, on by default.** It enables `lz4_flex`'s `safe-encode` when `xisf`
+  has brought that crate in, and gates no item of this version.
+- **The examples live in `examples/read/`** under the names they had, each declared in
+  `Cargo.toml`. `cargo run --example 01_header` is unchanged.
+
+### Added
+
+- `PropertyType::as_str`, the §8.4.4 name of a property type, in every configuration: the
+  primary name for a type the specification defines, whichever spelling the file used, and the
+  carried text for `PropertyType::Other`.
+
 ## [0.4.1] — 2026-11-10
 
 **Decoded output does not move.** The one library change reuses buffers across reads. Every

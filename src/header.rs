@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use crate::error::Error;
 use crate::metadata::{
     Cfa, DisplayFunction, Keyword, KeywordSet, Keywords, Properties, Property, PropertySet,
     Resolution,
@@ -183,7 +182,7 @@ impl std::fmt::Display for Orientation {
 /// XISF `colorSpace` (§11.5.2 Table 14), reported. No conversion is performed.
 ///
 /// Decoding depends on this enumeration, so an unrecognized spelling is a hard error rather
-/// than an `Other` variant. `CIELab` is recognized and declined — [`Error::Unsupported`] —
+/// than an `Other` variant. `CIELab` is recognized and declined — [`Error::Unsupported`](crate::Error::Unsupported) —
 /// which is a different outcome from a spelling the specification does not define.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
@@ -392,11 +391,11 @@ impl std::fmt::Display for Format {
 pub enum BoundsUnavailable {
     /// The format defines no representable range for this source — a FITS float frame, or
     /// FITS integer scaling outside the unsigned convention. `read_image_into` raises
-    /// [`Error::Unsupported`].
+    /// [`Error::Unsupported`](crate::Error::Unsupported).
     NoFormatDefault,
     /// The image declared a `bounds` that is missing where it is mandatory, or that fails
     /// the range validity rule. Applies to **integer** images too, not just float ones.
-    /// `read_image_into` raises [`Error::Malformed`].
+    /// `read_image_into` raises [`Error::Malformed`](crate::Error::Malformed).
     InvalidDeclared,
 }
 
@@ -482,7 +481,7 @@ pub struct DeclineReason {
     /// one-megabyte header.
     ///
     /// `Error` keeps its `String`s. Sharing here rather than widening the public error enum is
-    /// the whole point: [`DeclineReason::to_error`] runs when a pixel call is actually made on
+    /// the whole point: `DeclineReason::to_error` runs when a pixel call is actually made on
     /// a declined position, which is once, whereas the reason is cloned once per occurrence.
     /// The single `String` the caller sees is allocated there.
     pub(crate) reason: Arc<str>,
@@ -492,6 +491,7 @@ impl DeclineReason {
     // With neither format compiled in no position is ever reached, let alone declined, so
     // every constructor in the crate is unreachable in that configuration. § Operations makes
     // it a supported build, and a supported build must not be a noisy one.
+    #[cfg(feature = "read")]
     #[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
     pub(crate) fn new(class: DeclineClass, reason: impl Into<Arc<str>>) -> Self {
         DeclineReason {
@@ -509,13 +509,9 @@ impl DeclineReason {
     pub fn reason(&self) -> &str {
         &self.reason
     }
-
-    pub(crate) fn to_error(&self) -> Error {
-        Error::from(self)
-    }
 }
 
-/// The same rendering [`Error`] gives the class this decline would raise, so a log line reads
+/// The same rendering [`Error`](crate::Error) gives the class this decline would raise, so a log line reads
 /// alike whether the position was reported or decoded.
 impl std::fmt::Display for DeclineReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -542,33 +538,6 @@ pub struct Geometry {
     pub height: u32,
     /// Channel count — `1` after `select_channel`.
     pub channels: u32,
-}
-
-impl Geometry {
-    /// The file's total sample count, saturating at `u64::MAX`.
-    ///
-    /// **`u64` is not wide enough for the product, and saturating is the point.** Three `u32`
-    /// axes reach `2⁹⁶`; a header declaring `4294967295` three times is about 400 bytes of
-    /// XISF, so the hostile case is cheap to write. Multiplying plainly panics wherever
-    /// overflow checks are on — every debug and test build, and `cargo-fuzz`, which § Fuzzing
-    /// makes a release blocker — and wraps everywhere else, which is worse: a product
-    /// congruent to something small modulo `2⁶⁴` passes the total-samples cap that exists to
-    /// reject exactly this declaration.
-    ///
-    /// Saturating does not by itself bound the answer: `Limits::total_samples` is a public
-    /// `u64`, and this repo's own tests set it to exactly `u64::MAX`, so the cap comparison
-    /// can pass at that setting. What actually stops a saturated `u64::MAX` total from
-    /// reaching an unchecked product downstream is the byte-extent gate right after the cap
-    /// in `check_total_samples` (`total.checked_mul(width)`). Both run in the **pixel**
-    /// phase, not the header phase — § Errors → Validation order names the total-samples
-    /// check as one of the two checks deliberately outside the header-phase order — which is
-    /// why it is `current_header_for_pixels` and `advance_chunk` that call it, not any
-    /// header-phase parser.
-    pub(crate) fn total_samples(&self) -> u64 {
-        u64::from(self.width)
-            .saturating_mul(u64::from(self.height))
-            .saturating_mul(u64::from(self.channels))
-    }
 }
 
 /// Everything parsed before pixels.

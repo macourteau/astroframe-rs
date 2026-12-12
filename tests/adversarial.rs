@@ -38,6 +38,8 @@
 //! cases and the tile-compressed decline are **not** here: they are already graded in
 //! `tests/fits_declines.rs`.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
 #![forbid(unsafe_code)]
 
 mod common;

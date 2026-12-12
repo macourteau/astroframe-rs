@@ -32,11 +32,25 @@ RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 For anything touching features, the numeric path, or packaging, also run:
 
 ```sh
-# The feature powerset. The empty set is a supported configuration: with both formats off
-# the crate still compiles and exposes the header types and the normalization primitive,
-# and every constructor returns Unsupported.
-for f in "" fits xisf checksum fits,xisf fits,checksum xisf,checksum fits,xisf,checksum; do
-  cargo build --locked --no-default-features --features "$f" || echo "FAILED: [$f]"
+# The feature powerset: every subset of `read write fits xisf checksum`, 32 combinations
+# generated from a bit mask, none pruned. The empty set is a supported configuration: with no
+# direction the crate is the shared types and the normalization primitive, and with `read`
+# and no format every reader constructor returns Unsupported.
+tools/feature-powerset.sh
+
+# The tests whose subject is a configuration the default set does not build: no `checksum`,
+# no `read`, and no format. The last runs by name, because the other test files build
+# fixtures in a format and carry no gate for its absence.
+cargo test --locked --no-default-features --features read,write,fits,xisf
+cargo test --locked --no-default-features --features write,fits,xisf,checksum
+cargo test --locked --no-default-features --features read,write \
+  --test build_without_a_format --test shared_types --test normalization
+
+# Documentation on an always-compiled item may link only to always-compiled items, and such a
+# link breaks only with a direction off.
+for d in read write; do
+  RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --no-default-features \
+    --features "$d,fits,xisf,checksum" || echo "FAILED: [$d]"
 done
 
 # The MSRV is reported, not targeted — the check exists so the declared number stays true.

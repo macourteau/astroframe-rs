@@ -5,7 +5,7 @@ use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::header::{Bounds, BoundsUnavailable, Format, Header};
+use crate::header::{Bounds, BoundsUnavailable, DeclineReason, Format, Geometry, Header};
 use crate::image::Image;
 use crate::limits::{Limits, narrow};
 use crate::normalize::{Normalizer, SampleRange};
@@ -147,6 +147,41 @@ pub(crate) struct ChunkMeta {
     pub(crate) start: usize,
     /// How many samples.
     pub(crate) len: usize,
+}
+
+// Two helpers on shared types that only the reading direction calls, defined with their
+// callers so that a build without `read` carries no dead code for them.
+impl DeclineReason {
+    pub(crate) fn to_error(&self) -> Error {
+        Error::from(self)
+    }
+}
+
+impl Geometry {
+    /// The file's total sample count, saturating at `u64::MAX`.
+    ///
+    /// **`u64` is not wide enough for the product, and saturating is the point.** Three `u32`
+    /// axes reach `2⁹⁶`; a header declaring `4294967295` three times is about 400 bytes of
+    /// XISF, so the hostile case is cheap to write. Multiplying plainly panics wherever
+    /// overflow checks are on — every debug and test build, and `cargo-fuzz`, which § Fuzzing
+    /// makes a release blocker — and wraps everywhere else, which is worse: a product
+    /// congruent to something small modulo `2⁶⁴` passes the total-samples cap that exists to
+    /// reject exactly this declaration.
+    ///
+    /// Saturating does not by itself bound the answer: `Limits::total_samples` is a public
+    /// `u64`, and this repo's own tests set it to exactly `u64::MAX`, so the cap comparison
+    /// can pass at that setting. What actually stops a saturated `u64::MAX` total from
+    /// reaching an unchecked product downstream is the byte-extent gate right after the cap
+    /// in `check_total_samples` (`total.checked_mul(width)`). Both run in the **pixel**
+    /// phase, not the header phase — § Errors → Validation order names the total-samples
+    /// check as one of the two checks deliberately outside the header-phase order — which is
+    /// why it is `current_header_for_pixels` and `advance_chunk` that call it, not any
+    /// header-phase parser.
+    pub(crate) fn total_samples(&self) -> u64 {
+        u64::from(self.width)
+            .saturating_mul(u64::from(self.height))
+            .saturating_mul(u64::from(self.channels))
+    }
 }
 
 /// What the reader was configured to produce, handed to a format decoder when the pixel

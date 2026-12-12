@@ -13,6 +13,8 @@
 //! `ASTROFRAME_CORPUS`, and skips cleanly when that is unset — the corpus is 84 GB of real
 //! observatory output that exists on one machine and is never committed.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
 #![forbid(unsafe_code)]
 
 mod common;

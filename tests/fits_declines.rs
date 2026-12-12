@@ -9,6 +9,9 @@
 //! Fixtures are built byte by byte through `tests/common`, and every class is derived from
 //! § Errors' rules rather than from a case name.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 mod common;
 
 use std::io::Cursor;

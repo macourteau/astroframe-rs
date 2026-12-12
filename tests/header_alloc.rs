@@ -22,6 +22,9 @@
 //! harness runs `#[test]`s on parallel threads, so a second test building its fixture lands in
 //! the counter this one just reset.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 #[path = "common/alloc.rs"]
 mod alloc;
 mod common;

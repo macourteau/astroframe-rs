@@ -100,35 +100,6 @@ pub struct Keyword {
 }
 
 impl Keyword {
-    /// Pack the three texts into one allocation.
-    // Both callers are format decoders, so with neither format compiled in this is dead —
-    // and § Operations makes the empty feature set a supported build.
-    #[cfg(any(feature = "fits", feature = "xisf"))]
-    pub(crate) fn new(
-        name: &str,
-        value: &str,
-        comment: Option<&str>,
-        origin: KeywordOrigin,
-        value_kind: ValueKind,
-    ) -> Keyword {
-        let mut buf = String::with_capacity(name.len() + value.len() + comment.map_or(0, str::len));
-        buf.push_str(name);
-        buf.push_str(value);
-        let name_end = name.len();
-        let value_end = comment.map(|c| {
-            let at = buf.len();
-            buf.push_str(c);
-            at
-        });
-        Keyword {
-            buf: std::sync::Arc::from(buf),
-            name_end,
-            value_end,
-            origin,
-            value_kind,
-        }
-    }
-
     /// The keyword name, trimmed of the space-filling FITS mandates. A `HIERARCH` card
     /// carries its full multi-word name here (`ESO DET EXP`), never the bare `HIERARCH`.
     pub fn name(&self) -> &str {
@@ -162,33 +133,6 @@ impl Keyword {
     pub fn value_kind(&self) -> ValueKind {
         self.value_kind
     }
-}
-
-/// Collapse runs of whitespace to single spaces and trim.
-///
-/// One `HIERARCH` name is spelled across both containers — a card body on the FITS side, a
-/// `name` or `value` attribute on the XISF side — and the collapsing rule that turns either
-/// spelling into a lookup key is the same rule. It lives here, below both, because the two
-/// halves of it that *are* format-specific stay in their own modules: the FITS side reaches
-/// this over `&[u8]` cards decoded lossily, the XISF side over `&str` attributes. There is no
-/// format-specific content left in the collapse itself, and two copies of it is two places for
-/// a name to start reading differently through the two containers.
-///
-/// Folded into the `String` rather than collected into a `Vec` and joined: the intermediate
-/// vector is a second allocation for a name whose length is already known to be short.
-// Both callers are format decoders, so with neither format compiled in this is dead — and
-// § Operations makes the empty feature set a supported build. `Keyword::new` above carries the
-// same gate for the same reason.
-#[cfg(any(feature = "fits", feature = "xisf"))]
-pub(crate) fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace()
-        .fold(String::new(), |mut out, word| {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(word);
-            out
-        })
 }
 
 #[cfg(test)]
@@ -230,21 +174,11 @@ mod keyword_layout {
 /// at positions inside that image, and a primary header inherits from nothing.
 #[derive(Clone, Default)]
 pub(crate) struct KeywordSet {
-    own: std::sync::Arc<[Keyword]>,
-    inherited: std::sync::Arc<[Keyword]>,
+    pub(crate) own: std::sync::Arc<[Keyword]>,
+    pub(crate) inherited: std::sync::Arc<[Keyword]>,
 }
 
 impl KeywordSet {
-    // Both callers are format decoders; with neither format compiled in nothing builds one,
-    // and § Operations makes the empty feature set a supported build.
-    #[cfg(any(feature = "fits", feature = "xisf"))]
-    pub(crate) fn new(
-        own: std::sync::Arc<[Keyword]>,
-        inherited: std::sync::Arc<[Keyword]>,
-    ) -> KeywordSet {
-        KeywordSet { own, inherited }
-    }
-
     /// The reported list, in stored order.
     pub(crate) fn view(&self) -> Keywords<'_> {
         Keywords {
@@ -563,6 +497,77 @@ impl PropertyType {
             other => P::Other(std::sync::Arc::from(other)),
         }
     }
+
+    /// The type's name as §8.4.4 spells it: the primary name, never an alternate spelling.
+    ///
+    /// The inverse of [`PropertyType::classify`] for every name the specification defines, so
+    /// a type read from `ByteArray` answers `UI8Vector`. [`PropertyType::Other`] answers the
+    /// text it carries, verbatim.
+    ///
+    /// ```
+    /// use astroframe::PropertyType;
+    ///
+    /// assert_eq!(PropertyType::Float64.as_str(), "Float64");
+    /// assert_eq!(PropertyType::classify("ByteArray").as_str(), "UI8Vector");
+    /// assert_eq!(PropertyType::classify("Quaternion").as_str(), "Quaternion");
+    /// ```
+    pub fn as_str(&self) -> &str {
+        use PropertyType as P;
+        match self {
+            P::Boolean => "Boolean",
+            P::Int8 => "Int8",
+            P::UInt8 => "UInt8",
+            P::Int16 => "Int16",
+            P::UInt16 => "UInt16",
+            P::Int32 => "Int32",
+            P::UInt32 => "UInt32",
+            P::Int64 => "Int64",
+            P::UInt64 => "UInt64",
+            P::Int128 => "Int128",
+            P::UInt128 => "UInt128",
+            P::Float32 => "Float32",
+            P::Float64 => "Float64",
+            P::Float128 => "Float128",
+            P::Complex32 => "Complex32",
+            P::Complex64 => "Complex64",
+            P::Complex128 => "Complex128",
+            P::String => "String",
+            P::TimePoint => "TimePoint",
+            P::I8Vector => "I8Vector",
+            P::UI8Vector => "UI8Vector",
+            P::I16Vector => "I16Vector",
+            P::UI16Vector => "UI16Vector",
+            P::I32Vector => "I32Vector",
+            P::UI32Vector => "UI32Vector",
+            P::I64Vector => "I64Vector",
+            P::UI64Vector => "UI64Vector",
+            P::I128Vector => "I128Vector",
+            P::UI128Vector => "UI128Vector",
+            P::F32Vector => "F32Vector",
+            P::F64Vector => "F64Vector",
+            P::F128Vector => "F128Vector",
+            P::C32Vector => "C32Vector",
+            P::C64Vector => "C64Vector",
+            P::C128Vector => "C128Vector",
+            P::I8Matrix => "I8Matrix",
+            P::UI8Matrix => "UI8Matrix",
+            P::I16Matrix => "I16Matrix",
+            P::UI16Matrix => "UI16Matrix",
+            P::I32Matrix => "I32Matrix",
+            P::UI32Matrix => "UI32Matrix",
+            P::I64Matrix => "I64Matrix",
+            P::UI64Matrix => "UI64Matrix",
+            P::I128Matrix => "I128Matrix",
+            P::UI128Matrix => "UI128Matrix",
+            P::F32Matrix => "F32Matrix",
+            P::F64Matrix => "F64Matrix",
+            P::F128Matrix => "F128Matrix",
+            P::C32Matrix => "C32Matrix",
+            P::C64Matrix => "C64Matrix",
+            P::C128Matrix => "C128Matrix",
+            P::Other(name) => name,
+        }
+    }
 }
 
 /// A property's value.
@@ -699,33 +704,14 @@ impl Property {
 pub(crate) struct PropertySet {
     /// Root `<Metadata>` properties (§11.4), in document order. One list per document, shared
     /// by every image in it.
-    metadata: std::sync::Arc<[Property]>,
+    pub(crate) metadata: std::sync::Arc<[Property]>,
     /// The image's own, in document order.
-    own: std::sync::Arc<[Property]>,
+    pub(crate) own: std::sync::Arc<[Property]>,
     /// How many of `metadata` precede the image element.
-    split: usize,
+    pub(crate) split: usize,
 }
 
 impl PropertySet {
-    /// Built by the XISF walk alone: a FITS header reports no property, and takes
-    /// `Default::default`.
-    #[cfg(feature = "xisf")]
-    pub(crate) fn new(
-        metadata: std::sync::Arc<[Property]>,
-        own: std::sync::Arc<[Property]>,
-        split: usize,
-    ) -> Self {
-        debug_assert!(
-            split <= metadata.len(),
-            "the split is an index into the root list"
-        );
-        Self {
-            metadata,
-            own,
-            split,
-        }
-    }
-
     /// The merged report, in document order.
     pub(crate) fn view(&self) -> Properties<'_> {
         let (before, after) = self.metadata.split_at(self.split);

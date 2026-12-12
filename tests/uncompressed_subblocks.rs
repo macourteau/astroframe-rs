@@ -24,7 +24,7 @@
 //! outcome must be the block's. Fixtures are built byte by byte here; pixels are compared with
 //! `f32::to_bits`.
 
-#![cfg(feature = "xisf")]
+#![cfg(all(feature = "read", feature = "xisf"))]
 #![forbid(unsafe_code)]
 
 mod common;

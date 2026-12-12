@@ -19,6 +19,8 @@
 //! `a_declared_non_utf8_header_encoding_is_unsupported`. Writing a test to the design and
 //! letting it fail is what made the fixes cheap to land; none needed rediscovering.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
 #![forbid(unsafe_code)]
 
 mod common;

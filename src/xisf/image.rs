@@ -229,6 +229,26 @@ pub(crate) fn walk_occurrences(
 
 // ------------------------------------------------------------------ one occurrence
 
+// Defined here, beside its one caller: a FITS header reports no property and takes
+// `Default::default`, so only the XISF walk builds one.
+impl PropertySet {
+    pub(crate) fn new(
+        metadata: std::sync::Arc<[Property]>,
+        own: std::sync::Arc<[Property]>,
+        split: usize,
+    ) -> Self {
+        debug_assert!(
+            split <= metadata.len(),
+            "the split is an index into the root list"
+        );
+        Self {
+            metadata,
+            own,
+            split,
+        }
+    }
+}
+
 fn build_occurrence(
     doc: &Doc,
     limits: &Limits,

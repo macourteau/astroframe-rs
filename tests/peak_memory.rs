@@ -27,6 +27,9 @@
 //! defect and is not one. One test, run sequentially, is what makes the number mean
 //! something.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 #[path = "common/alloc.rs"]
 mod alloc;
 mod common;

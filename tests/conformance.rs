@@ -44,7 +44,7 @@
 //! `tests/xisf_declines.rs` grades. And it does not restate the decision tables; the rows that
 //! explain *why* each behaviour is what it is live in `tests/xisf_decisions.rs`.
 
-#![cfg(feature = "xisf")]
+#![cfg(all(feature = "read", feature = "xisf"))]
 #![forbid(unsafe_code)]
 
 mod common;
