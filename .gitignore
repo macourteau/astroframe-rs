@@ -22,3 +22,7 @@
 
 # Machine-local notes, never committed
 *.local.*
+
+# The design-implement coverage ledger: working state of an implementation run, rebuilt from
+# the design documents, and not part of the source.
+build-ledger/
