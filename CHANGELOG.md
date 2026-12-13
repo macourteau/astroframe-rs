@@ -31,8 +31,29 @@ geometry, no decline and no error class moves with them, except that a FITS head
 `COMMENT`, `HISTORY` or blank-named record held `= ` followed by text no value parser accepts
 was `Malformed` and is read. `tests/commentary.rs` holds one hand-built fixture per rule.
 
+**Reported properties move for block-valued XISF properties,** listed under Changed: a
+`<Property>` whose value is a data block was `PropertyValue::Unavailable` and is
+`PropertyValue::Block` or `PropertyValue::Unavailable(reason)`. That is a breaking change to
+reported metadata. The header phase reads no byte of a property block and parses none of its
+stored-form attributes, so no sample, no geometry, no decline and no error class moves with it:
+the pixel path's `byteOrder` grammar is the function the property path calls, with its body
+unchanged. Compared: the suite before and after the change, `tests/normalization.rs` included,
+under `--all-features`, and the 32-combination feature powerset. `tests/property_blocks.rs`
+holds the hand-built fixtures.
+
 ### Changed
 
+- **A block-valued XISF property reports its description.** `PropertyValue::Unavailable` was a
+  unit variant for every `<Property>` with a `location` and no `value`. It carries a
+  `PropertyUnavailable` reason, and it is reported only for a block this crate does not read:
+  `External` for a `url(…)` or `path(…)` location, `InvalidDeclared` for a declaration that
+  cannot be read (a `location` that is not a §10.3 form, an inline encoding other than `base64`
+  or `hex`, `embedded` with no `Data` child or no readable `encoding`, a `byteOrder` other than
+  `little` or `big`, a vector type without a readable `length`, a matrix type without readable
+  `rows` and `columns`). Every other block-valued property is `PropertyValue::Block`, a
+  `PropertyBlock` reporting its `dimensions()`, `byte_order()` and attachment `position()`. A
+  match on `PropertyValue::Unavailable` no longer compiles and becomes
+  `PropertyValue::Unavailable(_)`, and `as_str()` answers `None` as before for both.
 - **A FITS record named `COMMENT`, `HISTORY` or blank is commentary whatever follows the name**
   (FITS 4.0 §4.4.2.4). `COMMENT = 'x' / y` was a keyword with the value `x` and the comment `y`.
   It is `ValueKind::Commentary` with an empty value and the text `= 'x' / y`: bytes 9 to 80,
@@ -55,6 +76,9 @@ was `Malformed` and is read. `tests/commentary.rs` holds one hand-built fixture 
 
 ### Added
 
+- `PropertyValue::Block`, `PropertyValue::Bytes`, `PropertyValue::as_block` and
+  `PropertyValue::as_bytes`, and the types `PropertyBlock`, `BlockBytes`, `BlockDimensions`,
+  `ByteOrder` and `PropertyUnavailable`, in every configuration. A header never holds `Bytes`.
 - `PropertyType::as_str`, the §8.4.4 name of a property type, in every configuration: the
   primary name for a type the specification defines, whichever spelling the file used, and the
   carried text for `PropertyType::Other`.

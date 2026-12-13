@@ -384,6 +384,31 @@ satisfy the chunk contract of § Streaming and would make that consumer hold the
 route a `Normal` block takes: read directly, through a codec that streams by rows, and through
 one decoded whole.
 
+### An external location is `External` whatever else the element declares
+
+A block-valued property is checked in one order: the location form, then `byteOrder`, then the
+dimensions its type needs. The first fault decides, and the two reasons only differ at the first
+step: a `url(…)` or `path(…)` location reports `PropertyUnavailable::External` even when the
+same element also carries an unreadable `byteOrder` or `length`. Nothing about such a block can
+be read from any source, and the reason a caller can act on is that it lives outside the file.
+
+### One description per element, memoized on `uid`
+
+Every occurrence of a block-valued `<Property>` reports the same `PropertyBlock`, including the
+two reports of a root property reached both from `<Metadata>` and from an image, which the
+property memo keys apart by scope. The block memo is therefore keyed on the node alone. It is
+gated on the element carrying a `uid` rather than on how the occurrence reached it, because only
+an element with a `uid` can be reached twice, and that keeps the map off the element-heavy
+shapes the other memos' gate protects.
+
+### `BlockBytes` is one pointer
+
+`BlockBytes` holds its dimensions, byte order and bytes behind one `Arc`. Every reported
+`Property` carries a `PropertyValue`, which is as wide as its widest variant, so three inline
+fields would widen every property by 16 bytes whether or not it holds bytes; one pointer keeps
+`PropertyValue` at 24 bytes, which `metadata::property_blocks::a_value_stays_as_narrow_as_its_text`
+pins.
+
 ## Dependency policy: one reviewed exception
 
 § Dependencies of the design assumes the runtime graph is clean of the banned numeric helpers.

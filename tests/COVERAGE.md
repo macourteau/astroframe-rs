@@ -77,6 +77,7 @@ is reported and never substituted), `fits_decisions::roworder_spellings_normaliz
 | *Every cap has a test that trips it* | `fits_caps::*`, `xml_guards::the_stored_block_cap_trips_on_a_sequential_source`, `xml_guards::the_subblock_count_cap_trips`, `xml_guards::the_zstd_declared_window_cap_trips`, `xml_guards::a_declared_header_length_above_the_cap_is_rejected_before_the_read` |
 | *A decompression bomb is refused without materializing* | `bombs::a_decompression_bomb_is_refused_without_materializing` (zlib, LZ4 and the zstd declared window, with the allocation asserted) |
 | *Fuzzing* | `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound` — both seed sources, the synthetic ones and the committed corpus and crash artifacts — and the six `fuzz/fuzz_targets/*` under `cargo fuzz` |
+| *Header-only decode reads no property block* | `property_blocks::header_only_decode_reads_no_property_block` (a read-recording source, sequential and seekable, over a unit carrying an attached, an inline and an embedded property block), `property_blocks::a_prefix_cut_off_before_its_property_blocks_reports_a_complete_header` |
 
 The stored-block cap closes I4's one remaining hole — a declared `attachment:pos:size` that
 becomes an allocation — so it is deliberately tested on a **sequential** source, the shape with
@@ -101,6 +102,7 @@ no file length to fall back on.
 | *Caller misuse is an error, not a panic* | `fits_declines::a_wrong_sized_destination_is_invalid_request`, `fits_declines::select_channel_beyond_the_channel_count_is_invalid_request`, `fits_declines::select_channel_where_the_channel_count_is_none_is_invalid_request`, `fits_declines::set_bounds_after_the_pixel_phase_is_invalid_request`, `fits_declines::read_samples_into_with_a_mismatched_variant_is_invalid_request`, `fits_declines::a_second_set_bounds_and_a_second_select_channel_are_last_wins`, `fits_declines::an_invalid_second_set_bounds_leaves_the_first_range_in_force` |
 | *The XML guards* | `xml_guards::*`, including `quick_xml_resolves_only_the_five_predefined_entities_and_does_not_recurse`, which pins a property of the *dependency* rather than of this crate |
 | *Fuzzing* | as I4 |
+| *Header allocation keeps its bound* | `header_alloc::header_parsing_stays_within_the_fuzz_oracles_allocation_bound`, through its shapes `the_smallest_block_valued_element_repeated`, `one_large_inline_block_reached_through_many_references` and `a_full_subblocks_list_on_a_referenced_property`, each inside the oracle's bound and a per-shape ratio, and `the_header_text_is_not_kept_after_construction` |
 | *the unbounded-allocation clause*, held per-shape rather than only by the fuzzer | `header_alloc::header_parsing_stays_within_the_fuzz_oracles_allocation_bound` — every multiplying header shape and three two-multiplier growth grids, each asserting the fuzz oracle's own bound **and** a per-shape ratio, because the bound's fixed 8 MiB term admits a hundredfold multiple at the input sizes these shapes reach |
 
 The **hang** clause is the one a fuzzer covers worst: a libFuzzer run reports a hang only as a
