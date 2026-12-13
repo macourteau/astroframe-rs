@@ -6951,6 +6951,37 @@ mod tests {
         );
     }
 
+    /// An empty property block is inline and empty whatever `location` says: it adds no
+    /// attachment, so the header bound grows by its element alone (no `20` for a position), and
+    /// the opener stores no block for it.
+    #[cfg(feature = "xisf")]
+    #[test]
+    fn an_empty_property_block_is_never_an_attachment_in_the_residency() {
+        let without = two_images();
+        let mut with = two_images();
+        with_block(&mut with, 0);
+        let options = WriteOptions::new(Format::Xisf).with_max_inline_block_bytes(0);
+        let grown = h(&options, &with) - h(&options, &without);
+        // The same property with one byte, inline by the threshold: the empty form is its text
+        // less the one byte's Base64.
+        let mut one = two_images();
+        with_block(&mut one, 1);
+        let threshold = options.clone().with_max_inline_block_bytes(1);
+        let noted = h(&threshold, &without);
+        assert_eq!(
+            grown + 4,
+            h(&threshold, &one) - noted,
+            "no position, no attachment"
+        );
+        assert_eq!(
+            residency(&options, &with, SinkKind::Seekable, Supply::Whole),
+            Residency::Streaming {
+                bytes: residency(&options, &without, SinkKind::Seekable, Supply::Whole).bytes()
+                    + grown
+            }
+        );
+    }
+
     /// Step 6a sums every header with its blocks as well as every data unit: a header whose
     /// length does not compute refuses the plan as a data unit does.
     #[test]
