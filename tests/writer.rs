@@ -959,3 +959,28 @@ fn headers_go_out_whole_and_samples_through_the_run_buffer() {
         ]
     );
 }
+
+/// `finish` surfaces a flush the sink fails as `Io`, and returns neither the sink nor a
+/// report.
+#[test]
+fn a_failed_flush_in_finish_is_io() {
+    #[derive(Debug)]
+    struct Unflushable(Vec<u8>);
+    impl Write for Unflushable {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("cannot flush"))
+        }
+    }
+    let mut writer = fits()
+        .plan(&small())
+        .sequential(Unflushable(Vec::new()))
+        .expect("opens");
+    writer
+        .write_image(SampleSlice::U16(&ramp(15)))
+        .expect("accepted");
+    let error = writer.finish().expect_err("the flush fails");
+    assert_eq!(kind(&error), "Io", "{error}");
+}
