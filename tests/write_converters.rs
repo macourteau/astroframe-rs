@@ -1750,3 +1750,464 @@ fn the_formats_of_a_report_differ_only_for_their_reasons() {
     }
     assert!(kept_by_a_conversion, "a conversion that keeps its type");
 }
+
+// ------------------------------------------------------------------ the converter clauses
+
+/// Attachment order is run order: a converter that adds a keyword and one that renames it give
+/// two different documents, one per order.
+#[test]
+fn attachment_order_is_run_order() {
+    let add = |d: &mut Document, _: &ConvertContext| {
+        d.images_mut()[0]
+            .keywords_mut()
+            .push(Keyword::literal("TEMP", "-10"));
+    };
+    let rename = |d: &mut Document, _: &ConvertContext| {
+        for k in d.images_mut()[0].keywords_mut() {
+            if k.name() == "TEMP" {
+                *k = Keyword::literal("CCD-TEMP", k.value());
+            }
+        }
+    };
+    let document = Document::from(image(SampleFormat::U16));
+    let names = |options: WriteOptions| -> Vec<String> {
+        options.plan(&document).document().images()[0]
+            .keywords()
+            .iter()
+            .map(|k| format!("{}={}", k.name(), k.value()))
+            .collect()
+    };
+    let first = names(
+        WriteOptions::new(target())
+            .with_metadata_converter("add", add)
+            .with_metadata_converter("rename", rename),
+    );
+    let second = names(
+        WriteOptions::new(target())
+            .with_metadata_converter("rename", rename)
+            .with_metadata_converter("add", add),
+    );
+    assert_eq!(first, ["CCD-TEMP=-10"]);
+    assert_eq!(second, ["TEMP=-10"]);
+}
+
+/// Every change is reported, by comparison: one converter that removes, adds and rewrites a
+/// keyword and a property, reorders a list, replaces a block's bytes and changes each of the
+/// eleven attributes yields exactly the `Converted` findings the comparison derives, each with
+/// its change and the converter's name.
+#[test]
+fn every_change_a_converter_makes_is_one_converted_finding() {
+    let block = |bytes: Vec<u8>| {
+        BlockBytes::new(
+            bytes,
+            BlockDimensions::Vector { length: 4 },
+            ByteOrder::Little,
+        )
+    };
+    let k = |name: &str, value: &str| Keyword::literal(name, value);
+    let p = |id: &str, value: &str| Property::new(id, PropertyType::String, value);
+    let mut i = image(SampleFormat::U16);
+    *i.keywords_mut() = vec![k("GONE", "1"), k("EDIT", "1"), k("A", "1"), k("B", "1")];
+    *i.properties_mut() = vec![
+        p("P:gone", "x"),
+        p("P:edit", "x"),
+        Property::block("P:blob", PropertyType::UI8Vector, block(vec![1, 2, 3, 4])),
+    ];
+    let options = WriteOptions::new(target()).with_metadata_converter("all", move |d, _| {
+        let i = &mut d.images_mut()[0];
+        *i.keywords_mut() = vec![k("EDIT", "2"), k("B", "1"), k("A", "1"), k("NEW", "1")];
+        *i.properties_mut() = vec![
+            p("P:edit", "y"),
+            Property::block("P:blob", PropertyType::UI8Vector, block(vec![4, 3, 2, 1])),
+            p("P:new", "z"),
+        ];
+        i.bounds = Some(range(0.0, 2.0));
+        i.color_space = Some(ColorSpace::Gray);
+        i.pixel_storage = Some(PixelStorage::Planar);
+        i.offset = Some(1.0);
+        i.orientation = Some(Orientation::Flip);
+        i.image_type = Some(ImageType::Dark);
+        i.id = Some(Arc::from("frame"));
+        i.uuid = Some(Arc::from("123e4567-e89b-42d3-a456-426614174000"));
+        i.cfa = Some(Cfa::new("RGGB", 2, 2));
+        i.resolution = Some(Resolution::new(2.0, 2.0, ResolutionUnit::Centimetre));
+        i.display_function = Some(DisplayFunction::default());
+    });
+    let plan = options.plan(&Document::from(i));
+    let attributes = [
+        "bounds",
+        "color_space",
+        "pixel_storage",
+        "offset",
+        "orientation",
+        "image_type",
+        "id",
+        "uuid",
+        "cfa",
+        "resolution",
+        "display_function",
+    ];
+    let mut want: Vec<String> = attributes
+        .iter()
+        .map(|n| format!("0 Converted Replaced attribute {n} by all"))
+        .collect();
+    want.extend(
+        [
+            "0 Converted Removed keyword GONE=1 by all",
+            "0 Converted Removed keyword EDIT=1 by all",
+            "0 Converted Added keyword EDIT=2 by all",
+            "0 Converted Added keyword NEW=1 by all",
+            "0 Converted Reordered keywords by all",
+            "0 Converted Removed property P:gone by all",
+            "0 Converted Removed property P:edit by all",
+            "0 Converted Removed property P:blob by all",
+            "0 Converted Added property P:edit by all",
+            "0 Converted Added property P:blob by all",
+            "0 Converted Added property P:new by all",
+        ]
+        .map(str::to_owned),
+    );
+    let mut got = by_converters(&plan);
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "{}", plan.report());
+}
+
+/// A converter that changes nothing, though it reaches every list mutably and writes every
+/// attribute and block back as it found it, yields no `Converted` finding.
+#[test]
+fn a_converter_that_changes_nothing_yields_no_finding() {
+    let block = BlockBytes::new(
+        vec![1, 2, 3, 4],
+        BlockDimensions::Vector { length: 4 },
+        ByteOrder::Little,
+    );
+    let mut i = image(SampleFormat::U16);
+    i.keywords_mut().push(Keyword::literal("A", "1"));
+    i.properties_mut()
+        .push(Property::block("P:blob", PropertyType::UI8Vector, block));
+    i.bounds = Some(range(0.0, 1.0));
+    i.offset = Some(0.5);
+    i.resolution = Some(Resolution::new(2.0, 2.0, ResolutionUnit::Centimetre));
+    let mut document = Document::from(i);
+    document.keywords_mut().push(Keyword::literal("D", "1"));
+    let options = WriteOptions::new(target()).with_metadata_converter("touch", |d, _| {
+        let list = d.keywords_mut();
+        let k = list.pop().expect("one");
+        list.push(k);
+        d.properties_mut().clear();
+        let i = &mut d.images_mut()[0];
+        let same = i.clone();
+        *i.keywords_mut() = same.keywords().to_vec();
+        // Equal bytes in another allocation: compared by contents.
+        for p in i.properties_mut() {
+            let bytes = p.value().as_bytes().expect("bytes");
+            let copy = BlockBytes::new(
+                bytes.as_slice().to_vec(),
+                bytes.dimensions(),
+                bytes.byte_order(),
+            );
+            *p = p.clone().with_bytes(copy);
+        }
+        i.bounds = same.bounds;
+        i.offset = same.offset;
+        i.resolution = same.resolution;
+        i.color_space = same.color_space;
+    });
+    let plan = options.plan(&document);
+    assert!(by_converters(&plan).is_empty(), "{}", plan.report());
+    assert!(
+        !plan
+            .report()
+            .findings()
+            .iter()
+            .any(|f| f.effect() == Effect::Converted)
+    );
+}
+
+/// Converter output is caller input: a keyword with a non-ASCII value added by a converter on a
+/// FITS target is `Converted`, `Added`, and is then judged with exactly the findings the same
+/// keyword supplied by the caller gets.
+#[cfg(feature = "fits")]
+#[test]
+fn converter_output_is_judged_as_caller_input() {
+    let cafe = || Keyword::string("OBJECT", "caf\u{e9}");
+    let added = WriteOptions::new(Format::Fits)
+        .with_metadata_converter("add", move |d, _| {
+            d.images_mut()[0].keywords_mut().push(cafe());
+        })
+        .plan(&Document::from(image(SampleFormat::U16)));
+    let mut supplied = image(SampleFormat::U16);
+    supplied.keywords_mut().push(cafe());
+    let direct = WriteOptions::new(Format::Fits).plan(&Document::from(supplied));
+    assert_eq!(
+        by_converters(&added),
+        ["0 Converted Added keyword OBJECT=café by add"]
+    );
+    let judged = |plan: &WritePlan| -> Vec<String> {
+        plan.report()
+            .findings()
+            .iter()
+            .filter(|f| f.effect() != Effect::Converted)
+            .map(|f| format!("{} {}", line(f), f.detail()))
+            .collect()
+    };
+    assert!(!judged(&direct).is_empty(), "{}", direct.report());
+    assert_eq!(judged(&added), judged(&direct));
+}
+
+/// A panic in a metadata converter propagates out of `plan`, and the caller's document and the
+/// options are unchanged and usable: the same options plan again, and options without the
+/// panicking converter plan the same document.
+#[test]
+fn a_panic_leaves_the_document_and_the_options_unchanged() {
+    let mut i = image(SampleFormat::U16);
+    i.keywords_mut().push(Keyword::literal("A", "1"));
+    let document = Document::from(i);
+    let before = format!("{document:?}");
+    let options = WriteOptions::new(target()).with_metadata_converter("panics", |d, _| {
+        d.images_mut()[0].keywords_mut().clear();
+        panic!("a converter's bug");
+    });
+    let options_before = format!("{options:?}");
+    assert!(catch_unwind(AssertUnwindSafe(|| options.plan(&document))).is_err());
+    assert_eq!(format!("{document:?}"), before);
+    assert_eq!(format!("{options:?}"), options_before);
+    assert!(catch_unwind(AssertUnwindSafe(|| options.plan(&document))).is_err());
+    let plan = WriteOptions::new(target()).plan(&document);
+    assert!(plan.is_verbatim(), "{}", plan.report());
+}
+
+/// `where_refused` asks only the images step 5.1 refuses with `TargetFormat`: a counter in
+/// `prepare` counts those and no other, and no finding on another image names the converter.
+#[cfg(feature = "xisf")]
+#[test]
+fn where_refused_prepares_only_the_refused_images() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let counting = SampleConverter::new("counting", move |_, _| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        Conversion::map(|v: i16| f32::from(v)).with_bounds(range(-32768.0, 32767.0))
+    })
+    .where_refused();
+    let mut mixed = Document::from(image(SampleFormat::U16));
+    mixed.push(image(SampleFormat::I16));
+    mixed.push(image(SampleFormat::F32));
+    mixed.images_mut()[2].bounds = Some(range(0.0, 1.0));
+    mixed.push(image(SampleFormat::I16));
+    let plan = WriteOptions::new(Format::Xisf)
+        .with_sample_converter(counting)
+        .plan(&mixed);
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    for f in plan.report().findings() {
+        if f.converter() == Some("counting") {
+            assert!(matches!(f.image(), Some(1 | 3)), "{}", line(f));
+        }
+    }
+    assert!(!plan.is_refused(), "{}", plan.report());
+}
+
+/// `U16` samples beside the scaling (2, 0) are the caller's contradiction: no built-in sample
+/// converter, plain or under `where_refused`, takes them, and the plan is `Refused`, `Invalid`,
+/// class `InvalidRequest`.
+#[test]
+fn no_built_in_takes_an_unsigned_type_beside_a_scaling() {
+    let contradiction = image(SampleFormat::U16)
+        .with_fits_scaling(2.0, 0.0)
+        .expect("a pair");
+    let converters = [
+        SampleConverter::physical_f32().where_refused(),
+        SampleConverter::normalize(),
+        SampleConverter::physical_f32(),
+        SampleConverter::physical_f64(),
+    ];
+    for target in targets() {
+        for converter in &converters {
+            let plan = WriteOptions::new(target)
+                .with_sample_converter(converter.clone())
+                .plan(&Document::from(contradiction.clone()));
+            let refused: Vec<String> = plan
+                .report()
+                .findings()
+                .iter()
+                .filter(|f| f.effect() == Effect::Refused)
+                .map(line)
+                .collect();
+            let case = format!("{target:?} {converter:?}");
+            assert_eq!(refused, ["0 Refused Invalid samples by -"], "{case}");
+            assert!(by_converters(&plan).is_empty(), "{case}");
+            assert_eq!(class(plan), "InvalidRequest", "{case}");
+        }
+    }
+}
+
+/// The keyword edit, one row of its table per case: what the plan's document holds of the copy,
+/// the `Converted` finding it carries if any, and the rules after step 3b reporting no copy as a
+/// loss. The edit findings directly follow the image's samples and range findings.
+#[test]
+fn each_conversion_keyword_case() {
+    let card = |name: &str, value: &str| Keyword::literal(name, value).with_comment("kept");
+    let widen = || SampleConverter::new("widen", |_, _| Conversion::map(|v: u8| u16::from(v)));
+    // A range stated where XISF needs one to write the float image under `Strict`, and none
+    // where FITS would leave it out.
+    let float = || {
+        SampleConverter::new("float", |_, context| {
+            let map = Conversion::map(|v: u16| f32::from(v));
+            match context.target() {
+                Format::Xisf => map.with_bounds(range(0.0, 65535.0)),
+                _ => map,
+            }
+        })
+    };
+    // (row, target, supplied format, copy, converter, finding on the copy, the copy after)
+    type Case = (
+        &'static str,
+        Format,
+        SampleFormat,
+        Keyword,
+        fn() -> SampleConverter,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let mut cases: Vec<Case> = Vec::new();
+    for target in targets() {
+        // B-2792: a `BLANK` copy beside an integer-to-integer conversion, removed.
+        cases.push((
+            "BLANK, integer to integer",
+            target,
+            SampleFormat::U8,
+            card("BLANK", "0"),
+            widen,
+            Some("Removed keyword BLANK=0"),
+            None,
+        ));
+        // B-2796: `BZERO = 32768` beside a conversion to float output, removed.
+        cases.push((
+            "BZERO = 32768, to float",
+            target,
+            SampleFormat::U16,
+            card("BZERO", "32768"),
+            float,
+            Some("Removed keyword BZERO=32768"),
+            None,
+        ));
+    }
+    if cfg!(feature = "xisf") {
+        // B-2793: `BITPIX` going to XISF is text, carried with no finding.
+        cases.push((
+            "BITPIX to XISF",
+            Format::Xisf,
+            SampleFormat::U16,
+            card("BITPIX", "16"),
+            float,
+            None,
+            Some("BITPIX=16/kept"),
+        ));
+        // B-2798 on XISF: a `BLANK` stale before the conversion.
+        cases.push((
+            "stale BLANK to XISF",
+            Format::Xisf,
+            SampleFormat::U8,
+            card("BLANK", "7"),
+            widen,
+            Some("Removed keyword BLANK=7"),
+            None,
+        ));
+    }
+    if cfg!(feature = "fits") {
+        // B-2794: an agreeing `BSCALE = 1`, kept with no finding.
+        cases.push((
+            "agreeing BSCALE to FITS",
+            Format::Fits,
+            SampleFormat::U16,
+            card("BSCALE", "1"),
+            float,
+            None,
+            Some("BSCALE=1/kept"),
+        ));
+        // B-2795: a disagreeing `BITPIX`, replaced in place, its comment kept.
+        cases.push((
+            "disagreeing BITPIX to FITS",
+            Format::Fits,
+            SampleFormat::U16,
+            card("BITPIX", "16"),
+            float,
+            Some("Replaced keyword BITPIX=16"),
+            Some("BITPIX=-32/kept"),
+        ));
+        // B-2797: `BZERO = 0` beside `U16` output, replaced with the Table 11 value.
+        cases.push((
+            "BZERO = 0 beside U16 to FITS",
+            Format::Fits,
+            SampleFormat::U8,
+            card("BZERO", "0"),
+            widen,
+            Some("Replaced keyword BZERO=0"),
+            Some("BZERO=32768/kept"),
+        ));
+        // B-2798 on FITS: a `BITPIX` stale before the conversion is judged against the
+        // converted image, and is the first copy none agrees with.
+        cases.push((
+            "stale BITPIX to FITS",
+            Format::Fits,
+            SampleFormat::U16,
+            card("BITPIX", "8"),
+            float,
+            Some("Replaced keyword BITPIX=8"),
+            Some("BITPIX=-32/kept"),
+        ));
+    }
+    for (row, target, format, copy, converter, finding, after) in cases {
+        let converter = converter();
+        // Every case widens `U8` or floats `U16`.
+        let name = if format == SampleFormat::U8 {
+            "widen"
+        } else {
+            "float"
+        };
+        let mut i = image(format);
+        i.keywords_mut().push(copy.clone());
+        i.keywords_mut().push(Keyword::string("BUNIT", "ADU"));
+        let plan = WriteOptions::new(target)
+            .with_sample_converter(converter)
+            .plan(&Document::from(i));
+        let case = format!("{row} ({target:?}): {}", plan.report());
+        let lines = by_converters(&plan);
+        let mut want = vec![format!("0 Converted Replaced samples by {name}")];
+        if lines.get(1).is_some_and(|l| l.contains("attribute bounds")) {
+            want.push(format!("0 Converted Replaced attribute bounds by {name}"));
+        }
+        if let Some(finding) = finding {
+            want.push(format!("0 Converted {finding} by {name}"));
+        }
+        assert_eq!(lines, want, "{case}");
+        // The edit's findings directly follow the samples and range findings.
+        let at: Vec<usize> = plan
+            .report()
+            .findings()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.effect() == Effect::Converted)
+            .map(|(n, _)| n)
+            .collect();
+        assert!(at.windows(2).all(|w| w[1] == w[0] + 1), "{case}");
+        let kept = keywords(&plan);
+        let held: Vec<&String> = kept.iter().filter(|k| !k.starts_with("BUNIT")).collect();
+        match after {
+            None => assert!(held.is_empty(), "{case}"),
+            Some(after) => {
+                if after.contains("BZERO=32768") {
+                    // The Table 11 value, however the writer spells it.
+                    let k = &plan.document().images()[0].keywords()[0];
+                    assert_eq!(k.name(), "BZERO", "{case}");
+                    assert_eq!(k.value().trim().parse::<f64>(), Ok(32768.0), "{case}");
+                    assert_eq!(k.comment(), Some("kept"), "{case}");
+                } else {
+                    assert_eq!(held, [after], "{case}");
+                }
+            }
+        }
+        no_loss_on_the_edited_names(&plan);
+        assert!(plan.metadata_lossless(), "{case}");
+    }
+}
