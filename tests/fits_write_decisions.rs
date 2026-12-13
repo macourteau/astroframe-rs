@@ -2798,6 +2798,443 @@ mod bytes {
             assert_eq!(seeks, want, "fits_checksum = {checksum}");
         }
     }
+
+    /// One test per row of § Detailed Implementation → FITS writing decisions, each named for
+    /// the row it pins and asserting on the bytes. The checksum row is
+    /// [`the_checksum_cards_are_last_blank_until_complete_and_the_only_seek`](super), above.
+    /// Where a row speaks of what a file rereads as, its reread half is gated on `read`.
+    mod decisions {
+        use super::*;
+
+        /// The records of HDU `h`, trimmed.
+        fn hdu(bytes: &[u8], h: usize) -> Vec<String> {
+            headers(bytes).remove(h)
+        }
+
+        fn has(records: &[String], prefix: &str) -> bool {
+            records.iter().any(|r| r.starts_with(prefix))
+        }
+
+        /// `FitsLayout::Derived` writes a data-less primary exactly when the document has
+        /// document keywords; `EXTEND = T` whenever the file has more than one HDU; the writer
+        /// never originates `INHERIT` and no `Strict` output holds it; under `Lenient` it is
+        /// carried by the `INHERIT` table alone, and a card `Strict` refuses that `Lenient`
+        /// carries is `Conformance` where every other is `WriterOwned`.
+        #[test]
+        fn the_derived_layout_extend_and_inherit_row() {
+            let one = Document::from(spec_2x2(&[]));
+            let bytes = write_zeros(&fits(Strict), &one);
+            assert_eq!(units(&bytes).len(), 1);
+            assert!(!has(&hdu(&bytes, 0), "EXTEND"));
+            let mut documented = one.clone();
+            documented.keywords_mut().push(string("ORIGIN", "here"));
+            let bytes = write_zeros(&fits(Strict), &documented);
+            assert_eq!(units(&bytes).len(), 2);
+            assert_eq!(hdu(&bytes, 0)[..4], DATALESS.map(String::from));
+            let mut two_images = one.clone();
+            two_images.push(spec_2x2(&[]));
+            let bytes = write_zeros(&fits(Strict), &two_images);
+            assert_eq!(units(&bytes).len(), 2);
+            assert_eq!(hdu(&bytes, 0)[5], "EXTEND  =                    T");
+
+            // Image 0 is in the primary, which never carries `INHERIT`; image 1 follows it
+            // with nothing of the primary's reaching through, which `Lenient` carries.
+            let mut asking = Document::from(spec_2x2(&[lit("INHERIT", "T")]));
+            asking.push(spec_2x2(&[lit("INHERIT", "T")]));
+            for (conformance, second, carried) in
+                [(Strict, LOST_CONF, false), (Lenient, NOTE_WO, true)]
+            {
+                let plan = plan(&fits(conformance), &asking);
+                assert_eq!(on(&plan, Some(0), 0), [LOST_WO], "{conformance:?}");
+                let second_findings = on(&plan, Some(1), 0);
+                if carried {
+                    assert_eq!(second_findings, [], "{conformance:?}");
+                } else {
+                    assert_eq!(second_findings, [second], "{conformance:?}");
+                }
+                let bytes = write_zeros(&fits(conformance), &asking);
+                assert!(!has(&hdu(&bytes, 0), "INHERIT"), "{conformance:?}");
+                let extension = hdu(&bytes, 1);
+                assert_eq!(extension[7] == "INHERIT =                    T", carried);
+                assert_eq!(has(&extension, "INHERIT"), carried, "{conformance:?}");
+            }
+            // With no `INHERIT` asked for, none is written under either value.
+            for conformance in BOTH {
+                let bytes = write_zeros(&fits(conformance), &two_images);
+                assert!(headers(&bytes).iter().all(|h| !has(h, "INHERIT")));
+            }
+        }
+
+        /// An owned keyword is recognised by its exact name; the first agreeing copy is the
+        /// card wherever it stands, and the card is decided per name before any copy's
+        /// finding, so a disagreeing copy before it is `Altered` beside it.
+        #[test]
+        fn the_owned_keyword_by_its_exact_name_row() {
+            let keywords = [
+                lit("NAXIS1", "5"),
+                lit("NAXIS1", "2").with_comment("the card"),
+                lit("NAXIS01", "2"),
+                lit("naxis1", "2"),
+            ];
+            let document = Document::from(spec_2x2(&keywords));
+            let plan = plan(&fits(Strict), &document);
+            let findings: Vec<_> = (0..4).map(|p| on(&plan, Some(0), p)).collect();
+            assert_eq!(
+                findings,
+                [vec![ALTERED_WO], vec![], vec![LOST_CONF], vec![NOTE_TF]]
+            );
+            let records = hdu(&write_zeros(&fits(Strict), &document), 0);
+            assert_eq!(records[3], "NAXIS1  =                    2 / the card");
+            let naxis1 = records.iter().filter(|r| r.starts_with("NAXIS1 ")).count();
+            assert_eq!(naxis1, 1);
+            assert!(!has(&records, "NAXIS01"));
+            assert!(records.contains(&"HIERARCH naxis1 = 2".to_owned()));
+        }
+
+        /// Geometry comes from the description: one channel is `NAXIS = 2` and three are
+        /// `NAXIS = 3`, whatever a keyword says.
+        #[test]
+        fn the_geometry_from_the_description_row() {
+            let keywords = [lit("NAXIS", "3"), lit("NAXIS3", "3"), lit("NAXIS2", "9")];
+            let one = Document::from(with(image(SampleFormat::U8, 1), &keywords));
+            let records = hdu(&write_zeros(&fits(Strict), &one), 0);
+            assert_eq!(records[2], "NAXIS   =                    2");
+            assert_eq!(records[4], "NAXIS2  =                    3");
+            assert!(!has(&records, "NAXIS3"));
+            let plan = plan(&fits(Strict), &one);
+            assert_eq!(on(&plan, Some(0), 0), [ALTERED_WO]);
+            let keywords = [lit("NAXIS", "2")];
+            let three = Document::from(with(image(SampleFormat::U8, 3), &keywords));
+            let records = hdu(&write_zeros(&fits(Strict), &three), 0);
+            assert_eq!(records[2], "NAXIS   =                    3");
+            assert_eq!(records[5], "NAXIS3  =                    3");
+        }
+
+        /// Unsigned 16-, 32- and 64-bit samples are stored by the Table 11 offset, which the
+        /// writer states; a pair other than (1, 0) stated beside them refuses the plan, the
+        /// Table 11 pair included.
+        #[test]
+        fn the_unsigned_samples_by_the_table_11_offset_row() {
+            use SampleFormat::{U16, U32, U64};
+            for (format, bitpix, bzero, pair) in [
+                (U16, "16", "32768", 32_768.0),
+                (U32, "32", "2147483648", 2_147_483_648.0),
+                (
+                    U64,
+                    "64",
+                    "9223372036854775808",
+                    9_223_372_036_854_775_808.0,
+                ),
+            ] {
+                let document = Document::from(image(format, 1));
+                let bytes = write_zeros(&fits(Strict), &document);
+                let unit = &units(&bytes)[0];
+                assert_eq!(unit.value("BITPIX"), Some(bitpix), "{format:?}");
+                assert_eq!(unit.value("BSCALE"), Some("1"), "{format:?}");
+                assert_eq!(unit.value("BZERO"), Some(bzero), "{format:?}");
+                // Zero is stored as the most negative value of the width.
+                assert_eq!(unit.data[0], 0x80, "{format:?}");
+                assert!(
+                    unit.data[1..format.bytes() as usize]
+                        .iter()
+                        .all(|&b| b == 0)
+                );
+                for (bscale, bzero) in [(1.0, pair), (2.0, 0.0)] {
+                    let stated = image(format, 1)
+                        .with_fits_scaling(bscale, bzero)
+                        .expect("a finite pair");
+                    let plan = plan(&fits(Strict), &Document::from(stated));
+                    assert!(plan.is_refused(), "{format:?} ({bscale}, {bzero})");
+                }
+            }
+        }
+
+        /// `BSCALE` and `BZERO` are both written when either differs from its default, and an
+        /// integral `BZERO` as its exact integer, never through `Display`: the shortest
+        /// rendering of 2^63 as an `f64` is another integer.
+        #[test]
+        fn the_bscale_and_bzero_both_and_an_integral_bzero_exact_row() {
+            for ((bscale, bzero), want) in [
+                ((2.0, 0.0), ("2", "0")),
+                ((1.0, 5.0), ("1", "5")),
+                ((0.5, -3.0), ("0.5", "-3")),
+            ] {
+                let spec = image(SampleFormat::F32, 1)
+                    .with_fits_scaling(bscale, bzero)
+                    .expect("a pair");
+                let bytes = write_zeros(&fits(Strict), &Document::from(spec));
+                let unit = &units(&bytes)[0];
+                assert_eq!(unit.value("BSCALE"), Some(want.0));
+                assert_eq!(unit.value("BZERO"), Some(want.1));
+            }
+            let plain = write_zeros(&fits(Strict), &Document::from(image(SampleFormat::F32, 1)));
+            assert!(!has(&hdu(&plain, 0), "BSCALE") && !has(&hdu(&plain, 0), "BZERO"));
+            let bytes = write_zeros(&fits(Strict), &Document::from(image(SampleFormat::U64, 1)));
+            let two_63 = 9_223_372_036_854_775_808.0f64;
+            assert_eq!(units(&bytes)[0].value("BZERO"), Some("9223372036854775808"));
+            assert_ne!(two_63.to_string(), "9223372036854775808");
+        }
+
+        /// Pixel data is big-endian two's complement or IEEE with every float bit preserved;
+        /// header fill is spaces and data fill is zeros, asserted on bytes.
+        #[test]
+        fn the_pixel_data_and_fills_on_bytes_row() {
+            let nan = f32::from_bits(0x7FA0_0001);
+            let wide_nan = f64::from_bits(0xFFF0_0000_0000_0007);
+            let cases: [(SampleFormat, SampleSlice<'_>, Vec<u8>); 5] = [
+                (
+                    SampleFormat::I16,
+                    SampleSlice::I16(&[-2, 0x1234]),
+                    vec![0xFF, 0xFE, 0x12, 0x34],
+                ),
+                (
+                    SampleFormat::I32,
+                    SampleSlice::I32(&[-2, 0x0102_0304]),
+                    vec![0xFF, 0xFF, 0xFF, 0xFE, 1, 2, 3, 4],
+                ),
+                (
+                    SampleFormat::I64,
+                    SampleSlice::I64(&[i64::MIN, 1]),
+                    [i64::MIN.to_be_bytes(), 1i64.to_be_bytes()].concat(),
+                ),
+                (
+                    SampleFormat::F32,
+                    SampleSlice::F32(&[-0.0, nan]),
+                    vec![0x80, 0, 0, 0, 0x7F, 0xA0, 0x00, 0x01],
+                ),
+                (
+                    SampleFormat::F64,
+                    SampleSlice::F64(&[f64::from_bits(1), wide_nan]),
+                    [1u64.to_be_bytes(), 0xFFF0_0000_0000_0007u64.to_be_bytes()].concat(),
+                ),
+            ];
+            for (format, samples, want) in cases {
+                let spec = ImageSpec::new(2, 1, 1, format).expect("sizes");
+                let bytes = written(&fits(Strict), &Document::from(spec), &[samples]);
+                let unit = &units(&bytes)[0];
+                assert_eq!(unit.data[..want.len()], want, "{format:?}");
+                assert!(
+                    unit.data[want.len()..].iter().all(|&b| b == 0),
+                    "{format:?}: the data fill"
+                );
+                let end = 80 * unit.records.len();
+                assert!(
+                    unit.header[end..].iter().all(|&b| b == b' '),
+                    "{format:?}: the header fill"
+                );
+                assert_eq!(unit.data.len(), BLOCK, "{format:?}");
+            }
+        }
+
+        /// Nothing is generated: no `BLANK`, `DATE` or reserved record and no substituted
+        /// sample; a caller's `BLANK` beside integer samples is written as stated, where the
+        /// samples are stored through the Table 11 flip too.
+        #[test]
+        fn the_nothing_generated_row() {
+            use SampleFormat::{I16, U16, U32, U64};
+            for (format, blank) in [(U16, "-32768"), (U32, "0"), (U64, "-1"), (I16, "7")] {
+                let document = Document::from(with(image(format, 1), &[lit("BLANK", blank)]));
+                let plan = plan(&fits(Strict), &document);
+                assert_eq!(on(&plan, Some(0), 0), [], "{format:?}");
+                let records = hdu(&write_zeros(&fits(Strict), &document), 0);
+                let want = format!("BLANK   = {blank:>20}");
+                assert_eq!(records.iter().filter(|r| r.starts_with("BLANK")).count(), 1);
+                assert!(records.contains(&want), "{format:?}: {records:?}");
+            }
+            // A plain image, and a sample equal to a stated `BLANK`: nothing originated, and
+            // the sample stored as supplied.
+            let document = Document::from(with(
+                ImageSpec::new(2, 1, 1, U16).expect("sizes"),
+                &[lit("BLANK", "-32768")],
+            ));
+            let bytes = written(&fits(Strict), &document, &[SampleSlice::U16(&[0, 1])]);
+            let unit = &units(&bytes)[0];
+            assert_eq!(unit.data[..4], [0x80, 0x00, 0x80, 0x01]);
+            let plain = write_zeros(&fits(Strict), &Document::from(image(U16, 1)));
+            let names = units(&plain)[0]
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                [
+                    "SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "BSCALE", "BZERO", "END"
+                ]
+            );
+        }
+
+        /// Value text of at most 20 characters is right-justified to byte 30; a short string
+        /// is padded inside its quotes under `FitsStringPadding::Eight`, and not under
+        /// `Natural`.
+        #[test]
+        fn the_value_text_to_byte_30_and_eight_padding_row() {
+            let keywords = [
+                lit("N", "12"),
+                lit("WIDE", &"1".repeat(20)),
+                string("S", "M31"),
+            ];
+            assert_eq!(
+                cards(&fits(Strict), &keywords),
+                [
+                    "N       =                   12",
+                    "WIDE    = 11111111111111111111",
+                    "S       = 'M31     '",
+                ]
+            );
+            let natural = fits(Strict).with_fits_string_padding(FitsStringPadding::Natural);
+            assert_eq!(cards(&natural, &keywords)[2], "S       = 'M31'");
+        }
+
+        /// An empty comment is a bare slash, so `Some("")` stays distinct from `None`, on the
+        /// bytes and in the reread.
+        #[test]
+        fn the_empty_comment_is_a_bare_slash_row() {
+            let keywords = [
+                lit("N", "1"),
+                lit("N", "1").with_comment(""),
+                string("S", "a"),
+                string("S", "a").with_comment(""),
+            ];
+            assert_eq!(
+                cards(&fits(Strict), &keywords),
+                [
+                    "N       =                    1",
+                    "N       =                    1 /",
+                    "S       = 'a       '",
+                    "S       = 'a       ' /",
+                ]
+            );
+            reread_comments(&keywords);
+        }
+
+        #[cfg(feature = "read")]
+        fn reread_comments(keywords: &[Keyword]) {
+            use astroframe::Reader;
+            let document = Document::from(with(image(SampleFormat::U8, 1), keywords));
+            let bytes = write_zeros(&fits(Strict), &document);
+            let mut reader = Reader::sequential(std::io::Cursor::new(bytes)).expect("reads");
+            assert!(reader.next_image().expect("an image"));
+            let header = reader.current_header().expect("a header");
+            let comments: Vec<_> = header
+                .keywords()
+                .iter()
+                .skip(5)
+                .map(|k| k.comment().map(str::to_owned))
+                .collect();
+            assert_eq!(
+                comments,
+                [None, Some(String::new()), None, Some(String::new())]
+            );
+        }
+
+        #[cfg(not(feature = "read"))]
+        fn reread_comments(_: &[Keyword]) {}
+
+        /// The fit sequence gives up the standard's recommendations (the padding, then the
+        /// space before the slash) before it leaves out any of the caller's text, and for a
+        /// `HIERARCH` record ends at the tightest shape the reader folds.
+        #[test]
+        fn the_fit_sequence_row() {
+            let c = |n: usize| "c".repeat(n);
+            let cases = [
+                (
+                    string("K", "abc").with_comment(&c(57)),
+                    format!("K       = 'abc     ' / {}", c(57)),
+                ),
+                (
+                    string("K", "abc").with_comment(&c(59)),
+                    format!("K       = 'abc     '/{}", c(59)),
+                ),
+                (
+                    string("K", "abc").with_comment(&c(62)),
+                    format!("K       = 'abc' / {}", c(62)),
+                ),
+                (
+                    string("K", "abc").with_comment(&c(64)),
+                    format!("K       = 'abc'/{}", c(64)),
+                ),
+                (
+                    lit("N", "1").with_comment(&c(47)),
+                    format!("N       =                    1 / {}", c(47)),
+                ),
+                (
+                    lit("N", "1").with_comment(&c(66)),
+                    format!("N       = 1 / {}", c(66)),
+                ),
+                (
+                    lit("N", "1").with_comment(&c(68)),
+                    format!("N       = 1/{}", c(68)),
+                ),
+                (
+                    string("ESO DET CHIP", &"x".repeat(53)),
+                    format!("HIERARCH ESO DET CHIP = '{}'", "x".repeat(53)),
+                ),
+                (
+                    string("ESO DET CHIP", &"x".repeat(56)),
+                    format!("HIERARCH ESO DET CHIP='{}'", "x".repeat(56)),
+                ),
+            ];
+            for (keyword, want) in cases {
+                assert_eq!(
+                    cards(&fits(Strict), &[keyword.clone()]),
+                    [want],
+                    "{keyword:?}"
+                );
+            }
+        }
+
+        /// Long strings use `CONTINUE` with 67-character substrings, the comment on the last
+        /// record.
+        #[test]
+        fn the_continue_with_67_character_substrings_row() {
+            let x = |n: usize| "x".repeat(n);
+            let keyword = string("K", &x(140)).with_comment("c");
+            assert_eq!(
+                cards(&fits(Strict), &[keyword]),
+                [
+                    format!("K       = '{}&'", x(67)),
+                    format!("CONTINUE  '{}&'", x(67)),
+                    format!("CONTINUE  '{}' / c", x(6)),
+                ]
+            );
+        }
+
+        /// Commentary is split only under `COMMENT`, `HISTORY` and the blank name, with cuts
+        /// moved off the characters the reader trims; under another name it is one record.
+        #[test]
+        fn the_commentary_splitting_row() {
+            let e = |n: usize| "e".repeat(n);
+            for name in ["COMMENT", "HISTORY", ""] {
+                let keyword = commentary(name, &e(73));
+                let head = format!("{name:<8}");
+                assert_eq!(
+                    cards(&fits(Strict), &[keyword]),
+                    [format!("{head}{}", e(72)), format!("{head}e")],
+                    "{name:?}"
+                );
+            }
+            // The 72-character window after `a` holds blanks alone, so the cut is at 72 and
+            // the blanks that end each piece stay inside the next.
+            let text = format!("a{}b", " ".repeat(100));
+            assert_eq!(
+                cards(&fits(Strict), &[commentary("HISTORY", &text)]),
+                [
+                    "HISTORY a".to_owned(),
+                    "HISTORY".to_owned(),
+                    format!("HISTORY {}b", " ".repeat(28)),
+                ]
+            );
+            let short = commentary("NOTES", &e(70));
+            assert_eq!(
+                cards(&fits(Strict), &[short]),
+                [format!("NOTES   {}", e(70))]
+            );
+            let long = commentary("NOTES", &e(73));
+            assert_eq!(alone(Strict, long.clone()), [LOST_TF]);
+            assert_eq!(cards(&fits(Strict), &[long]), Vec::<String>::new());
+        }
+    }
 }
 
 /// What the bytes read back as through this crate's reader: the keyword tuples under both
