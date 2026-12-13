@@ -21,8 +21,11 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::header::{ColorSpace, Format, Orientation, PixelStorage};
+use crate::keyword_text::{lex_integer, lex_logical, lex_number};
 use crate::limits::Limits;
-use crate::metadata::{ByteOrder, DisplayFunction, Keyword, Property, PropertyValue, Resolution};
+use crate::metadata::{
+    ByteOrder, DisplayFunction, Keyword, Property, PropertyValue, Resolution, ValueKind,
+};
 use crate::normalize::{SampleRange, Scaling};
 use crate::samples::SampleFormat;
 use crate::spec::{Document, FeedOrder, ImageSpec};
@@ -46,7 +49,7 @@ macro_rules! lenient_value {
 /// The `detail` of a `NotWritten`, `Conformance` finding under `Strict`: what was found and the
 /// section that forbids it, then the setting that writes it. A string literal, so the finding
 /// allocates nothing.
-#[cfg_attr(not(feature = "fits"), allow(unused_macros))]
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(unused_macros))]
 macro_rules! strict_not_written {
     ($found:literal, $section:literal) => {
         concat!(
@@ -64,7 +67,7 @@ macro_rules! strict_not_written {
 
 /// The `detail` of a `Refused`, `Conformance` finding under `Strict`: both corrections, the
 /// caller's own and the setting's.
-#[cfg_attr(not(test), allow(unused_macros))]
+#[cfg_attr(not(feature = "xisf"), allow(unused_macros))]
 macro_rules! strict_refused {
     ($found:literal, $section:literal, $correction:literal, $lenient_writes:literal) => {
         concat!(
@@ -84,7 +87,7 @@ macro_rules! strict_refused {
 }
 
 /// The `detail` of a `NonConforming` finding under `Lenient`.
-#[cfg_attr(not(feature = "fits"), allow(unused_macros))]
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(unused_macros))]
 macro_rules! lenient_written {
     ($found:literal, $section:literal) => {
         concat!(
@@ -97,6 +100,62 @@ macro_rules! lenient_written {
             lenient_value!()
         )
     };
+}
+
+/// The two details of a rule `Conformance` moves: the `Strict` one and the `Lenient` one.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
+struct Rule {
+    strict: &'static str,
+    lenient: &'static str,
+}
+
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(unused_macros))]
+macro_rules! rule {
+    ($found:literal, $section:literal) => {
+        Rule {
+            strict: strict_not_written!($found, $section),
+            lenient: lenient_written!($found, $section),
+        }
+    };
+}
+
+/// The keyword a finding is on: its list, its index there, and the keyword.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
+struct On<'a> {
+    scope: Option<usize>,
+    at: usize,
+    keyword: &'a Keyword,
+}
+
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
+impl On<'_> {
+    fn finding(&self, effect: Effect, cause: Cause, detail: &'static str) -> Finding {
+        Finding::on_keyword(self.scope, self.at, self.keyword, effect, cause, detail)
+    }
+
+    /// An item's findings: its one difference finding, then, under `Lenient`, its one
+    /// `NonConforming` finding.
+    fn outcome(
+        &self,
+        difference: Option<(Effect, Cause, &'static str)>,
+        nonconforming: Option<&'static str>,
+    ) -> Vec<Finding> {
+        let mut out: Vec<Finding> = difference
+            .map(|(effect, cause, detail)| self.finding(effect, cause, detail))
+            .into_iter()
+            .collect();
+        out.extend(
+            nonconforming
+                .map(|detail| self.finding(Effect::NonConforming, Cause::Conformance, detail)),
+        );
+        out
+    }
+
+    fn lost(&self, cause: Cause, detail: &'static str) -> Vec<Finding> {
+        self.outcome(Some((Effect::NotWritten, cause, detail)), None)
+    }
 }
 
 // ------------------------------------------------------------------ the plan
@@ -564,7 +623,7 @@ impl Finding {
 
     /// A finding on the keyword at `position` of the list `image` selects (`None`: the
     /// document's). The keyword is held by reference count, removed or not.
-    #[cfg_attr(not(feature = "fits"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
     fn on_keyword(
         image: Option<usize>,
         position: usize,
@@ -1027,12 +1086,23 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
                     &mut findings,
                 );
             }
-            Format::Xisf => findings.extend(refusals.into_iter().flatten()),
+            Format::Xisf => {
+                let unit = XisfUnit {
+                    rules,
+                    reader,
+                    coding,
+                    digest,
+                    order,
+                    place,
+                    creator,
+                };
+                header = steps_xisf(unit, document, &images, refusals, &mut findings);
+            }
         }
     }
     let mut unit = Unit::new(target, document, &images, coding, digest, place, fits);
-    if target == Format::Fits {
-        unit.block_text = header;
+    if walked {
+        unit.header = header;
     }
     WritePlan {
         document: document.clone(),
@@ -1638,9 +1708,10 @@ struct Unit {
     compressed: bool,
     checksum: bool,
     location: BlockLocation,
-    /// `H`: on XISF, as far as the description's blocks make it, the text of every inline and
-    /// embedded block; on FITS, the largest header, which the writer lays out whole.
-    block_text: u64,
+    /// `H`: on XISF the header's upper bound, `F + 20n`, which holds the text of every inline
+    /// and embedded block; on FITS the largest header, which the writer lays out whole. Before
+    /// the walk sets it, or when the walk stops at step 1, the XISF block text alone.
+    header: u64,
     /// The attached property blocks: their total length, the largest one, and the compression
     /// it is stored under.
     attached_properties: u64,
@@ -1710,7 +1781,7 @@ impl Unit {
             compressed: coding.is_some(),
             checksum: digest.is_some(),
             location: place.location,
-            block_text: 0,
+            header: 0,
             attached_properties: 0,
             largest_property: 0,
             property_coding: None,
@@ -1767,7 +1838,7 @@ impl Unit {
                 self.largest_property,
             )
         });
-        self.block_text = header;
+        self.header = header;
     }
 
     fn residency(&self, sink: SinkKind, supply: Supply) -> Residency {
@@ -1798,7 +1869,7 @@ impl Unit {
         {
             working = working.max(split_buffers(coding, self.largest_property));
         }
-        let mut bytes = working.saturating_add(self.block_text);
+        let mut bytes = working.saturating_add(self.header);
         if keeps_blocks {
             if self.compressed {
                 // The opener builds the stored forms of the attached property blocks, and a
@@ -2234,6 +2305,104 @@ fn steps_fits(
         .unwrap_or(0)
 }
 
+// ------------------------------------------------------------------ XISF: steps 4 to 6
+
+/// The settings the XISF steps after 2c read.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "xisf"), allow(dead_code))]
+struct XisfUnit<'a> {
+    rules: Conformance,
+    reader: Limits,
+    coding: Option<Compression>,
+    digest: Option<Checksum>,
+    order: ByteOrder,
+    place: Place,
+    creator: Creator<'a>,
+}
+
+/// The XISF steps after the first note of 4a, in station order: the rest of 4a, 4b, 4c, then
+/// 5.1 to 5.6 per image, 6a, 6b and 6c. Returns the header's upper bound.
+#[cfg(feature = "xisf")]
+fn steps_xisf(
+    unit: XisfUnit<'_>,
+    document: &Document,
+    reports: &[ImageReport],
+    refusals: Vec<Option<Finding>>,
+    findings: &mut Vec<Finding>,
+) -> u64 {
+    xisf_items::steps(unit, document, reports, refusals, findings)
+}
+
+/// A build without the `xisf` feature refuses an XISF target at step 1b, so no step after it
+/// runs.
+#[cfg(not(feature = "xisf"))]
+fn steps_xisf(
+    _unit: XisfUnit<'_>,
+    _document: &Document,
+    _reports: &[ImageReport],
+    _refusals: Vec<Option<Finding>>,
+    _findings: &mut Vec<Finding>,
+) -> u64 {
+    0
+}
+
+/// The `Note`, `ReaderLimits` of step 6c for one cap the output exceeds.
+fn limit_note(cap: &str, limit: u64, found: u64) -> Finding {
+    Finding::new(
+        None,
+        Item::Document,
+        Effect::Note,
+        Cause::ReaderLimits,
+        format!(
+            "`Limits::{cap}` is {limit}, and the output reaches {found}: a reader at these \
+             limits refuses it; raise the limit on the reading side to read it"
+        ),
+    )
+}
+
+/// Step 6c's caps both targets measure alike: the image count, and each image's samples and
+/// its sample bytes at the written width, which is what `read_samples` fills.
+fn notes_on_images(
+    limits: Limits,
+    document: &Document,
+    reports: &[ImageReport],
+    findings: &mut Vec<Finding>,
+) {
+    let count = document.images().len() as u64;
+    if count > u64::from(limits.images_per_source) {
+        findings.push(limit_note(
+            "images_per_source",
+            limits.images_per_source.into(),
+            count,
+        ));
+    }
+    let samples = document
+        .images()
+        .iter()
+        .map(|image| image.sample_count() as u64)
+        .max()
+        .unwrap_or(0);
+    if samples > limits.total_samples {
+        findings.push(limit_note("total_samples", limits.total_samples, samples));
+    }
+    let decoded = document
+        .images()
+        .iter()
+        .zip(reports)
+        .map(|(image, report)| {
+            (image.sample_count() as u64).saturating_mul(u64::from(report.written_format.bytes()))
+        })
+        .max()
+        .unwrap_or(0);
+    if decoded > limits.decoded_output_bytes {
+        findings.push(limit_note(
+            "decoded_output_bytes",
+            limits.decoded_output_bytes,
+            decoded,
+        ));
+    }
+}
+
 /// A header of `records` records, padded to whole 2880-byte blocks. A length that does not
 /// compute is step 6a's to refuse; the figure saturates.
 fn header_bytes(records: u64) -> u64 {
@@ -2312,18 +2481,8 @@ fn step_6c_fits(
     dataless: bool,
     findings: &mut Vec<Finding>,
 ) {
-    let mut note = |cap: &str, limit: u64, found: u64| {
-        findings.push(Finding::new(
-            None,
-            Item::Document,
-            Effect::Note,
-            Cause::ReaderLimits,
-            format!(
-                "`Limits::{cap}` is {limit}, and the output reaches {found}: a reader at these \
-                 limits refuses it; raise the limit on the reading side to read it"
-            ),
-        ));
-    };
+    notes_on_images(limits, document, reports, findings);
+    let mut note = |cap: &str, limit: u64, found: u64| findings.push(limit_note(cap, limit, found));
     let largest = |measure: &dyn Fn(&ImageSpec, &ImageReport) -> u64| {
         document
             .images()
@@ -2333,21 +2492,6 @@ fn step_6c_fits(
             .max()
             .unwrap_or(0)
     };
-    let count = document.images().len() as u64;
-    if count > u64::from(limits.images_per_source) {
-        note("images_per_source", limits.images_per_source.into(), count);
-    }
-    let samples = largest(&|image, _| image.sample_count() as u64);
-    if samples > limits.total_samples {
-        note("total_samples", limits.total_samples, samples);
-    }
-    // What `read_samples` fills: the written format at its native width.
-    let decoded = largest(&|image, report| {
-        (image.sample_count() as u64).saturating_mul(u64::from(report.written_format.bytes()))
-    });
-    if decoded > limits.decoded_output_bytes {
-        note("decoded_output_bytes", limits.decoded_output_bytes, decoded);
-    }
     // One staging row: a row of one plane at the stored width.
     let row = largest(&|image, report| {
         u64::from(image.width()) * u64::from(report.stored_format.bytes())
@@ -2387,6 +2531,1942 @@ fn step_6c_fits(
     }
 }
 
+/// Every byte in 0x20 to 0x7E, the character set of a FITS header (FITS 4.0 §3.2), which XISF
+/// §11.6 holds a `FITSKeyword` to.
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
+fn printable(text: &str) -> bool {
+    text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// The facts of one HDU that its owned keywords state.
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
+struct Hdu {
+    #[cfg_attr(not(feature = "fits"), allow(dead_code))]
+    primary: bool,
+    dataless: bool,
+    /// `NAXIS1` … `NAXISn`.
+    axes: Vec<u64>,
+    bitpix: i64,
+    pair: (f64, f64),
+    /// The file has more than one HDU.
+    several: bool,
+}
+
+/// A keyword the writer owns on a FITS target, by exact name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Owned {
+    Simple,
+    Xtension,
+    Bitpix,
+    Naxis,
+    NaxisN(u16),
+    Pcount,
+    Gcount,
+    Extend,
+    Bscale,
+    Bzero,
+    Inherit,
+    Sum,
+    End,
+    Continue,
+}
+
+/// The BITPIX values of FITS 4.0 Table 8.
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
+const TABLE_8: [i64; 6] = [8, 16, 32, 64, -32, -64];
+
+#[cfg_attr(not(feature = "fits"), allow(dead_code))]
+fn owned(keyword: &Keyword) -> Option<Owned> {
+    owned_name(keyword.name(), keyword.value_kind())
+}
+
+/// [`owned`] on a name and a kind: an XISF target reads the name as its reader reports it,
+/// trimmed.
+fn owned_name(name: &str, kind: ValueKind) -> Option<Owned> {
+    Some(match name {
+        "SIMPLE" => Owned::Simple,
+        "XTENSION" => Owned::Xtension,
+        "BITPIX" => Owned::Bitpix,
+        "NAXIS" => Owned::Naxis,
+        "PCOUNT" => Owned::Pcount,
+        "GCOUNT" => Owned::Gcount,
+        "EXTEND" => Owned::Extend,
+        "BSCALE" => Owned::Bscale,
+        "BZERO" => Owned::Bzero,
+        "INHERIT" => Owned::Inherit,
+        "CHECKSUM" | "DATASUM" => Owned::Sum,
+        "END" => Owned::End,
+        "CONTINUE" if kind != ValueKind::Commentary => Owned::Continue,
+        name => {
+            // `NAXISn` by exact name: a positive counter of up to three digits, no leading
+            // zero. `NAXIS01` and `NAXIS0` are not `NAXISn`.
+            let digits = name.strip_prefix("NAXIS")?;
+            let counter = (1..=3).contains(&digits.len())
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && !digits.starts_with('0');
+            return counter
+                .then(|| digits.parse().ok().map(Owned::NaxisN))
+                .flatten();
+        }
+    })
+}
+
+/// The copy's value as the reader lexes a structural card: never a string.
+#[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
+fn lexed(keyword: &Keyword) -> Option<&str> {
+    (keyword.value_kind() != ValueKind::CharacterString).then(|| keyword.value().trim_ascii())
+}
+impl Hdu {
+    #[cfg_attr(not(feature = "fits"), allow(dead_code))]
+    fn mandatory(owned: Owned) -> bool {
+        matches!(
+            owned,
+            Owned::Simple
+                | Owned::Xtension
+                | Owned::Bitpix
+                | Owned::Naxis
+                | Owned::NaxisN(_)
+                | Owned::Pcount
+                | Owned::Gcount
+        )
+    }
+
+    #[cfg_attr(not(feature = "fits"), allow(dead_code))]
+    fn may_appear(&self, owned: Owned, carried: bool) -> bool {
+        match owned {
+            Owned::Simple | Owned::Extend => self.primary,
+            Owned::Xtension | Owned::Pcount | Owned::Gcount => !self.primary,
+            Owned::Bitpix | Owned::Naxis | Owned::Bscale | Owned::Bzero => true,
+            Owned::NaxisN(n) => usize::from(n) <= self.axes.len(),
+            Owned::Inherit => carried,
+            Owned::Sum | Owned::End | Owned::Continue => false,
+        }
+    }
+
+    /// Whether the writer formats a card of this name when no copy agrees.
+    #[cfg_attr(not(feature = "fits"), allow(dead_code))]
+    fn writer_formats(&self, owned: Owned) -> bool {
+        match owned {
+            Owned::Extend => self.primary && self.several,
+            Owned::Bscale | Owned::Bzero => self.pair != (1.0, 0.0),
+            Owned::Inherit | Owned::Sum | Owned::End | Owned::Continue => false,
+            other => Hdu::mandatory(other) && self.may_appear(other, false),
+        }
+    }
+
+    /// Whether a copy agrees: a value of the type §4.4 gives the keyword, equal to the fact.
+    #[cfg_attr(not(any(feature = "fits", feature = "xisf")), allow(dead_code))]
+    fn agrees(&self, owned: Owned, keyword: &Keyword, inherit: bool) -> bool {
+        if owned == Owned::Xtension {
+            return keyword.value_kind() == ValueKind::CharacterString
+                && keyword.value().trim_ascii_end() == "IMAGE";
+        }
+        let Some(text) = lexed(keyword) else {
+            return false;
+        };
+        let integer = lex_integer(text);
+        let fact = |n: u64| integer.is_some_and(|v| u64::try_from(v) == Ok(n));
+        match owned {
+            Owned::Simple => lex_logical(text) == Some(true),
+            Owned::Bitpix if self.dataless => integer.is_some_and(|v| TABLE_8.contains(&v)),
+            Owned::Bitpix => integer == Some(self.bitpix),
+            Owned::Naxis => fact(self.axes.len() as u64),
+            Owned::NaxisN(n) => fact(self.axes.get(usize::from(n) - 1).copied().unwrap_or(1)),
+            Owned::Pcount => fact(0),
+            Owned::Gcount => fact(1),
+            Owned::Extend if self.several => lex_logical(text) == Some(true),
+            Owned::Extend => lex_logical(text).is_some(),
+            Owned::Bscale => lex_number(text) == Some(self.pair.0),
+            Owned::Bzero => lex_number(text) == Some(self.pair.1),
+            Owned::Inherit => lex_logical(text) == Some(inherit),
+            Owned::Xtension | Owned::Sum | Owned::End | Owned::Continue => false,
+        }
+    }
+}
+
+/// The rules of an XISF target: steps 4 to 6 after the left-out-list note, the rule tiers every
+/// keyword and property passes through, the image attributes, the block settings as they fall
+/// on each image, and the header's upper bound, through the one length function
+/// `xisf/encode.rs` holds.
+#[cfg(feature = "xisf")]
+mod xisf_items {
+    use std::borrow::Cow;
+    use std::collections::HashSet;
+
+    use super::{
+        BlockLocation, ByteOrder, Cause, Checksum, Codec, ColorSpace, Compression, Conformance,
+        DisplayFunction, Document, Effect, Finding, GENERATED, Hdu, ImageReport, ImageSpec, Item,
+        Keyword, MAX_SUBBLOCK, On, Orientation, Owned, PixelStorage, Property, PropertyValue,
+        Refusal, Resolution, Rule, SampleFormat, Subblocks, ValueKind, XisfUnit, display_bits,
+        is_xml_char, limit_note, notes_on_images, owned_name, printable, resolve, subblock,
+        table_11_bzero, xisf_name,
+    };
+    use crate::header::ImageType;
+    use crate::keyword_text::{
+        escape, hierarch, is_commentary_name, is_name, is_value, quoted_content, zero_led,
+    };
+    use crate::metadata::{BlockBytes, BlockDimensions, PropertyType, ResolutionUnit};
+    use crate::xisf::encode::{
+        self, Dimensions, Encoding, ImageText, Length, Location, PropertyText, Stored,
+    };
+    use crate::xisf::scalars;
+
+    /// The text `XISF:CreatorApplication` and `XISF:CreatorModule` state when nothing else does.
+    const CREATOR: &str = concat!("astroframe ", env!("CARGO_PKG_VERSION"));
+
+    // ---------------------------------------------------------------- details
+
+    // Tier 1: writer-owned.
+    const SUMS: &str = "CHECKSUM and DATASUM describe the bytes of a FITS HDU this unit does not \
+         have; not written";
+    const CONTINUE: &str = "a valued CONTINUE would append to the string before it; not written";
+    const GUEST_AGREES: &str = "a document keyword under a name the FITS writer owns states a \
+         fact about a data-less primary HDU, which an XISF unit does not have; it agrees with one, \
+         and is not written under any image";
+    const GUEST_DISAGREES: &str = "a document keyword under a name the FITS writer owns states a \
+         fact about a data-less primary HDU, which an XISF unit does not have; it disagrees with \
+         one, and is not written under any image";
+    const FLIP_AGREES: &str = "beside unsigned samples the stored format states what this card \
+         stated, and a FITS-aware consumer would apply the offset a second time; not written";
+    const FLIP_DISAGREES: &str = "beside unsigned samples this card states another scaling than \
+         the image's, and a FITS-aware consumer would apply it; not written";
+    const FLIP_BLANK: &str = "BLANK names a value of the signed FITS array, and the block stores \
+         the unsigned one; XISF has no element that marks an undefined sample; not written";
+    const GENERATED_COPY: &str = "a copy of a property the writer generates, which describes the \
+         source's header and encoder; not written, and the writer's own is";
+
+    // Tier 2: no form the reader reads back.
+    const KEYWORD_CHAR: &str = "the keyword holds a character outside the XML 1.0 `Char` \
+         production, which no XML document holds; not written";
+    const FOLDED: &str = "the reader folds this name and value into another keyword name \
+         (`HIERARCH`); not written";
+    const READ_AS_STRING: &str = "the reader reads this value, which opens with a quoted string, \
+         as a character string; not written";
+    const COMMENT_CHAR: &str = "the comment holds a character outside the XML 1.0 `Char` \
+         production, which no XML document holds; the comment is not written";
+    const PROPERTY_CHAR: &str = "the property's identifier, type name, value or format holds a \
+         character outside the XML 1.0 `Char` production, which no XML document holds; not \
+         written";
+    const PROPERTY_COMMENT_CHAR: &str = "the property's comment holds a character outside the XML \
+         1.0 `Char` production, which no XML document holds; the comment is not written";
+    const UNFETCHED: &str = "the block's bytes were never fetched, so there is nothing to write; \
+         fetch them with `Reader::read_property_blocks` or `Reader::read_property_block` and \
+         attach them with `Property::with_bytes` before planning";
+    const UNAVAILABLE: &str = "the reader could not hand the block's bytes over, so there is \
+         nothing to write";
+    const CONTRADICTS: &str = "the bytes contradict the type and dimensions they are stated \
+         with, and the reader's fetch refuses such a block; expected a vector type's `Vector`, a \
+         matrix type's `Matrix` or `Unspecified` otherwise, of dimensions × item size bytes";
+
+    // Tier 3: what a specification alone forbids.
+    const NAME: Rule = rule!(
+        "a keyword name outside `[A-Z0-9_-]{1,8}`",
+        "XISF 1.0 §11.6.1"
+    );
+    const BLANK_COMMENTARY: Rule = rule!("blank-named commentary", "XISF 1.0 §11.6.1");
+    const ZERO_LED: Rule = rule!(
+        "a reserved indexed root with a zero or zero-led counter",
+        "XISF 1.0 §11.6.1, FITS 4.0 §4.1.2.1, §8.2"
+    );
+    const CHARSET: Rule = rule!(
+        "a character outside 0x20 to 0x7E in the keyword's name or value",
+        "XISF 1.0 §11.6, FITS 4.0 §3.2"
+    );
+    const COMMENTARY_CHARSET: Rule = rule!(
+        "a character outside 0x20 to 0x7E in commentary text",
+        "XISF 1.0 §11.6, FITS 4.0 §3.2"
+    );
+    const COMMENT_CHARSET: Rule = rule!(
+        "a character outside 0x20 to 0x7E in the comment, which alone is left out",
+        "XISF 1.0 §11.6, FITS 4.0 §3.2"
+    );
+    const NOT_A_VALUE: Rule = rule!(
+        "a value that is not a FITS value",
+        "XISF 1.0 §11.6, FITS 4.0 §4.2"
+    );
+    const VALUED_COMMENTARY: Rule = rule!("COMMENT or HISTORY with a value", "XISF 1.0 §11.6.1");
+    const ORPHAN: Rule = rule!(
+        "commentary named CONTINUE, which continues nothing",
+        "FITS 4.0 §4.2.1.2"
+    );
+    const NOT_XISF: Rule = rule!(
+        "a `Metadata` property outside the `XISF:` namespace",
+        "XISF 1.0 §11.4"
+    );
+    const METADATA_TYPE: Rule = rule!(
+        "an identifier §11.4.2 defines, stated with another type",
+        "XISF 1.0 §11.4.2"
+    );
+    const IMAGE_TYPE: Rule = rule!(
+        "an identifier §11.5.3 defines, stated with another type",
+        "XISF 1.0 §11.5.3"
+    );
+    const IDENTIFIER: Rule = rule!(
+        "an identifier outside the §8.4.1 pattern",
+        "XISF 1.0 §8.4.1"
+    );
+    const REPEATED: Rule = rule!("an identifier repeated on one object", "XISF 1.0 §8.4.1");
+    const SCALAR_TEXT: Rule = rule!(
+        "value text outside the grammar or the range of its type",
+        "XISF 1.0 §11.1.4, §11.1.5"
+    );
+    const VECTOR_TEXT: Rule = rule!(
+        "a vector or matrix type with a text value",
+        "XISF 1.0 §11.1.8, §11.1.9"
+    );
+    const BYTES_UNDER_SCALAR: Rule = rule!(
+        "raw bytes under a scalar, complex or `TimePoint` type",
+        "XISF 1.0 §11.1.4, §11.1.5, §11.1.7"
+    );
+    const STRING_BLOCK: Rule = rule!(
+        "a `String` block that is not UTF-8, or holds the byte 0x00",
+        "XISF 1.0 §8.4.4.3"
+    );
+    const ZERO_LENGTH: Rule = rule!(
+        "a zero-length block under a type that is not a vector or matrix",
+        "XISF 1.0 §10"
+    );
+    const OTHER_TYPE: Rule = rule!(
+        "a type name the specification does not define",
+        "XISF 1.0 §8.4.4"
+    );
+    const SOLUTION: Rule = rule!(
+        "the members of an `AstrometricSolution:` namespace where another member is not written",
+        "XISF 1.0 §11.5.3.7.8"
+    );
+
+    // Tier 6: written, and a reread differs.
+    const COMMENTARY_RENAMED: &str = "commentary under a name other than COMMENT, HISTORY or \
+         CONTINUE, which the reader reports as a keyword of kind `Other` with an empty value";
+    const BLANK_VALUE: &str = "a keyword of kind `Other` under a commentary name with an empty \
+         or blank value, which the reader reports as commentary";
+    const NAME_BLANKS: &str = "blanks around the name, which the reader trims";
+    const VALUE_BLANKS: &str = "blanks around the value, which the reader trims";
+    const STRING_BLANKS: &str = "blanks at the end of the string, which the reader trims";
+
+    // Notes of step 4a.
+    const DOCUMENT_KEYWORDS: &str = "XISF has no document-scope keyword surface: the document \
+         keywords are written under every image, after its own, and a reread reports them there";
+    const NO_COMMENT: &str = "a `FITSKeyword` always carries a comment (XISF 1.0 §11.6.1): a \
+         keyword with none is written with an empty one, and a reread reports it";
+    const BOTH_SCOPES: &str = "the document properties and the image properties are merged \
+         into one view on a reread, the document's first";
+    const NO_COLOR_SPACE: &str = "no colour space on several channels is written as none, which \
+         a reader takes as Gray, the later channels alpha; none is inferred from the channel count";
+
+    // Image attributes, step 5.3.
+    macro_rules! attribute_rule {
+        ($found:literal, $section:literal, $correction:literal, $lenient_writes:literal) => {
+            Rule {
+                strict: strict_refused!($found, $section, $correction, $lenient_writes),
+                lenient: lenient_written!($found, $section),
+            }
+        };
+    }
+    const BOUNDS: Rule = attribute_rule!(
+        "a float image with no `bounds`",
+        "XISF 1.0 §11.5.1, §8.5.5",
+        "state a range in `ImageSpec::bounds`",
+        "the image without one"
+    );
+    const RGB_FEW: Rule = attribute_rule!(
+        "`colorSpace=\"RGB\"` on fewer than three channels",
+        "XISF 1.0 §8.5.1, §11.5.2",
+        "state `ColorSpace::Gray` or none",
+        "the attribute"
+    );
+    const IMAGE_TYPE_SPELLING: Rule = attribute_rule!(
+        "an `imageType` outside Table 12",
+        "XISF 1.0 §11.5.1",
+        "state one of Table 12's spellings or none",
+        "the text"
+    );
+    const ORIENTATION_SPELLING: Rule = attribute_rule!(
+        "an `orientation` outside its eight spellings",
+        "XISF 1.0 §11.5.2",
+        "state one of the eight or none",
+        "the text"
+    );
+    const ID_PATTERN: Rule = attribute_rule!(
+        "an image `id` outside `[_a-zA-Z][_a-zA-Z0-9]*`",
+        "XISF 1.0 §11.5.2",
+        "state an identifier of that pattern or none",
+        "the text"
+    );
+    const ID_REPEATED: Rule = attribute_rule!(
+        "an image `id` repeated within the unit",
+        "XISF 1.0 §11.5.2",
+        "clear or rename it on the later images",
+        "every occurrence"
+    );
+    const UUID: Rule = attribute_rule!(
+        "a `uuid` that is not a canonical version 4 UUID in lower case",
+        "XISF 1.0 §11.5.2",
+        "state one or none",
+        "the text"
+    );
+    const CFA: Rule = attribute_rule!(
+        "a `ColorFilterArray` whose pattern is not its width times its height, holds a \
+         character outside `0RGBWCMY`, or has a zero dimension",
+        "XISF 1.0 §11.10.1",
+        "state a pattern that meets the rule or none",
+        "the element as stated"
+    );
+    const RESOLUTION_UNIT: Rule = attribute_rule!(
+        "a `Resolution` unit that is neither `inch` nor `cm`",
+        "XISF 1.0 §11.11.2",
+        "state `ResolutionUnit::Inch` or `ResolutionUnit::Centimetre`",
+        "the text"
+    );
+    const OFFSET_INFINITE: Rule = attribute_rule!(
+        "an infinite `offset`",
+        "XISF 1.0 §8.3.3; the schema's float pattern has no such spelling",
+        "state a finite one",
+        "`+Inf`"
+    );
+    const RESOLUTION_INFINITE: Rule = attribute_rule!(
+        "an infinite `Resolution` value",
+        "XISF 1.0 §8.3.3; the schema's float pattern has no such spelling",
+        "state finite ones",
+        "`+Inf`"
+    );
+    const DISPLAY_NON_FINITE: Rule = attribute_rule!(
+        "a non-finite `DisplayFunction` value",
+        "XISF 1.0 §8.3.3; the schema's float pattern has no such spelling",
+        "state finite ones",
+        "`+Inf`, `-Inf`, `NaN` or `-nan`"
+    );
+    const CIELAB: &str = "`ColorSpace::CieLab` has no XISF form this reader returns: it declines \
+         the position; expected Gray or RGB";
+    const OFFSET: &str = "a negative or NaN `offset` makes the reader decline the position; \
+         expected zero or above";
+    const RESOLUTION_VALUE: &str = "a `Resolution` value that is zero, negative or NaN makes the \
+         reader decline the position; expected values above zero";
+    const NAN_BITS: &str = "a NaN whose bits neither `NaN` nor `-nan` returns through the \
+         reader's parser, so no text carries it; expected one of those two";
+    const ATTRIBUTE_CHAR: &str = "the attribute holds a character outside the XML 1.0 `Char` \
+         production, which no XML document holds; expected text of Char alone";
+
+    // Step 5.4 and step 6.
+    const SHUFFLE_ONE_BYTE: &str = "shuffling one-byte samples is the identity, so the plain \
+         codec name is written";
+    const SHUFFLE_CUT: &str = "a shuffled block past 2^30 bytes is cut into subblocks of 2^30 \
+         under `Subblocks::Auto`, which no subblock exceeds";
+    const PROPERTY_BLOCK_CAP: &str = "the block is larger than `Limits::property_block_bytes`: a \
+         reader at these limits refuses to fetch it; raise the limit on the reading side to read \
+         it";
+    const SIZES: &str = "the unit's size, its header bound, blocks, Base64 or Base16 text and \
+         alignment gaps, does not compute in 64 bits; expected a unit whose size does";
+    const HEADER_BOUND: &str = "the header's upper bound is above the 2^32 - 1 bytes the \
+         preamble can state (XISF 1.0 §9.2); expected less header text";
+
+    // ---------------------------------------------------------------- the station
+
+    /// Who a keyword list belongs to, for the writer-owned names of tier 1.
+    enum Owner {
+        /// The document's: a FITS-owned name states a fact about a data-less primary.
+        Document(Hdu),
+        /// An image's, with the scaling pair its `BSCALE` and `BZERO` copies would state when
+        /// its samples are flipped.
+        Image(Option<Hdu>),
+    }
+
+    /// How an item is written: not at all, whole, or without its comment.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kept {
+        No,
+        Whole,
+        Bare,
+    }
+
+    /// What judging one keyword list found: its findings, the length its written keywords
+    /// add, and whether any is written, and any written with no comment.
+    #[derive(Default)]
+    struct Keywords {
+        findings: Vec<Finding>,
+        length: Length,
+        written: bool,
+        uncommented: bool,
+    }
+
+    /// What judging one property list found: its findings, and the written ones, each with
+    /// whether its comment is kept.
+    #[derive(Default)]
+    struct Properties<'a> {
+        findings: Vec<Finding>,
+        written: Vec<(&'a Property, bool)>,
+    }
+
+    /// The block text one object adds to the header: inline blocks, and embedded ones.
+    #[derive(Clone, Copy, Default)]
+    struct Text {
+        inline: u64,
+        embedded: u64,
+    }
+
+    /// Steps 4a (after its first note), 4b, 4c, 5.1 to 5.6 per image, 6a, 6b and 6c. Returns
+    /// the header's upper bound, `F + 20n`, saturated where it does not compute.
+    pub(super) fn steps(
+        unit: XisfUnit<'_>,
+        document: &Document,
+        reports: &[ImageReport],
+        refusals: Vec<Option<Finding>>,
+        findings: &mut Vec<Finding>,
+    ) -> u64 {
+        let lenient = unit.rules == Conformance::Lenient;
+        let dataless = Hdu {
+            primary: true,
+            dataless: true,
+            axes: Vec::new(),
+            bitpix: 8,
+            pair: (1.0, 0.0),
+            several: true,
+        };
+        let document_keywords = keywords(
+            None,
+            document.keywords(),
+            lenient,
+            &Owner::Document(dataless),
+        );
+        let mut image_keywords: Vec<Keywords> = document
+            .images()
+            .iter()
+            .zip(reports)
+            .enumerate()
+            .map(|(i, (image, report))| {
+                let flip = report.unsigned_offset.then(|| Hdu {
+                    primary: false,
+                    dataless: false,
+                    axes: Vec::new(),
+                    bitpix: 0,
+                    pair: (1.0, table_11_bzero(report.written_format).unwrap_or(0.0)),
+                    several: false,
+                });
+                keywords(Some(i), image.keywords(), lenient, &Owner::Image(flip))
+            })
+            .collect();
+        let mut document_properties = properties(None, document.properties(), lenient);
+        let mut image_properties: Vec<Properties<'_>> = document
+            .images()
+            .iter()
+            .enumerate()
+            .map(|(i, image)| properties(Some(i), image.properties(), lenient))
+            .collect();
+
+        // Step 4a: the notes, then the document keywords.
+        let generated = generated(unit);
+        if document_keywords.written {
+            findings.push(note(Cause::TargetFormat, DOCUMENT_KEYWORDS));
+        }
+        if document_keywords.uncommented || image_keywords.iter().any(|k| k.uncommented) {
+            findings.push(note(Cause::TargetFormat, NO_COMMENT));
+        }
+        if !document_properties.written.is_empty()
+            && image_properties.iter().any(|p| !p.written.is_empty())
+        {
+            findings.push(note(Cause::TargetFormat, BOTH_SCOPES));
+        }
+        for (id, ..) in &generated {
+            if !document.properties().iter().any(|p| p.id() == *id) {
+                findings.push(Finding::new(
+                    None,
+                    Item::Document,
+                    Effect::Note,
+                    Cause::WriterOwned,
+                    format!(
+                        "the writer generates `{id}`, which the document does not state; a \
+                         reread reports it"
+                    ),
+                ));
+            }
+        }
+        findings.extend(document_keywords.findings);
+        // Step 4b.
+        findings.append(&mut document_properties.findings);
+        // Step 4c.
+        let mut ids = HashSet::new();
+        for (i, image) in document.images().iter().enumerate() {
+            if let Some(id) = image.id.as_deref()
+                && !ids.insert(id)
+            {
+                findings.push(conformance_attribute(i, "id", ID_REPEATED, lenient));
+            }
+        }
+
+        // The header, element by element, with the block text each object adds.
+        let mut length = Length::default();
+        length.prolog();
+        length.metadata_start();
+        for (id, type_name, value) in &generated {
+            let text = PropertyText {
+                id,
+                type_name,
+                value: None,
+                format: None,
+                comment: None,
+            };
+            if *type_name == "String" {
+                length.text_property(&text, Some(value));
+            } else {
+                let text = PropertyText {
+                    value: Some(value),
+                    ..text
+                };
+                length.text_property(&text, None);
+            }
+        }
+        let mut attached = Vec::new();
+        let mut blocks = Vec::new();
+        let metadata_text = property_lengths(
+            &document_properties.written,
+            unit,
+            &mut length,
+            &mut attached,
+            &mut blocks,
+        );
+        length.metadata_end();
+        let mut texts = Vec::with_capacity(reports.len());
+        let mut stored = Vec::with_capacity(reports.len());
+        let images = document.images().iter().zip(reports);
+        for (i, (image, report)) in images.enumerate() {
+            length.between_children();
+            let block = pixel_block(unit, image, report);
+            length.image_start(&image_text(unit, image, report));
+            length.image_block(&block);
+            length.repeat(&image_keywords[i].length, 1);
+            length.repeat(&document_keywords.length, 1);
+            let mut text = property_lengths(
+                &image_properties[i].written,
+                unit,
+                &mut length,
+                &mut attached,
+                &mut blocks,
+            );
+            children(image, &mut length);
+            length.image_end(&block);
+            if let Location::Embedded(encoding) = block.location {
+                text.embedded = text
+                    .embedded
+                    .saturating_add(encoding.text(block.bytes).unwrap_or(u64::MAX));
+            }
+            texts.push(text);
+            stored.push(block);
+        }
+        length.epilog();
+        let bound = length.bound();
+
+        // Step 5.4's header bound, against the cap: the first object whose block text carries
+        // a header that metadata alone keeps under the cap past it.
+        let cap = unit.reader.xml_header_bytes;
+        let crossing = bound.filter(|&b| b > cap).and_then(|b| {
+            let all: u64 = std::iter::once(&metadata_text)
+                .chain(&texts)
+                .map(|t| t.inline.saturating_add(t.embedded))
+                .fold(0u64, u64::saturating_add);
+            let mut acc = b.saturating_sub(all);
+            if acc > cap {
+                return None;
+            }
+            let objects = std::iter::once((0, &metadata_text)).chain(texts.iter().enumerate());
+            for (i, text) in objects {
+                for (bytes, setting) in [
+                    (text.inline, "max_inline_block_bytes"),
+                    (text.embedded, "location"),
+                ] {
+                    acc = acc.saturating_add(bytes);
+                    if acc > cap {
+                        return Some((i, setting, acc));
+                    }
+                }
+            }
+            None
+        });
+
+        let mut refused_counts = vec![false; reports.len()];
+        let each = document.images().iter().zip(reports).zip(refusals);
+        for (i, ((image, report), refusal)) in each.enumerate() {
+            findings.extend(refusal);
+            findings.extend(bounds(i, image, report, lenient));
+            attributes(i, image, lenient, findings);
+            // Step 5.4.
+            if let Some(c) = unit.coding {
+                if c.shuffle && report.stored_format.bytes() == 1 {
+                    findings.push(setting_note(i, SHUFFLE_ONE_BYTE));
+                }
+                let s = stored[i].bytes;
+                let shuffled = report.compression.is_some_and(|r| r.shuffle);
+                if c.subblocks == Subblocks::Auto && shuffled && s > u64::from(MAX_SUBBLOCK) {
+                    findings.push(setting_note(i, SHUFFLE_CUT));
+                }
+            }
+            if let Some((at, setting, found)) = crossing
+                && at == i
+            {
+                findings.push(Finding::refused(
+                    Some(i),
+                    Item::Setting(setting),
+                    Refusal::ReaderLimits,
+                    format!(
+                        "`WriteOptions::{setting}` puts block text in the header, whose bound \
+                         reaches {found} bytes, above `Limits::xml_header_bytes` of {cap}; \
+                         attach the blocks, or raise the limit"
+                    ),
+                ));
+            }
+            if let Some(Compression {
+                subblocks: Subblocks::Bytes(n),
+                ..
+            }) = unit.coding
+            {
+                let count = stored[i].bytes.div_ceil(u64::from(n.max(1)));
+                if count > u64::from(unit.reader.subblock_count) {
+                    refused_counts[i] = true;
+                    findings.push(Finding::refused(
+                        Some(i),
+                        Item::Setting("compression"),
+                        Refusal::ReaderLimits,
+                        format!(
+                            "`Subblocks::Bytes` {n} cuts image {i} into {count} subblocks, above \
+                             `Limits::subblock_count` of {}; state a larger size, or raise the \
+                             limit",
+                            unit.reader.subblock_count
+                        ),
+                    ));
+                }
+            }
+            findings.append(&mut image_keywords[i].findings);
+            findings.append(&mut image_properties[i].findings);
+        }
+
+        // Step 6a: every size in checked arithmetic, blocks in file order.
+        let pixels = stored
+            .iter()
+            .filter(|b| matches!(b.location, Location::Attachment))
+            .map(|b| b.bytes);
+        let layout = bound.and_then(|b| walk(b, attached.iter().copied().chain(pixels), unit));
+        if layout.is_none() {
+            findings.push(Finding::refused(
+                None,
+                Item::Document,
+                Refusal::TargetFormat,
+                SIZES,
+            ));
+        }
+        // Step 6b.
+        if let Some(b) = bound
+            && b > u64::from(u32::MAX)
+        {
+            findings.push(Finding::refused(
+                None,
+                Item::Document,
+                Refusal::TargetFormat,
+                HEADER_BOUND,
+            ));
+        }
+        // Step 6c.
+        let limits = unit.reader;
+        notes_on_images(limits, document, reports, findings);
+        let over = |cap: &str, limit: u64, found: u64| {
+            (found > limit).then(|| limit_note(cap, limit, found))
+        };
+        let materialized = document
+            .images()
+            .iter()
+            .zip(reports)
+            .zip(&stored)
+            .map(|((image, report), block)| materialized(unit, image, report, block))
+            .max()
+            .unwrap_or(0);
+        findings.extend(over(
+            "materialized_bytes",
+            limits.materialized_bytes,
+            materialized,
+        ));
+        if let Some(skipped) = layout {
+            findings.extend(over(
+                "skipped_block_bytes",
+                limits.skipped_block_bytes,
+                skipped,
+            ));
+        }
+        if crossing.is_none() {
+            findings.extend(over(
+                "xml_header_bytes",
+                limits.xml_header_bytes,
+                bound.unwrap_or(u64::MAX),
+            ));
+        }
+        findings.extend(over("xml_elements", limits.xml_elements, length.elements));
+        findings.extend(over(
+            "xml_depth",
+            limits.xml_depth.into(),
+            encode::DEPTH.into(),
+        ));
+        findings.extend(over(
+            "attributes_per_element",
+            limits.attributes_per_element.into(),
+            encode::WIDEST.into(),
+        ));
+        findings.extend(over(
+            "attribute_value_bytes",
+            limits.attribute_value_bytes,
+            length.widest_value,
+        ));
+        let counts = stored
+            .iter()
+            .zip(&refused_counts)
+            .filter(|(_, refused)| !**refused)
+            .map(|(block, _)| block)
+            .chain(&blocks)
+            .map(subblock_count)
+            .max()
+            .unwrap_or(0);
+        findings.extend(over("subblock_count", limits.subblock_count.into(), counts));
+        // The reader's cap on a stored block, against the block's upper bound, its
+        // uncompressed size.
+        if let Some(s) = stored.iter().chain(&blocks).map(|b| b.bytes).find(|&s| {
+            s > s
+                .saturating_mul(limits.stored_block_multiple)
+                .max(limits.stored_block_floor_bytes)
+        }) {
+            findings.push(Finding::new(
+                None,
+                Item::Document,
+                Effect::Note,
+                Cause::ReaderLimits,
+                format!(
+                    "`Limits::stored_block_multiple` is {} and `Limits::stored_block_floor_bytes` \
+                     {}, and a block of the output stores up to {s} bytes: a reader at these \
+                     limits refuses it; raise the limits on the reading side to read it",
+                    limits.stored_block_multiple, limits.stored_block_floor_bytes
+                ),
+            ));
+        }
+        if let Some(Compression {
+            codec: Codec::Zstd,
+            level,
+            ..
+        }) = unit.coding
+        {
+            findings.extend(over(
+                "zstd_window_bytes",
+                limits.zstd_window_bytes,
+                zstd_window(level.unwrap_or(1)),
+            ));
+        }
+        let lists = std::iter::once((None, &document_properties)).chain(
+            image_properties
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (Some(i), p)),
+        );
+        let mut total = 0u64;
+        for (scope, list) in lists {
+            let owner = match scope {
+                None => document.properties(),
+                Some(i) => document.images()[i].properties(),
+            };
+            for (at, property) in owner.iter().enumerate() {
+                let written = list.written.iter().any(|(p, _)| std::ptr::eq(*p, property));
+                let Some(bytes) = written.then(|| property.value().as_bytes()).flatten() else {
+                    continue;
+                };
+                let len = bytes.as_slice().len() as u64;
+                total = total.saturating_add(len);
+                if len > limits.property_block_bytes {
+                    findings.push(Finding::on_property(
+                        scope,
+                        at,
+                        property,
+                        Effect::Note,
+                        Cause::ReaderLimits,
+                        PROPERTY_BLOCK_CAP,
+                    ));
+                }
+            }
+        }
+        if total > limits.property_blocks_total_bytes {
+            findings.push(limit_note(
+                "property_blocks_total_bytes",
+                limits.property_blocks_total_bytes,
+                total,
+            ));
+        }
+        bound.unwrap_or(u64::MAX)
+    }
+
+    fn note(cause: Cause, detail: &'static str) -> Finding {
+        Finding::new(None, Item::Document, Effect::Note, cause, detail)
+    }
+
+    fn setting_note(i: usize, detail: &'static str) -> Finding {
+        Finding::new(
+            Some(i),
+            Item::Setting("compression"),
+            Effect::Note,
+            Cause::WriterOwned,
+            detail,
+        )
+    }
+
+    /// An attribute outside a rule `Conformance` moves: refused under `Strict`, written under
+    /// `Lenient`.
+    fn conformance_attribute(i: usize, name: &'static str, rule: Rule, lenient: bool) -> Finding {
+        if lenient {
+            Finding::new(
+                Some(i),
+                Item::Attribute(name),
+                Effect::NonConforming,
+                Cause::Conformance,
+                rule.lenient,
+            )
+        } else {
+            Finding::refused(
+                Some(i),
+                Item::Attribute(name),
+                Refusal::Conformance,
+                rule.strict,
+            )
+        }
+    }
+
+    fn is_char(text: &str) -> bool {
+        text.chars().all(is_xml_char)
+    }
+
+    // ---------------------------------------------------------------- keywords
+
+    fn keywords(scope: Option<usize>, list: &[Keyword], lenient: bool, owner: &Owner) -> Keywords {
+        let mut out = Keywords::default();
+        for (at, keyword) in list.iter().enumerate() {
+            let on = On { scope, at, keyword };
+            let (findings, kept) = keyword_rules(on, lenient, owner);
+            out.findings.extend(findings);
+            if kept == Kept::No {
+                continue;
+            }
+            out.written = true;
+            out.uncommented |= keyword.comment().is_none();
+            let comment = match kept {
+                Kept::Whole => keyword.comment().unwrap_or(""),
+                _ => "",
+            };
+            out.length
+                .keyword(keyword.name(), &rendered(keyword), comment);
+        }
+        out
+    }
+
+    /// The `value` attribute as written: a character string through the quoting routine,
+    /// commentary empty, any other value as stated.
+    fn rendered(keyword: &Keyword) -> Cow<'_, str> {
+        match keyword.value_kind() {
+            ValueKind::CharacterString => Cow::Owned(format!("'{}'", escape(keyword.value()))),
+            ValueKind::Commentary => Cow::Borrowed(""),
+            ValueKind::Other => Cow::Borrowed(keyword.value()),
+        }
+    }
+
+    /// One keyword through the tiers: its findings, and how it is written.
+    fn keyword_rules(on: On<'_>, lenient: bool, owner: &Owner) -> (Vec<Finding>, Kept) {
+        let k = on.keyword;
+        // The name as the reader reports it.
+        let name = k.name().trim_ascii();
+        let kind = k.value_kind();
+        let commentary = kind == ValueKind::Commentary;
+        let text = k.comment().unwrap_or("");
+        let lost = |cause, detail| (on.lost(cause, detail), Kept::No);
+        let noted = |detail| {
+            (
+                vec![on.finding(Effect::Note, Cause::WriterOwned, detail)],
+                Kept::No,
+            )
+        };
+
+        // Tier 1: writer-owned. `END` is text on this target.
+        match (owned_name(name, kind), owner) {
+            (Some(Owned::Sum), _) => return noted(SUMS),
+            (Some(Owned::Continue), _) => return lost(Cause::WriterOwned, CONTINUE),
+            (Some(Owned::End), _) => {}
+            (Some(o), Owner::Document(hdu)) => {
+                return match hdu.agrees(o, k, false) {
+                    true => noted(GUEST_AGREES),
+                    false => lost(Cause::WriterOwned, GUEST_DISAGREES),
+                };
+            }
+            (Some(o @ (Owned::Bscale | Owned::Bzero)), Owner::Image(Some(hdu))) => {
+                return match hdu.agrees(o, k, false) {
+                    true => noted(FLIP_AGREES),
+                    false => lost(Cause::WriterOwned, FLIP_DISAGREES),
+                };
+            }
+            _ => {}
+        }
+        if matches!(owner, Owner::Image(Some(_))) && name == "BLANK" {
+            return lost(Cause::WriterOwned, FLIP_BLANK);
+        }
+
+        // Tier 2: no form the reader reads back as stated.
+        let value = rendered(k);
+        if !is_char(k.name()) || !is_char(k.value()) || commentary && !is_char(text) {
+            return lost(Cause::TargetFormat, KEYWORD_CHAR);
+        }
+        if hierarch(name, &value).0 != name {
+            return lost(Cause::TargetFormat, FOLDED);
+        }
+        if kind == ValueKind::Other && quoted_content(k.value()).is_some() {
+            return lost(Cause::TargetFormat, READ_AS_STRING);
+        }
+
+        // Tier 3: the whole keyword outside a rule `Conformance` moves.
+        let broken = keyword_rule(k, name, &value);
+        if let Some(rule) = broken
+            && !lenient
+        {
+            return lost(Cause::Conformance, rule.strict);
+        }
+        let mut nonconforming = broken.map(|r| r.lenient);
+        // Tiers 4 and 5: the comment of a valued keyword, a part.
+        let mut difference = None;
+        let mut kept = Kept::Whole;
+        if !commentary && !is_char(text) {
+            difference = Some((Effect::NotWritten, Cause::TargetFormat, COMMENT_CHAR));
+            kept = Kept::Bare;
+        } else if !commentary && !printable(text) {
+            if lenient {
+                nonconforming = nonconforming.or(Some(COMMENT_CHARSET.lenient));
+            } else {
+                difference = Some((
+                    Effect::NotWritten,
+                    Cause::Conformance,
+                    COMMENT_CHARSET.strict,
+                ));
+                kept = Kept::Bare;
+            }
+        }
+        // Tier 6: written, and a reread differs.
+        if difference.is_none() {
+            difference = altered(k, name).map(|d| (Effect::Altered, Cause::TargetFormat, d));
+        }
+        (on.outcome(difference, nonconforming), kept)
+    }
+
+    /// The first rule of the XISF keyword table of § Conformance the keyword breaks.
+    fn keyword_rule(k: &Keyword, name: &str, value: &str) -> Option<Rule> {
+        let kind = k.value_kind();
+        let commentary = kind == ValueKind::Commentary;
+        let text = k.comment().unwrap_or("");
+        Some(if !is_name(name) {
+            match name.is_empty() && commentary {
+                true => BLANK_COMMENTARY,
+                false => NAME,
+            }
+        } else if zero_led(name) {
+            ZERO_LED
+        } else if !printable(k.name()) || !printable(k.value()) {
+            CHARSET
+        } else if commentary && !printable(text) {
+            COMMENTARY_CHARSET
+        } else if kind == ValueKind::Other && !is_value(k.value().trim_ascii()) {
+            NOT_A_VALUE
+        } else if matches!(name, "COMMENT" | "HISTORY")
+            && !commentary
+            && !value.bytes().all(|b| b == b' ')
+        {
+            VALUED_COMMENTARY
+        } else if commentary && name == "CONTINUE" {
+            ORPHAN
+        } else {
+            return None;
+        })
+    }
+
+    /// What the reader reports differently from a written keyword, the first that applies.
+    fn altered(k: &Keyword, name: &str) -> Option<&'static str> {
+        let value = k.value();
+        match k.value_kind() {
+            ValueKind::Commentary if !is_commentary_name(name) && name != "CONTINUE" => {
+                Some(COMMENTARY_RENAMED)
+            }
+            // The reader's test of an empty value: ASCII blanks only, the space alone.
+            ValueKind::Other if is_commentary_name(name) && value.bytes().all(|b| b == b' ') => {
+                Some(BLANK_VALUE)
+            }
+            _ if k.name() != name => Some(NAME_BLANKS),
+            ValueKind::Other if value != value.trim_ascii() => Some(VALUE_BLANKS),
+            ValueKind::CharacterString if value != value.trim_ascii_end() => Some(STRING_BLANKS),
+            _ => None,
+        }
+    }
+
+    // ---------------------------------------------------------------- properties
+
+    /// What a property's value is, by its type as judged.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Shape {
+        Scalar,
+        Complex,
+        TimePoint,
+        String,
+        Vector(u8),
+        Matrix(u8),
+        Other,
+    }
+
+    fn shape(ty: &PropertyType) -> Shape {
+        use PropertyType as P;
+        match ty {
+            P::Other(_) => Shape::Other,
+            P::String => Shape::String,
+            P::TimePoint => Shape::TimePoint,
+            P::Complex32 | P::Complex64 | P::Complex128 => Shape::Complex,
+            _ => match ty.item_size() {
+                Some(item) if ty.as_str().ends_with("Vector") => Shape::Vector(item),
+                Some(item) => Shape::Matrix(item),
+                None => Shape::Scalar,
+            },
+        }
+    }
+
+    fn properties(scope: Option<usize>, list: &[Property], lenient: bool) -> Properties<'_> {
+        let mut out = Properties::default();
+        let mut ids = HashSet::new();
+        // Per property: whether it is written, and whether it has a finding of its own.
+        let mut judged = Vec::with_capacity(list.len());
+        for (at, property) in list.iter().enumerate() {
+            let repeated = !ids.insert(property.id());
+            let (findings, kept) = property_rules(scope, at, property, lenient, repeated);
+            judged.push((kept, !findings.is_empty()));
+            out.findings.extend(findings);
+        }
+        // §11.5.3.7.8: a solution is preserved whole.
+        let member = |p: &Property| p.id().starts_with("AstrometricSolution:");
+        let broken = list
+            .iter()
+            .zip(&judged)
+            .any(|(p, (kept, _))| member(p) && *kept == Kept::No);
+        let covered = list
+            .iter()
+            .zip(&judged)
+            .any(|(p, (_, own))| member(p) && !own);
+        if broken && covered {
+            out.findings.push(Finding::new(
+                scope,
+                Item::Properties,
+                if lenient {
+                    Effect::NonConforming
+                } else {
+                    Effect::NotWritten
+                },
+                Cause::Conformance,
+                if lenient {
+                    SOLUTION.lenient
+                } else {
+                    SOLUTION.strict
+                },
+            ));
+            if !lenient {
+                for (p, (kept, own)) in list.iter().zip(judged.iter_mut()) {
+                    if member(p) && !*own {
+                        *kept = Kept::No;
+                    }
+                }
+            }
+        }
+        out.written = list
+            .iter()
+            .zip(&judged)
+            .filter(|(_, (kept, _))| *kept != Kept::No)
+            .map(|(p, (kept, _))| (p, *kept == Kept::Whole))
+            .collect();
+        out
+    }
+
+    /// One property through the tiers: its findings, and how it is written.
+    fn property_rules(
+        scope: Option<usize>,
+        at: usize,
+        p: &Property,
+        lenient: bool,
+        repeated: bool,
+    ) -> (Vec<Finding>, Kept) {
+        let finding =
+            |effect, cause, detail| Finding::on_property(scope, at, p, effect, cause, detail);
+        let lost = |cause, detail| (vec![finding(Effect::NotWritten, cause, detail)], Kept::No);
+        let ty = PropertyType::classify(p.property_type().as_str());
+
+        // Tier 1: a copy of a generated `Metadata` property.
+        if scope.is_none() && GENERATED.contains(&p.id()) {
+            return (
+                vec![finding(Effect::Note, Cause::WriterOwned, GENERATED_COPY)],
+                Kept::No,
+            );
+        }
+        // Tier 2.
+        match p.value() {
+            PropertyValue::Block(_) => return lost(Cause::ValueUnavailable, UNFETCHED),
+            PropertyValue::Unavailable(_) => return lost(Cause::ValueUnavailable, UNAVAILABLE),
+            PropertyValue::Bytes(bytes) if !fits_dimensions(&ty, bytes) => {
+                return lost(Cause::Invalid, CONTRADICTS);
+            }
+            _ => {}
+        }
+        if !is_char(p.id())
+            || !is_char(p.property_type().as_str())
+            || !p.value().as_str().is_none_or(is_char)
+            || !p.format().is_none_or(is_char)
+        {
+            return lost(Cause::TargetFormat, PROPERTY_CHAR);
+        }
+        // Tier 3.
+        let broken = property_rule(scope.is_none(), p, &ty, repeated);
+        if let Some(rule) = broken
+            && !lenient
+        {
+            return lost(Cause::Conformance, rule.strict);
+        }
+        // Tier 4: the comment, a part.
+        let (difference, kept) = match p.comment().is_none_or(is_char) {
+            true => (None, Kept::Whole),
+            false => (
+                Some(finding(
+                    Effect::NotWritten,
+                    Cause::TargetFormat,
+                    PROPERTY_COMMENT_CHAR,
+                )),
+                Kept::Bare,
+            ),
+        };
+        let nonconforming =
+            broken.map(|rule| finding(Effect::NonConforming, Cause::Conformance, rule.lenient));
+        (difference.into_iter().chain(nonconforming).collect(), kept)
+    }
+
+    /// Whether raw bytes fit their type and dimensions as the reader's fetch requires.
+    fn fits_dimensions(ty: &PropertyType, bytes: &BlockBytes) -> bool {
+        let len = bytes.as_slice().len() as u64;
+        match (shape(ty), bytes.dimensions()) {
+            (Shape::Vector(item), BlockDimensions::Vector { length }) => {
+                length.checked_mul(item.into()) == Some(len)
+            }
+            (Shape::Matrix(item), BlockDimensions::Matrix { rows, columns }) => {
+                rows.checked_mul(columns)
+                    .and_then(|n| n.checked_mul(item.into()))
+                    == Some(len)
+            }
+            (Shape::Vector(_) | Shape::Matrix(_), _) => false,
+            (Shape::Other, _) => true,
+            (_, dimensions) => dimensions == BlockDimensions::Unspecified,
+        }
+    }
+
+    /// The first rule of the XISF property table of § Conformance the property breaks.
+    fn property_rule(
+        document: bool,
+        p: &Property,
+        ty: &PropertyType,
+        repeated: bool,
+    ) -> Option<Rule> {
+        let id = p.id();
+        let shape = shape(ty);
+        if document && !id.starts_with("XISF:") {
+            return Some(NOT_XISF);
+        }
+        if metadata_type(id).is_some_and(|want| want != *ty) {
+            return Some(METADATA_TYPE);
+        }
+        if image_property_type(id).is_some_and(|want| want != *ty) {
+            return Some(IMAGE_TYPE);
+        }
+        if !is_identifier(id) {
+            return Some(IDENTIFIER);
+        }
+        if repeated {
+            return Some(REPEATED);
+        }
+        let block = p.value().as_bytes().map(BlockBytes::as_slice);
+        match (shape, p.value().as_str(), block) {
+            (Shape::Scalar | Shape::Complex, Some(text), _) if !scalar_text(ty, text) => {
+                Some(SCALAR_TEXT)
+            }
+            (Shape::Vector(_) | Shape::Matrix(_), Some(_), _) => Some(VECTOR_TEXT),
+            (Shape::Scalar | Shape::Complex | Shape::TimePoint, _, Some(_)) => {
+                Some(BYTES_UNDER_SCALAR)
+            }
+            (Shape::String, _, Some(b)) if std::str::from_utf8(b).is_err() || b.contains(&0) => {
+                Some(STRING_BLOCK)
+            }
+            (Shape::String | Shape::Other, _, Some([])) => Some(ZERO_LENGTH),
+            (Shape::Other, ..) => Some(OTHER_TYPE),
+            _ => None,
+        }
+    }
+
+    /// Scalar and complex text as `Strict` accepts it (§8.3): the strict integer predicate,
+    /// `parse_float`, and pairs of it.
+    fn scalar_text(ty: &PropertyType, text: &str) -> bool {
+        use PropertyType as P;
+        let integer = |bits, signed| scalars::is_integer_of(text, bits, signed);
+        match ty {
+            P::Boolean => scalars::is_boolean(text),
+            P::Int8 => integer(8, true),
+            P::UInt8 => integer(8, false),
+            P::Int16 => integer(16, true),
+            P::UInt16 => integer(16, false),
+            P::Int32 => integer(32, true),
+            P::UInt32 => integer(32, false),
+            P::Int64 => integer(64, true),
+            P::UInt64 => integer(64, false),
+            P::Int128 => integer(128, true),
+            P::UInt128 => integer(128, false),
+            P::Float32 | P::Float64 | P::Float128 => scalars::parse_float(text).is_some(),
+            P::Complex32 | P::Complex64 | P::Complex128 => scalars::is_complex(text),
+            _ => true,
+        }
+    }
+
+    /// The type §11.4.2 gives a `Metadata` identifier.
+    fn metadata_type(id: &str) -> Option<PropertyType> {
+        use PropertyType as P;
+        Some(match id.strip_prefix("XISF:")? {
+            "CreationTime" | "OriginalCreationTime" => P::TimePoint,
+            "BlockAlignmentSize" | "MaxInlineBlockSize" => P::UInt16,
+            "CompressionLevel" => P::Int32,
+            "CreatorApplication"
+            | "Abstract"
+            | "AccessRights"
+            | "Authors"
+            | "BibliographicReferences"
+            | "BriefDescription"
+            | "ChecksumAlgorithms"
+            | "CompressionCodecs"
+            | "Contributors"
+            | "Copyright"
+            | "CreatorModule"
+            | "CreatorOS"
+            | "Description"
+            | "Keywords"
+            | "Languages"
+            | "License"
+            | "OutputHints"
+            | "RelatedResources"
+            | "Title" => P::String,
+            _ => return None,
+        })
+    }
+
+    /// The type §11.5.3 gives an image property identifier.
+    fn image_property_type(id: &str) -> Option<PropertyType> {
+        use PropertyType as P;
+        if let Some(rest) = id.strip_prefix("AstrometricSolution:") {
+            return solution_type(rest);
+        }
+        Some(match id {
+            "Observer:EmailAddress"
+            | "Observer:Name"
+            | "Observer:PostalAddress"
+            | "Observer:Website"
+            | "Organization:EmailAddress"
+            | "Organization:Name"
+            | "Organization:PostalAddress"
+            | "Organization:Website"
+            | "Observation:BibliographicReferences"
+            | "Observation:CelestialReferenceSystem"
+            | "Observation:Description"
+            | "Observation:GeodeticReferenceSystem"
+            | "Observation:Location:Name"
+            | "Observation:Object:Name"
+            | "Observation:RelatedResources"
+            | "Observation:Title"
+            | "Instrument:Camera:Name"
+            | "Instrument:Filter:Name"
+            | "Instrument:Telescope:Name"
+            | "Image:GroupId"
+            | "Image:SubgroupId"
+            | "Processing:Description"
+            | "Processing:History" => P::String,
+            "Observation:Center:Dec"
+            | "Observation:Center:RA"
+            | "Observation:Center:X"
+            | "Observation:Center:Y"
+            | "Observation:Equinox"
+            | "Observation:Location:Elevation"
+            | "Observation:Location:Latitude"
+            | "Observation:Location:Longitude"
+            | "Observation:Object:Dec"
+            | "Observation:Object:RA" => P::Float64,
+            "Observation:Meteorology:AmbientTemperature"
+            | "Observation:Meteorology:AtmosphericPressure"
+            | "Observation:Meteorology:RelativeHumidity"
+            | "Observation:Meteorology:WindDirection"
+            | "Observation:Meteorology:WindGust"
+            | "Observation:Meteorology:WindSpeed"
+            | "Instrument:Camera:Gain"
+            | "Instrument:Camera:ReadoutNoise"
+            | "Instrument:Camera:Rotation"
+            | "Instrument:ExposureTime"
+            | "Instrument:Focuser:Position"
+            | "Instrument:Sensor:TargetTemperature"
+            | "Instrument:Sensor:Temperature"
+            | "Instrument:Sensor:XPixelSize"
+            | "Instrument:Sensor:YPixelSize"
+            | "Instrument:Telescope:Aperture"
+            | "Instrument:Telescope:CollectingArea"
+            | "Instrument:Telescope:FocalLength" => P::Float32,
+            "Instrument:Camera:ISOSpeed"
+            | "Instrument:Camera:XBinning"
+            | "Instrument:Camera:YBinning" => P::Int32,
+            "Observation:Time:End" | "Observation:Time:Start" => P::TimePoint,
+            "Image:FrameNumber" => P::UInt32,
+            _ => return None,
+        })
+    }
+
+    /// The types of §11.5.3.7, the `AstrometricSolution:` namespace.
+    fn solution_type(rest: &str) -> Option<PropertyType> {
+        use PropertyType as P;
+        if let Some(model) = rest
+            .strip_prefix("DistortionModel:ImageToProjection:")
+            .or_else(|| rest.strip_prefix("DistortionModel:ProjectionToImage:"))
+        {
+            return distortion_type(model);
+        }
+        Some(match rest {
+            "Version"
+            | "ProjectionSystem"
+            | "CelestialReferenceSystem"
+            | "Catalog"
+            | "CreatorApplication"
+            | "CreatorModule"
+            | "CreatorOS" => P::String,
+            "ReferenceCelestialCoordinates"
+            | "ReferenceImageCoordinates"
+            | "ReferenceNativeCoordinates"
+            | "CelestialPoleNativeCoordinates"
+            | "ControlPoints:Weights" => P::F64Vector,
+            "LinearTransformationMatrix"
+            | "ProjectiveTransformation:ImageToProjection"
+            | "ProjectiveTransformation:ProjectionToImage"
+            | "ControlPoints:Celestial"
+            | "ControlPoints:Image" => P::F64Matrix,
+            "ControlPoints:Rejected" => P::I32Vector,
+            "CreationTime" => P::TimePoint,
+            _ => return None,
+        })
+    }
+
+    /// The types of a distortion model's members, under either direction.
+    fn distortion_type(member: &str) -> Option<PropertyType> {
+        use PropertyType as P;
+        let surface = |rest: &str, local: bool| {
+            Some(match rest {
+                "X:Normalization" | "Y:Normalization" if local => P::F64Matrix,
+                "X:Normalization" | "Y:Normalization" => P::F64Vector,
+                "X:NodeOffsets" | "Y:NodeOffsets" if local => P::I32Vector,
+                "X:Nodes" | "Y:Nodes" => P::F64Matrix,
+                "X:Coefficients" | "Y:Coefficients" => P::F64Vector,
+                "X:ShapeParameter" | "Y:ShapeParameter" if local => P::F64Vector,
+                "X:ShapeParameter" | "Y:ShapeParameter" => P::Float64,
+                _ => return None,
+            })
+        };
+        match member {
+            "BasisFunction" | "Terms" => Some(P::String),
+            "Order" => Some(P::Int32),
+            "Polynomial" => Some(P::Boolean),
+            "Local:Center" => Some(P::F64Matrix),
+            "Local:Radius" => Some(P::F64Vector),
+            "Fallback:Threshold" => Some(P::Float64),
+            _ => {
+                if let Some(rest) = member.strip_prefix("Global:") {
+                    surface(rest, false)
+                } else if let Some(rest) = member.strip_prefix("Local:") {
+                    surface(rest, true)
+                } else {
+                    surface(member.strip_prefix("Fallback:")?, false)
+                }
+            }
+        }
+    }
+
+    /// `[_a-zA-Z][_a-zA-Z0-9]*`, the identifier of §11.5.2 and each segment of §8.4.1.
+    fn is_image_id(text: &str) -> bool {
+        let mut bytes = text.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+            && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+    }
+
+    /// §8.4.1: `[_a-zA-Z][_a-zA-Z0-9]*(:[_a-zA-Z][_a-zA-Z0-9]*)*`.
+    fn is_identifier(text: &str) -> bool {
+        text.split(':').all(is_image_id)
+    }
+
+    /// A canonical version 4 UUID in lower case (§11.5.2): 8-4-4-4-12 lowercase hexadecimal
+    /// digits, version digit 4, variant digit 8, 9, a or b.
+    fn is_uuid(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        bytes.len() == 36
+            && bytes.iter().enumerate().all(|(at, &b)| match at {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+            })
+            && bytes[14] == b'4'
+            && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+    }
+
+    // ---------------------------------------------------------------- the header
+
+    /// The generated `Metadata` properties the write writes, in table order: identifier, type
+    /// name, and the value at its widest.
+    fn generated(unit: XisfUnit<'_>) -> Vec<(&'static str, &'static str, Cow<'static, str>)> {
+        let mut out = vec![
+            (
+                "XISF:CreationTime",
+                "TimePoint",
+                Cow::Borrowed("0000-01-01T00:00:00Z"),
+            ),
+            (
+                "XISF:CreatorApplication",
+                "String",
+                Cow::Owned(unit.creator.application.unwrap_or(CREATOR).to_owned()),
+            ),
+            ("XISF:CreatorModule", "String", Cow::Borrowed(CREATOR)),
+        ];
+        if let Some(os) = unit.creator.os {
+            out.push(("XISF:CreatorOS", "String", Cow::Owned(os.to_owned())));
+        }
+        if let Some(c) = unit.coding {
+            // Every spelling the unit can use: a block of one-byte samples, or a property
+            // block, is stored under the plain name beside shuffled ones.
+            let codecs = match c.shuffle {
+                true => format!("{},{}", c.codec.as_str(), codec_name(c.codec, true)),
+                false => c.codec.as_str().to_owned(),
+            };
+            out.push(("XISF:CompressionCodecs", "String", Cow::Owned(codecs)));
+            let level = c.level.unwrap_or(1);
+            let scaled = match c.codec {
+                Codec::Zlib => Some(1 + 11 * level),
+                Codec::Zstd => Some((1.0 + 99.0 * f64::from(level - 1) / 21.0).round() as i32),
+                Codec::Lz4 => None,
+            };
+            if let Some(scaled) = scaled {
+                out.push((
+                    "XISF:CompressionLevel",
+                    "Int32",
+                    Cow::Owned(scaled.to_string()),
+                ));
+            }
+        }
+        if let Some(digest) = unit.digest {
+            out.push((
+                "XISF:ChecksumAlgorithms",
+                "String",
+                Cow::Borrowed(digest.as_str()),
+            ));
+        }
+        let attached = unit.place.location == BlockLocation::Attachment;
+        if unit.place.block_alignment >= 2 && attached {
+            out.push((
+                "XISF:BlockAlignmentSize",
+                "UInt16",
+                Cow::Owned(unit.place.block_alignment.to_string()),
+            ));
+        }
+        if unit.place.max_inline_block_bytes > 0 && attached {
+            out.push((
+                "XISF:MaxInlineBlockSize",
+                "UInt16",
+                Cow::Owned(unit.place.max_inline_block_bytes.to_string()),
+            ));
+        }
+        out
+    }
+
+    fn codec_name(codec: Codec, shuffled: bool) -> &'static str {
+        match (codec, shuffled) {
+            (Codec::Zlib, false) => "zlib",
+            (Codec::Zlib, true) => "zlib+sh",
+            (Codec::Lz4, false) => "lz4",
+            (Codec::Lz4, true) => "lz4+sh",
+            (Codec::Zstd, false) => "zstd",
+            (Codec::Zstd, true) => "zstd+sh",
+        }
+    }
+
+    /// The length of a digest's lowercase Base16 text (§10.5).
+    fn digest_hex(checksum: Checksum) -> u64 {
+        match checksum {
+            Checksum::Sha1 => 40,
+            Checksum::Sha256 | Checksum::Sha3_256 => 64,
+            Checksum::Sha512 | Checksum::Sha3_512 => 128,
+        }
+    }
+
+    fn encoding(unit: XisfUnit<'_>) -> Encoding {
+        match unit.place.location {
+            BlockLocation::EmbeddedBase16 => Encoding::Base16,
+            _ => Encoding::Base64,
+        }
+    }
+
+    /// The written properties of one list, counted into the header; attached blocks are
+    /// appended to `attached` in file order, and every stored block to `blocks`. Returns the
+    /// block text the list adds.
+    fn property_lengths(
+        written: &[(&Property, bool)],
+        unit: XisfUnit<'_>,
+        length: &mut Length,
+        attached: &mut Vec<u64>,
+        blocks: &mut Vec<Stored>,
+    ) -> Text {
+        let mut text = Text::default();
+        for &(p, comment) in written {
+            let ty = PropertyType::classify(p.property_type().as_str());
+            let mut out = PropertyText {
+                id: p.id(),
+                type_name: ty.as_str(),
+                value: None,
+                format: p.format(),
+                comment: p.comment().filter(|_| comment),
+            };
+            match p.value() {
+                PropertyValue::Bytes(bytes) => {
+                    let len = bytes.as_slice().len() as u64;
+                    let block = property_block(unit, len);
+                    let dimensions = match bytes.dimensions() {
+                        BlockDimensions::Vector { length } => Dimensions::Vector(length),
+                        BlockDimensions::Matrix { rows, columns } => {
+                            Dimensions::Matrix(rows, columns)
+                        }
+                        BlockDimensions::Unspecified => Dimensions::None,
+                    };
+                    let big = bytes.byte_order() == ByteOrder::Big;
+                    length.block_property(&out, dimensions, big, &block);
+                    let encoded = |e: Encoding| e.text(len).unwrap_or(u64::MAX);
+                    match block.location {
+                        Location::Attachment => attached.push(len),
+                        Location::Inline(e) => text.inline = text.inline.saturating_add(encoded(e)),
+                        Location::Embedded(e) => {
+                            text.embedded = text.embedded.saturating_add(encoded(e))
+                        }
+                    }
+                    blocks.push(block);
+                }
+                value => {
+                    let value = value.as_str().unwrap_or("");
+                    if ty == PropertyType::String {
+                        length.text_property(&out, Some(value));
+                    } else {
+                        out.value = Some(value);
+                        length.text_property(&out, None);
+                    }
+                }
+            }
+        }
+        text
+    }
+
+    /// A property block's stored form: inline when it is empty or within the threshold,
+    /// otherwise where `location` puts a pixel block, under the unshuffled compression of a
+    /// pixel block.
+    fn property_block(unit: XisfUnit<'_>, len: u64) -> Stored {
+        let inline = len == 0 || len <= u64::from(unit.place.max_inline_block_bytes);
+        let location = match (inline, unit.place.location) {
+            (true, _) => Location::Inline(encoding(unit)),
+            (false, BlockLocation::Attachment) => Location::Attachment,
+            (false, _) => Location::Embedded(encoding(unit)),
+        };
+        let coding = unit.coding.filter(|_| len > 0).map(|c| {
+            resolve(
+                Compression {
+                    shuffle: false,
+                    ..c
+                },
+                SampleFormat::U8,
+                len,
+            )
+        });
+        stored(unit, location, len, coding, None)
+    }
+
+    fn stored(
+        unit: XisfUnit<'_>,
+        location: Location,
+        bytes: u64,
+        coding: Option<Compression>,
+        item: Option<u8>,
+    ) -> Stored {
+        Stored {
+            location,
+            bytes,
+            codec: coding.map(|c| (codec_name(c.codec, c.shuffle), item.filter(|_| c.shuffle))),
+            subblock: coding
+                .map(|c| subblock(c.subblocks, bytes))
+                .filter(|&n| n > 0 && n < bytes),
+            checksum: unit.digest.map(|d| (d.as_str(), digest_hex(d))),
+        }
+    }
+
+    /// An image's pixel block: attached or embedded, never inline (§11.5).
+    fn pixel_block(unit: XisfUnit<'_>, image: &ImageSpec, report: &ImageReport) -> Stored {
+        let location = match unit.place.location {
+            BlockLocation::Attachment => Location::Attachment,
+            _ => Location::Embedded(encoding(unit)),
+        };
+        let bytes = super::block_bytes(image, report.stored_format);
+        let item = report.stored_format.bytes();
+        stored(unit, location, bytes, report.compression, Some(item as u8))
+    }
+
+    fn image_text<'a>(
+        unit: XisfUnit<'_>,
+        image: &'a ImageSpec,
+        report: &ImageReport,
+    ) -> ImageText<'a> {
+        ImageText {
+            geometry: (image.width(), image.height(), image.channels()),
+            sample_format: xisf_name(report.stored_format),
+            bounds: image.bounds.map(|r| (r.lo(), r.hi())),
+            color_space: match image.color_space {
+                Some(ColorSpace::Gray) | None => None,
+                Some(other) => Some(other.as_str()),
+            },
+            pixel_storage: (image.pixel_storage == Some(PixelStorage::Normal)).then_some("Normal"),
+            image_type: image.image_type.as_ref().map(ImageType::as_str),
+            offset: image.offset.filter(|o| o.to_bits() != 0f64.to_bits()),
+            orientation: image
+                .orientation
+                .as_ref()
+                .filter(|o| **o != Orientation::Identity)
+                .map(Orientation::as_str),
+            id: image.id.as_deref(),
+            uuid: image.uuid.as_deref(),
+            big_endian: unit.order == ByteOrder::Big && report.stored_format.bytes() > 1,
+        }
+    }
+
+    /// `ColorFilterArray`, `Resolution` and `DisplayFunction`, each where it differs from the
+    /// specification's default.
+    fn children(image: &ImageSpec, length: &mut Length) {
+        if let Some(cfa) = &image.cfa {
+            length.color_filter_array(cfa.pattern(), cfa.width(), cfa.height(), cfa.name());
+        }
+        if let Some(r) = &image.resolution {
+            let default = Resolution::default();
+            if r.horizontal.to_bits() != default.horizontal.to_bits()
+                || r.vertical.to_bits() != default.vertical.to_bits()
+                || r.unit != default.unit
+            {
+                length.resolution(
+                    r.horizontal,
+                    r.vertical,
+                    (r.unit != ResolutionUnit::Inch).then(|| r.unit.as_str()),
+                );
+            }
+        }
+        if let Some(d) = &image.display_function
+            && display_bits(d) != display_bits(&DisplayFunction::default())
+        {
+            let bits = display_bits(d);
+            let mut parameters = [[0.0; 4]; 5];
+            for (k, channel) in parameters.iter_mut().enumerate() {
+                for (j, value) in channel.iter_mut().enumerate() {
+                    *value = f64::from_bits(bits[4 * k + j]);
+                }
+            }
+            length.display_function(parameters);
+        }
+    }
+
+    // ---------------------------------------------------------------- steps 5.2, 5.3
+
+    /// Step 5.2 on an XISF target, cases 1 and 2 of its first match.
+    fn bounds(i: usize, image: &ImageSpec, report: &ImageReport, lenient: bool) -> Option<Finding> {
+        let float = matches!(report.written_format, SampleFormat::F32 | SampleFormat::F64);
+        match image.bounds {
+            None if float => Some(conformance_attribute(i, "bounds", BOUNDS, lenient)),
+            None if image.unusable_source_bounds() => Some(Finding::new(
+                Some(i),
+                Item::Attribute("bounds"),
+                Effect::NotWritten,
+                Cause::ValueUnavailable,
+                "the source declared a range the reader could not use, and none is stated \
+                 since; a reread reports the format's default",
+            )),
+            _ => None,
+        }
+    }
+
+    /// Step 5.3 on an XISF target: the other attributes, in declaration order. Text no XML
+    /// document holds and a value the reader declines are `Refused`, `TargetFormat`; a value a
+    /// specification alone forbids is by `Conformance`.
+    fn attributes(i: usize, image: &ImageSpec, lenient: bool, findings: &mut Vec<Finding>) {
+        let refused = |name: &'static str, detail: &'static str| {
+            Finding::refused(
+                Some(i),
+                Item::Attribute(name),
+                Refusal::TargetFormat,
+                detail,
+            )
+        };
+        let rule = |name, rule| conformance_attribute(i, name, rule, lenient);
+        let mut push = |finding: Option<Finding>| findings.extend(finding);
+        push(match image.color_space {
+            Some(ColorSpace::CieLab) => Some(refused("color_space", CIELAB)),
+            Some(ColorSpace::Rgb) if image.channels() < 3 => Some(rule("color_space", RGB_FEW)),
+            None if image.channels() > 1 => Some(Finding::new(
+                Some(i),
+                Item::Attribute("color_space"),
+                Effect::Note,
+                Cause::TargetFormat,
+                NO_COLOR_SPACE,
+            )),
+            _ => None,
+        });
+        push(image.offset.and_then(|x| {
+            if x.is_nan() || x < 0.0 {
+                Some(refused("offset", OFFSET))
+            } else {
+                x.is_infinite().then(|| rule("offset", OFFSET_INFINITE))
+            }
+        }));
+        push(image.orientation.as_ref().and_then(|o| {
+            let text = o.as_str();
+            if !is_char(text) {
+                Some(refused("orientation", ATTRIBUTE_CHAR))
+            } else {
+                matches!(Orientation::classify(text), Orientation::Other(_))
+                    .then(|| rule("orientation", ORIENTATION_SPELLING))
+            }
+        }));
+        push(image.image_type.as_ref().and_then(|t| {
+            let text = t.as_str();
+            if !is_char(text) {
+                Some(refused("image_type", ATTRIBUTE_CHAR))
+            } else {
+                matches!(ImageType::classify(text), ImageType::Other(_))
+                    .then(|| rule("image_type", IMAGE_TYPE_SPELLING))
+            }
+        }));
+        push(image.id.as_deref().and_then(|id| {
+            if !is_char(id) {
+                Some(refused("id", ATTRIBUTE_CHAR))
+            } else {
+                (!is_image_id(id)).then(|| rule("id", ID_PATTERN))
+            }
+        }));
+        push(image.uuid.as_deref().and_then(|uuid| {
+            if !is_char(uuid) {
+                Some(refused("uuid", ATTRIBUTE_CHAR))
+            } else {
+                (!is_uuid(uuid)).then(|| rule("uuid", UUID))
+            }
+        }));
+        push(image.cfa.as_ref().and_then(|cfa| {
+            let pattern = cfa.pattern();
+            if !is_char(pattern) || !cfa.name().is_none_or(is_char) {
+                return Some(refused("cfa", ATTRIBUTE_CHAR));
+            }
+            let cells = u64::from(cfa.width()) * u64::from(cfa.height());
+            let conforms = cells > 0
+                && pattern.len() as u64 == cells
+                && pattern.bytes().all(|b| b"0RGBWCMY".contains(&b));
+            (!conforms).then(|| rule("cfa", CFA))
+        }));
+        push(image.resolution.as_ref().and_then(|r| {
+            let declined = |v: f64| v.is_nan() || v <= 0.0;
+            if declined(r.horizontal) || declined(r.vertical) {
+                Some(refused("resolution", RESOLUTION_VALUE))
+            } else if !is_char(r.unit.as_str()) {
+                Some(refused("resolution", ATTRIBUTE_CHAR))
+            } else if matches!(r.unit, ResolutionUnit::Other(_)) {
+                Some(rule("resolution", RESOLUTION_UNIT))
+            } else {
+                (r.horizontal.is_infinite() || r.vertical.is_infinite())
+                    .then(|| rule("resolution", RESOLUTION_INFINITE))
+            }
+        }));
+        push(image.display_function.as_ref().and_then(|d| {
+            let values = display_bits(d).map(f64::from_bits);
+            let spelled = |v: &f64| {
+                !v.is_nan()
+                    || v.to_bits() == f64::NAN.to_bits()
+                    || v.to_bits() == (-f64::NAN).to_bits()
+            };
+            if !values.iter().all(spelled) {
+                Some(refused("display_function", NAN_BITS))
+            } else {
+                (!values.iter().all(|v| v.is_finite()))
+                    .then(|| rule("display_function", DISPLAY_NON_FINITE))
+            }
+        }));
+    }
+
+    // ---------------------------------------------------------------- step 6
+
+    /// The blocks laid out after a header of `bound` bytes, each aligned, in file order: the
+    /// distance from the end of the header to the start of the last one, or `None` when a
+    /// position or the unit's total does not compute.
+    fn walk(bound: u64, sizes: impl Iterator<Item = u64>, unit: XisfUnit<'_>) -> Option<u64> {
+        let a = u64::from(unit.place.block_alignment.max(1));
+        let end = bound.checked_add(16)?;
+        let mut next = end.checked_next_multiple_of(a)?;
+        let mut last = next;
+        for size in sizes {
+            last = next;
+            next = next.checked_add(size)?.checked_next_multiple_of(a)?;
+        }
+        Some(last - end)
+    }
+
+    /// What the own reader materializes of one image: a staging row, the whole block when it
+    /// holds it whole, one subblock under LZ4.
+    fn materialized(
+        unit: XisfUnit<'_>,
+        image: &ImageSpec,
+        report: &ImageReport,
+        block: &Stored,
+    ) -> u64 {
+        let width = u64::from(image.width()) * u64::from(report.stored_format.bytes());
+        let row = match image.pixel_storage == Some(PixelStorage::Normal) {
+            true => width.saturating_mul(image.channels().into()),
+            false => width,
+        };
+        let s = block.bytes;
+        let lz4 = report.compression.filter(|c| c.codec == Codec::Lz4);
+        let whole = matches!(block.location, Location::Embedded(_))
+            || unit.digest.is_some()
+            || report.compression.is_some_and(|c| c.shuffle)
+            || lz4.is_some_and(|_| block.subblock.is_none());
+        let held = match (whole, lz4) {
+            (true, _) => s,
+            (false, Some(_)) => block.subblock.unwrap_or(s),
+            (false, None) => 0,
+        };
+        row.max(held)
+    }
+
+    fn subblock_count(block: &Stored) -> u64 {
+        match (block.codec, block.subblock) {
+            (Some(_), Some(n)) => block.bytes.div_ceil(n),
+            _ => 1,
+        }
+    }
+
+    /// The window libzstd 1.6.0 declares for inputs above 256 KiB, by level.
+    fn zstd_window(level: i32) -> u64 {
+        match level {
+            ..=1 => 1 << 19,
+            2 => 1 << 20,
+            3..=8 => 1 << 21,
+            9..=16 => 1 << 22,
+            _ => 1 << 23,
+        }
+    }
+}
+
 /// The keyword rules of a FITS target: the owned cards, the rule tiers of steps 4a and 5.5,
 /// and the layout of every header, through the one layout function `fits/encode.rs` holds.
 #[cfg(feature = "fits")]
@@ -2395,7 +4475,8 @@ mod fits_cards {
 
     use super::{
         Cause, Conformance, Document, Effect, Finding, FitsLayout, FitsStringPadding, FitsUnit,
-        HduSize, Headers, ImageReport, Scaling, dataless_primary,
+        Hdu, HduSize, Headers, ImageReport, On, Owned, Rule, Scaling, TABLE_8, dataless_primary,
+        lexed, owned, printable,
     };
     use crate::fits::encode::{COMMENTARY, Card, Layout, Name, Value, is_trimmed, lay_out, real};
     use crate::keyword_text::{
@@ -2404,22 +4485,6 @@ mod fits_cards {
         split_value_comment, zero_led,
     };
     use crate::metadata::{Keyword, ValueKind};
-
-    /// The two details of a rule `Conformance` moves: the `Strict` one and the `Lenient` one.
-    #[derive(Clone, Copy)]
-    struct Rule {
-        strict: &'static str,
-        lenient: &'static str,
-    }
-
-    macro_rules! rule {
-        ($found:literal, $section:literal) => {
-            Rule {
-                strict: strict_not_written!($found, $section),
-                lenient: lenient_written!($found, $section),
-            }
-        };
-    }
 
     const ZERO_LED: Rule = rule!(
         "a reserved indexed root with a zero or zero-led counter",
@@ -2590,42 +4655,6 @@ mod fits_cards {
          convention outside the standard that its grammar reads as commentary; it rereads as \
          stated";
 
-    /// The keyword a finding is on: its list, its index there, and the keyword.
-    #[derive(Clone, Copy)]
-    struct On<'a> {
-        scope: Option<usize>,
-        at: usize,
-        keyword: &'a Keyword,
-    }
-
-    impl On<'_> {
-        fn finding(&self, effect: Effect, cause: Cause, detail: &'static str) -> Finding {
-            Finding::on_keyword(self.scope, self.at, self.keyword, effect, cause, detail)
-        }
-
-        /// An item's findings: its one difference finding, then, under `Lenient`, its one
-        /// `NonConforming` finding.
-        fn outcome(
-            &self,
-            difference: Option<(Effect, Cause, &'static str)>,
-            nonconforming: Option<&'static str>,
-        ) -> Vec<Finding> {
-            let mut out: Vec<Finding> = difference
-                .map(|(effect, cause, detail)| self.finding(effect, cause, detail))
-                .into_iter()
-                .collect();
-            out.extend(
-                nonconforming
-                    .map(|detail| self.finding(Effect::NonConforming, Cause::Conformance, detail)),
-            );
-            out
-        }
-
-        fn lost(&self, cause: Cause, detail: &'static str) -> Vec<Finding> {
-            self.outcome(Some((Effect::NotWritten, cause, detail)), None)
-        }
-    }
-
     /// What judging one keyword decided for its header.
     #[derive(Default)]
     struct Judged {
@@ -2647,11 +4676,6 @@ mod fits_cards {
         }
     }
 
-    /// Every byte in 0x20 to 0x7E.
-    fn printable(text: &str) -> bool {
-        text.bytes().all(|b| (0x20..=0x7e).contains(&b))
-    }
-
     /// The name-field fallback of `Lenient`: the reader checks the name field for 0x20 to 0x7E,
     /// trims it and reports it verbatim.
     fn name_field_holds(name: &str) -> bool {
@@ -2661,142 +4685,12 @@ mod fits_cards {
             && !matches!(name, "END" | "CONTINUE")
     }
 
-    /// The facts of one HDU that its owned keywords state.
-    struct Hdu {
-        primary: bool,
-        dataless: bool,
-        /// `NAXIS1` … `NAXISn`.
-        axes: Vec<u64>,
-        bitpix: i64,
-        pair: (f64, f64),
-        /// The file has more than one HDU.
-        several: bool,
-    }
-
-    /// A keyword the writer owns on a FITS target, by exact name.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    enum Owned {
-        Simple,
-        Xtension,
-        Bitpix,
-        Naxis,
-        NaxisN(u16),
-        Pcount,
-        Gcount,
-        Extend,
-        Bscale,
-        Bzero,
-        Inherit,
-        Sum,
-        End,
-        Continue,
-    }
-
-    /// The BITPIX values of FITS 4.0 Table 8.
-    const TABLE_8: [i64; 6] = [8, 16, 32, 64, -32, -64];
-
-    fn owned(keyword: &Keyword) -> Option<Owned> {
-        Some(match keyword.name() {
-            "SIMPLE" => Owned::Simple,
-            "XTENSION" => Owned::Xtension,
-            "BITPIX" => Owned::Bitpix,
-            "NAXIS" => Owned::Naxis,
-            "PCOUNT" => Owned::Pcount,
-            "GCOUNT" => Owned::Gcount,
-            "EXTEND" => Owned::Extend,
-            "BSCALE" => Owned::Bscale,
-            "BZERO" => Owned::Bzero,
-            "INHERIT" => Owned::Inherit,
-            "CHECKSUM" | "DATASUM" => Owned::Sum,
-            "END" => Owned::End,
-            "CONTINUE" if keyword.value_kind() != ValueKind::Commentary => Owned::Continue,
-            name => {
-                // `NAXISn` by exact name: a positive counter of up to three digits, no leading
-                // zero. `NAXIS01` and `NAXIS0` are not `NAXISn`.
-                let digits = name.strip_prefix("NAXIS")?;
-                let counter = (1..=3).contains(&digits.len())
-                    && digits.bytes().all(|b| b.is_ascii_digit())
-                    && !digits.starts_with('0');
-                return counter
-                    .then(|| digits.parse().ok().map(Owned::NaxisN))
-                    .flatten();
-            }
-        })
-    }
-
-    /// The copy's value as the reader lexes a structural card: never a string.
-    fn lexed(keyword: &Keyword) -> Option<&str> {
-        (keyword.value_kind() != ValueKind::CharacterString).then(|| keyword.value().trim_ascii())
-    }
-
     /// Whether `INHERIT` is the logical `T`, the reader's test.
     fn inherit_t(keyword: &Keyword) -> bool {
         lexed(keyword).and_then(lex_logical) == Some(true)
     }
 
     impl Hdu {
-        fn mandatory(owned: Owned) -> bool {
-            matches!(
-                owned,
-                Owned::Simple
-                    | Owned::Xtension
-                    | Owned::Bitpix
-                    | Owned::Naxis
-                    | Owned::NaxisN(_)
-                    | Owned::Pcount
-                    | Owned::Gcount
-            )
-        }
-
-        fn may_appear(&self, owned: Owned, carried: bool) -> bool {
-            match owned {
-                Owned::Simple | Owned::Extend => self.primary,
-                Owned::Xtension | Owned::Pcount | Owned::Gcount => !self.primary,
-                Owned::Bitpix | Owned::Naxis | Owned::Bscale | Owned::Bzero => true,
-                Owned::NaxisN(n) => usize::from(n) <= self.axes.len(),
-                Owned::Inherit => carried,
-                Owned::Sum | Owned::End | Owned::Continue => false,
-            }
-        }
-
-        /// Whether the writer formats a card of this name when no copy agrees.
-        fn writer_formats(&self, owned: Owned) -> bool {
-            match owned {
-                Owned::Extend => self.primary && self.several,
-                Owned::Bscale | Owned::Bzero => self.pair != (1.0, 0.0),
-                Owned::Inherit | Owned::Sum | Owned::End | Owned::Continue => false,
-                other => Hdu::mandatory(other) && self.may_appear(other, false),
-            }
-        }
-
-        /// Whether a copy agrees: a value of the type §4.4 gives the keyword, equal to the fact.
-        fn agrees(&self, owned: Owned, keyword: &Keyword, inherit: bool) -> bool {
-            if owned == Owned::Xtension {
-                return keyword.value_kind() == ValueKind::CharacterString
-                    && keyword.value().trim_ascii_end() == "IMAGE";
-            }
-            let Some(text) = lexed(keyword) else {
-                return false;
-            };
-            let integer = lex_integer(text);
-            let fact = |n: u64| integer.is_some_and(|v| u64::try_from(v) == Ok(n));
-            match owned {
-                Owned::Simple => lex_logical(text) == Some(true),
-                Owned::Bitpix if self.dataless => integer.is_some_and(|v| TABLE_8.contains(&v)),
-                Owned::Bitpix => integer == Some(self.bitpix),
-                Owned::Naxis => fact(self.axes.len() as u64),
-                Owned::NaxisN(n) => fact(self.axes.get(usize::from(n) - 1).copied().unwrap_or(1)),
-                Owned::Pcount => fact(0),
-                Owned::Gcount => fact(1),
-                Owned::Extend if self.several => lex_logical(text) == Some(true),
-                Owned::Extend => lex_logical(text).is_some(),
-                Owned::Bscale => lex_number(text) == Some(self.pair.0),
-                Owned::Bzero => lex_number(text) == Some(self.pair.1),
-                Owned::Inherit => lex_logical(text) == Some(inherit),
-                Owned::Xtension | Owned::Sum | Owned::End | Owned::Continue => false,
-            }
-        }
-
         /// The writer's spelling of the value an agreeing copy states.
         fn rendering(&self, owned: Owned, keyword: &Keyword) -> String {
             let text = keyword.value().trim_ascii();
@@ -4301,6 +6195,14 @@ mod tests {
         super::plan(options, document).residency(sink, supply)
     }
 
+    /// `H` of an XISF plan: the header's upper bound, `F + 20n`, which § Streaming and memory
+    /// counts whole.
+    fn h(options: &WriteOptions, document: &Document) -> u64 {
+        let plan = super::plan(options, document);
+        assert!(plan.unit.header > 0);
+        plan.unit.header
+    }
+
     fn every(options: &WriteOptions, document: &Document, want: Residency) {
         for sink in SINKS {
             for supply in SUPPLIES {
@@ -4342,16 +6244,20 @@ mod tests {
     fn plain_and_checksummed_xisf() {
         let document = two_images();
         let plain = WriteOptions::new(Format::Xisf);
-        every(&plain, &document, Residency::Streaming { bytes: R });
+        let hp = h(&plain, &document);
+        every(&plain, &document, Residency::Streaming { bytes: R + hp });
         let summed = plain.clone().with_checksum(Checksum::Sha1);
+        let hs = h(&summed, &document);
         for supply in SUPPLIES {
             assert_eq!(
                 residency(&summed, &document, SinkKind::Seekable, supply),
-                Residency::Streaming { bytes: R }
+                Residency::Streaming { bytes: R + hs }
             );
             assert_eq!(
                 residency(&summed, &document, SinkKind::Sequential, supply),
-                Residency::Unit { bytes: R + 126 }
+                Residency::Unit {
+                    bytes: R + 126 + hs
+                }
             );
         }
     }
@@ -4370,18 +6276,19 @@ mod tests {
                     .with_shuffle(true)
                     .with_subblocks(subblocks),
             );
+            let h = h(&options, &document);
             for supply in SUPPLIES {
                 assert_eq!(
                     residency(&options, &document, SinkKind::Seekable, supply),
                     Residency::Image {
-                        bytes: 96 + 96 + ez
+                        bytes: 96 + 96 + ez + h
                     },
                     "{subblocks:?} {supply:?}"
                 );
                 assert_eq!(
                     residency(&options, &document, SinkKind::Sequential, supply),
                     Residency::Unit {
-                        bytes: 126 + 96 + ez
+                        bytes: 126 + 96 + ez + h
                     },
                     "{subblocks:?} {supply:?}"
                 );
@@ -4397,7 +6304,7 @@ mod tests {
                 .with_shuffle(true)
                 .with_subblocks(Subblocks::Bytes(8)),
         );
-        let coder = 8 + output_buffer(Codec::Lz4, 8) + e(Codec::Lz4);
+        let coder = 8 + output_buffer(Codec::Lz4, 8) + e(Codec::Lz4) + h(&options, &document);
         assert_eq!(output_buffer(Codec::Lz4, 8), 8 + 1 + 20);
         let seekable = |supply| residency(&options, &document, SinkKind::Seekable, supply);
         let sequential = |supply| residency(&options, &document, SinkKind::Sequential, supply);
@@ -4429,33 +6336,37 @@ mod tests {
             let options = compressed(Compression::new(Codec::Zlib).with_subblocks(subblocks));
             // `Auto` splits at 4 MiB, so these images are one subblock each: `n` is `S`.
             let n = if subblocks == Subblocks::Auto { 96 } else { 8 };
+            let h = h(&options, &document);
             for supply in SUPPLIES {
                 assert_eq!(
                     residency(&options, &document, SinkKind::Seekable, supply),
-                    Residency::Streaming { bytes: n + n + ez },
+                    Residency::Streaming {
+                        bytes: n + n + ez + h
+                    },
                     "{subblocks:?}"
                 );
                 assert_eq!(
                     residency(&options, &document, SinkKind::Sequential, supply),
                     Residency::Unit {
-                        bytes: 126 + n + n + ez
+                        bytes: 126 + n + n + ez + h
                     },
                     "{subblocks:?}"
                 );
             }
         }
         let whole = compressed(Compression::new(Codec::Zlib).with_subblocks(Subblocks::Whole));
+        let h = h(&whole, &document);
         for supply in SUPPLIES {
             assert_eq!(
                 residency(&whole, &document, SinkKind::Seekable, supply),
                 Residency::Image {
-                    bytes: 96 + 96 + ez
+                    bytes: 96 + 96 + ez + h
                 }
             );
             assert_eq!(
                 residency(&whole, &document, SinkKind::Sequential, supply),
                 Residency::Unit {
-                    bytes: 126 + 96 + ez
+                    bytes: 126 + 96 + ez + h
                 }
             );
         }
@@ -4469,33 +6380,28 @@ mod tests {
         let base64 = 4 * 10 + 4 * 32;
         let base16 = 2 * 126;
         let plain = WriteOptions::new(Format::Xisf);
-        every(
-            &plain.clone().with_location(BlockLocation::EmbeddedBase64),
-            &document,
-            Residency::Unit { bytes: R + base64 },
-        );
-        every(
-            &plain.clone().with_location(BlockLocation::EmbeddedBase16),
-            &document,
-            Residency::Unit { bytes: R + base16 },
-        );
-        every(
-            &plain
-                .clone()
-                .with_location(BlockLocation::EmbeddedBase64)
-                .with_checksum(Checksum::Sha256),
-            &document,
-            Residency::Unit {
-                bytes: R + 126 + base64,
-            },
-        );
+        // `H` is the whole header's bound, so it holds each block's text beside the markup an
+        // attached unit has.
+        let held = |options: &WriteOptions, document: &Document, text: u64, kept: u64| {
+            let header = h(options, document);
+            assert!(header >= h(&plain, document) + text, "{header}");
+            every(
+                options,
+                document,
+                Residency::Unit {
+                    bytes: R + kept + header,
+                },
+            );
+        };
+        let base64_unit = plain.clone().with_location(BlockLocation::EmbeddedBase64);
+        held(&base64_unit, &document, base64, 0);
+        let base16_unit = plain.clone().with_location(BlockLocation::EmbeddedBase16);
+        held(&base16_unit, &document, base16, 0);
+        let summed = base64_unit.clone().with_checksum(Checksum::Sha256);
+        held(&summed, &document, base64, 126);
         // Base64 rounds up to whole groups of three bytes: 14 bytes are 20 characters.
         let odd = Document::from(spec(7, 1, 1));
-        every(
-            &plain.with_location(BlockLocation::EmbeddedBase64),
-            &odd,
-            Residency::Unit { bytes: R + 20 },
-        );
+        held(&base64_unit, &odd, 20, 0);
     }
 
     #[test]
@@ -4519,7 +6425,9 @@ mod tests {
         let planar_feed = Document::from(normal.clone());
         assert_eq!(
             residency(&xisf, &planar_feed, SinkKind::Seekable, Supply::Runs),
-            Residency::Image { bytes: R + s },
+            Residency::Image {
+                bytes: R + s + h(&xisf, &planar_feed)
+            },
             "Normal storage fed planes"
         );
         let row_feed = Document::from(normal.with_feed_order(FeedOrder::RowInterleaved));
@@ -4527,7 +6435,7 @@ mod tests {
             assert_eq!(
                 residency(&xisf, &row_feed, SinkKind::Seekable, supply),
                 Residency::Streaming {
-                    bytes: R + 4 * 3 * 2
+                    bytes: R + 4 * 3 * 2 + h(&xisf, &row_feed)
                 },
                 "Normal storage fed rows holds one row of every channel"
             );
@@ -4569,25 +6477,35 @@ mod tests {
         assert_eq!(
             residency(&zlib, &document, SinkKind::Sequential, Supply::Whole),
             Residency::Unit {
-                bytes: 126 + 100 + (100 + 100 + ez)
+                bytes: 126 + 100 + (100 + 100 + ez) + h(&zlib, &document)
             },
             "the property block is held, and its subblock is the largest"
         );
         let summed = WriteOptions::new(Format::Xisf).with_checksum(Checksum::Sha1);
         assert_eq!(
             residency(&summed, &document, SinkKind::Sequential, Supply::Whole),
-            Residency::Unit { bytes: R + 126 },
+            Residency::Unit {
+                bytes: R + 126 + h(&summed, &document)
+            },
             "without a codec a held property block is the description's bytes"
         );
         let plain = WriteOptions::new(Format::Xisf);
+        let hp = h(&plain, &document);
         assert_eq!(
             residency(&plain, &document, SinkKind::Seekable, Supply::Whole),
-            Residency::Streaming { bytes: R + 100 }
+            Residency::Streaming {
+                bytes: R + 100 + hp
+            }
         );
         let inline = plain.with_max_inline_block_bytes(100);
+        let hi = h(&inline, &document);
+        assert!(
+            hi >= hp + 4 * 34,
+            "the inline block's text is in the header"
+        );
         assert_eq!(
             residency(&inline, &document, SinkKind::Seekable, Supply::Whole),
-            Residency::Streaming { bytes: R + 4 * 34 }
+            Residency::Streaming { bytes: R + hi }
         );
     }
 

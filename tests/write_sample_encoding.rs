@@ -10,8 +10,8 @@
 mod common;
 
 use astroframe::{
-    Cause, Codec, Compression, Document, Effect, Format, ImageSpec, SampleFormat, Scaling, Subject,
-    WriteOptions,
+    Cause, Codec, Compression, Document, Effect, Finding, Format, ImageSpec, SampleFormat, Scaling,
+    Subject, WriteOptions, WritePlan,
 };
 use common::kind;
 
@@ -152,6 +152,16 @@ fn targets() -> Vec<Format> {
     targets
 }
 
+/// The findings whose subject is the samples.
+fn samples(plan: &WritePlan) -> Vec<Finding> {
+    plan.report()
+        .findings()
+        .iter()
+        .filter(|f| f.subject() == Subject::Samples)
+        .cloned()
+        .collect()
+}
+
 #[test]
 fn every_row_of_the_sample_encoding_table_holds() {
     let mut rows = 0;
@@ -173,7 +183,10 @@ fn every_row_of_the_sample_encoding_table_holds() {
                 );
                 match table(target, format, pair) {
                     Row::Refused(cause) => {
-                        let findings = plan.report().findings();
+                        // On XISF the plan also notes the `Metadata` properties it generates,
+                        // and refuses a float image with no range: what this table grades is
+                        // the finding on the samples.
+                        let findings = samples(&plan);
                         assert_eq!(findings.len(), 1, "{case}: {}", plan.report());
                         let f = &findings[0];
                         assert_eq!(
@@ -208,12 +221,14 @@ fn every_row_of_the_sample_encoding_table_holds() {
                         flip,
                         scaling,
                     } => {
+                        assert!(samples(&plan).is_empty(), "{case}: {}", plan.report());
                         assert!(
-                            plan.report().findings().is_empty(),
-                            "{case}: {}",
                             plan.report()
+                                .findings()
+                                .iter()
+                                .all(|f| f.effect() != Effect::Converted),
+                            "{case}"
                         );
-                        assert!(plan.is_verbatim(), "{case}");
                         assert_eq!(report.stored_format(), stored, "{case}");
                         assert_eq!(report.unsigned_offset(), flip, "{case}");
                         assert_eq!(bits(pair_of(report.scaling())), bits(scaling), "{case}");
@@ -233,7 +248,7 @@ fn the_sample_details_name_what_was_expected() {
     for target in targets() {
         let plan = WriteOptions::new(target)
             .plan(&Document::from(spec(SampleFormat::U16, Some((1.0, P15)))));
-        let detail = plan.report().findings()[0].detail();
+        let detail = samples(&plan)[0].detail().to_owned();
         assert!(
             detail.contains("the library states their Table 11 pair"),
             "{detail}"
@@ -243,7 +258,7 @@ fn the_sample_details_name_what_was_expected() {
     if cfg!(feature = "xisf") {
         let plan = WriteOptions::new(Format::Xisf)
             .plan(&Document::from(spec(SampleFormat::I16, Some((1.0, 0.0)))));
-        let first = plan.report().findings()[0].clone();
+        let first = samples(&plan)[0].clone();
         assert!(
             first
                 .detail()

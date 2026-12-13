@@ -432,6 +432,35 @@ mod xisf_target {
         xisf().with_compression(compression)
     }
 
+    /// A step-4a note of a `Metadata` property the writer generates, which every XISF plan
+    /// carries and `tests/xisf_write_decisions.rs` grades.
+    fn generated(finding: &Finding) -> bool {
+        finding.subject() == Subject::Document
+            && finding.effect() == Effect::Note
+            && finding.cause() == Some(Cause::WriterOwned)
+            && finding.detail().starts_with("the writer generates")
+    }
+
+    /// The findings as the outer `shape` lists them, less the generated-property notes.
+    fn shape(plan: &WritePlan) -> Vec<(Effect, Option<Cause>, String)> {
+        super::shape(plan)
+            .into_iter()
+            .zip(plan.report().findings())
+            .filter(|(_, f)| !generated(f))
+            .map(|(shape, _)| shape)
+            .collect()
+    }
+
+    /// The first finding that is not a generated-property note.
+    fn first(plan: &WritePlan) -> Finding {
+        let findings = plan.report().findings();
+        findings
+            .iter()
+            .find(|f| !generated(f))
+            .cloned()
+            .expect("a finding")
+    }
+
     /// Step 2a on an XISF target: each FITS setting at a value but its default refuses the
     /// plan, in field order.
     #[test]
@@ -476,7 +505,7 @@ mod xisf_target {
             .with_block_alignment(4096)
             .with_max_inline_block_bytes(100)
             .with_compression(Compression::new(Codec::Lz4).with_shuffle(true));
-        assert!(own.plan(&one_image()).report().findings().is_empty());
+        assert!(shape(&own.plan(&one_image())).is_empty());
     }
 
     /// Step 2b: `Codec::Zstd` is a `Build` refusal in every build, `Unsupported`.
@@ -588,7 +617,12 @@ mod xisf_target {
             ),
         ] {
             let plan = compressed(Compression::new(codec).with_level(level)).plan(&one_image());
-            let last = plan.report().findings().last().expect("a finding");
+            let findings = plan.report().findings();
+            let last = findings
+                .iter()
+                .rev()
+                .find(|f| !generated(f))
+                .expect("a finding");
             assert_eq!(
                 (last.effect(), last.cause(), last.subject()),
                 (
@@ -599,7 +633,7 @@ mod xisf_target {
             );
             assert_eq!(last.detail(), detail);
             if codec != Codec::Zstd {
-                assert_eq!(plan.report().findings().len(), 1);
+                assert_eq!(shape(&plan).len(), 1);
                 assert_eq!(class(plan), "InvalidRequest");
             }
         }
@@ -607,7 +641,7 @@ mod xisf_target {
         for level in [1, 19] {
             let plan =
                 compressed(Compression::new(Codec::Zstd).with_level(level)).plan(&one_image());
-            assert_eq!(plan.report().findings().len(), 1);
+            assert_eq!(shape(&plan).len(), 1);
         }
         assert!(
             compressed(Compression::new(Codec::Lz4))
@@ -693,7 +727,7 @@ mod xisf_target {
             assert_eq!(class(plan), "InvalidRequest");
         }
         // This target has a clock: no stated time is not a finding.
-        assert!(xisf().plan(&one_image()).report().findings().is_empty());
+        assert!(shape(&xisf().plan(&one_image())).is_empty());
     }
 
     /// Step 2c runs to its end in field order: one finding per ill-formed setting.
@@ -746,6 +780,7 @@ mod xisf_target {
             .report()
             .findings()
             .iter()
+            .filter(|f| !generated(f))
             .map(|f| (f.image(), format!("{:?}", f.subject()), f.cause()))
             .collect();
         assert_eq!(
@@ -789,7 +824,7 @@ mod xisf_target {
         document.push(image());
         document.images_mut().swap(0, 1);
         let plan = xisf().plan(&document);
-        let finding: &Finding = &plan.report().findings()[0];
+        let finding: &Finding = &first(&plan);
         assert_eq!(finding.image(), Some(1));
         assert_eq!(
             plan.document().images()[1].sample_format(),
@@ -808,7 +843,7 @@ mod xisf_target {
         document.images_mut()[0].bounds = None;
         options = options.with_fits_checksum(true);
         assert_eq!(plan.document().images().len(), 1);
-        assert!(plan.report().findings().is_empty());
+        assert!(shape(&plan).is_empty());
         assert!(options.plan(&document).is_refused());
         assert_eq!(plan.report().images().len(), 1);
     }
@@ -855,8 +890,13 @@ mod xisf_target {
         let options = xisf().with_creator_os("").with_fits_checksum(true);
         let plan = options.plan(&one_image());
         let report = plan.report().to_string();
-        assert_eq!(report.lines().count(), 2, "{report}");
-        let first = plan.report().findings()[0].clone();
+        assert_eq!(
+            report.lines().count(),
+            plan.report().findings().len(),
+            "{report}"
+        );
+        assert_eq!(shape(&plan).len(), 2, "{report}");
+        let first = first(&plan);
         let error = plan.require_lossless().expect_err("refused").to_string();
         assert!(error.contains(first.detail()), "{error}");
         assert!(
@@ -931,6 +971,8 @@ mod left_out_primary {
                 f.effect() == Effect::Note
                     && f.subject() == Subject::Document
                     && f.cause() == Some(Cause::WriterOwned)
+                    // The notes of the `Metadata` properties an XISF writer generates.
+                    && !f.detail().starts_with("the writer generates")
             })
             .collect()
     }
@@ -1018,16 +1060,20 @@ mod left_out_primary {
         let plan = WriteOptions::new(Format::Xisf)
             .with_fits_checksum(true)
             .plan(&document);
+        // The notes of the `Metadata` properties an XISF writer generates follow it, in the
+        // same step, after the note on the extension's keywords that carry no comment.
         let effects: Vec<_> = plan
             .report()
             .findings()
             .iter()
+            .filter(|f| !f.detail().starts_with("the writer generates"))
             .map(|f| (f.effect(), f.subject() == Subject::Samples))
             .collect();
         assert_eq!(
             effects,
             [
                 (Effect::Refused, false),
+                (Effect::Note, false),
                 (Effect::Note, false),
                 (Effect::Refused, true)
             ]

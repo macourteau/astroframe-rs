@@ -14,6 +14,8 @@ pub(crate) mod cache;
 pub(crate) mod codec;
 #[cfg(feature = "read")]
 pub(crate) mod decoder;
+#[cfg(feature = "write")]
+pub(crate) mod encode;
 #[cfg(feature = "read")]
 pub(crate) mod fetch;
 #[cfg(feature = "read")]
