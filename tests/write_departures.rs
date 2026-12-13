@@ -122,14 +122,19 @@ fn under_both(document: &Document, layout: FitsLayout, what: &str) -> [Written; 
 }
 
 /// A reserved keyword's value is the caller's to get right, save its type: a date that is not
-/// one, a negative epoch and a unit of no standard are written as given; a string where the
-/// definition gives a real is the type rule's, which `Conformance` governs.
+/// one, a negative epoch, a unit of no standard, `CDi_j` beside `PCi_j`, `BLOCKED` in a primary
+/// header and a `DATE`-prefixed name the standard does not name are written as given; a string
+/// where the definition gives a real is the type rule's, which `Strict` holds.
 #[test]
 fn reserved_keywords_are_left_to_the_caller_except_their_type() {
     let caller = vec![
         Keyword::string("DATE-OBS", "the night before"),
         Keyword::literal("EPOCH", "-1.0"),
         Keyword::string("BUNIT", "furlong"),
+        Keyword::literal("PC1_1", "1.0"),
+        Keyword::literal("CD1_1", "0.5"),
+        Keyword::literal("BLOCKED", "T"),
+        Keyword::string("DATEFLAG", "not a date"),
     ];
     let document = Document::from(image(caller.clone()));
     for written in under_both(&document, FitsLayout::Derived, "reserved values") {
@@ -271,11 +276,25 @@ fn duplicates_and_scaling_beside_floats_are_carried() {
 }
 
 /// `INHERIT = T` is a convention outside the standard. `Strict` writes it nowhere; `Lenient`
-/// writes it in an extension where nothing reaches through it, here behind a data-less primary,
-/// and in neither where it would bring the first image's `BZERO` to a second.
+/// writes it in an extension where no card of the first image reaches through it, behind an
+/// image-holding primary with no scaling or `ROWORDER` card and behind a data-less one, and
+/// neither writes it where it would bring the first image's `BZERO` to a second.
 #[test]
 fn inherit_is_carried_under_lenient_only_where_nothing_reaches_through_it() {
     let inherit = Keyword::literal("INHERIT", "T");
+    let mut behind_an_image = Document::from(image(Vec::new()));
+    behind_an_image.push(image(vec![inherit.clone()]));
+    let what = "behind an image-holding primary";
+    let strict = write_with(options(Conformance::Strict), &behind_an_image, what);
+    assert_eq!(
+        strict.on("INHERIT"),
+        vec![(Effect::NotWritten, Some(Cause::Conformance))]
+    );
+    assert!(strict.named(1, "INHERIT").is_empty());
+    let lenient = write_with(options(Conformance::Lenient), &behind_an_image, what);
+    assert!(lenient.on("INHERIT").is_empty(), "{}", lenient.report);
+    assert_eq!(lenient.named(1, "INHERIT"), vec![tuple(&inherit)]);
+
     let mut document = Document::from(image(vec![inherit.clone()]));
     document
         .keywords_mut()
