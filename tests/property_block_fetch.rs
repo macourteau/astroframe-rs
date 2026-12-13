@@ -121,6 +121,7 @@ fn attached_unit(attrs: &str, block: &str, stored: &[u8]) -> Vec<u8> {
 }
 
 /// The class of the error fetching `P` from `bytes` under `limits`.
+#[cfg(feature = "checksum")]
 #[track_caller]
 fn unit_fails(bytes: Vec<u8>, limits: Limits, want: &str, what: &str) {
     match fetch_under(bytes, limits, "P") {
@@ -347,33 +348,37 @@ fn the_bytes_are_the_block_whatever_the_stored_form() {
     }
     // The attachment form: the stored bytes are the `size` bytes at `position`, through a
     // seekable source and a sequential one alike.
+    let attached = |what: &str, attrs: &str, block_attrs: &str, stored: &[u8]| {
+        let bytes = attached_unit(attrs, block_attrs, stored);
+        let got = fetch_under(bytes.clone(), Limits::default(), "P")
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(got.as_slice(), data.as_slice(), "{what}");
+        assert_eq!(got.dimensions(), BlockDimensions::Vector { length: 6 });
+        let mut reader = Reader::sequential(Cursor::new(bytes)).expect("the unit constructs");
+        assert!(reader.next_image().expect("the walk advances"));
+        let header = reader.current_header().expect("the image");
+        let got = reader
+            .read_property_block(block(&header, "P"))
+            .unwrap_or_else(|e| panic!("{what}, sequential: {e}"));
+        assert_eq!(got.as_slice(), data.as_slice(), "{what}, sequential");
+    };
     for (name, block_attrs, stored) in stored_forms() {
-        let mut variants = vec![(
-            format!("attachment, {name}"),
-            r#"type="F64Vector" length="6""#.to_owned(),
-        )];
+        attached(
+            &format!("attachment, {name}"),
+            r#"type="F64Vector" length="6""#,
+            &block_attrs,
+            &stored,
+        );
         #[cfg(feature = "checksum")]
-        variants.push((
-            format!("attachment, {name}, checksummed"),
-            format!(
+        attached(
+            &format!("attachment, {name}, checksummed"),
+            &format!(
                 r#"type="F64Vector" length="6" {}"#,
                 common::xisf::checksum_attr("sha-512", &stored)
             ),
-        ));
-        for (what, attrs) in variants {
-            let bytes = attached_unit(&attrs, &block_attrs, &stored);
-            let got = fetch_under(bytes.clone(), Limits::default(), "P")
-                .unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(got.as_slice(), data.as_slice(), "{what}");
-            assert_eq!(got.dimensions(), BlockDimensions::Vector { length: 6 });
-            let mut reader = Reader::sequential(Cursor::new(bytes)).expect("the unit constructs");
-            assert!(reader.next_image().expect("the walk advances"));
-            let header = reader.current_header().expect("the image");
-            let got = reader
-                .read_property_block(block(&header, "P"))
-                .unwrap_or_else(|e| panic!("{what}, sequential: {e}"));
-            assert_eq!(got.as_slice(), data.as_slice(), "{what}, sequential");
-        }
+            &block_attrs,
+            &stored,
+        );
     }
 }
 
