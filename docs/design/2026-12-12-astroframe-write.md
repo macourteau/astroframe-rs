@@ -121,7 +121,8 @@ property whose block was never fetched is not written empty. Each is a finding.
 **This section is the single normative home of what the writer does with a sample.** The **supplied
 format** is the type the caller hands over. The **written format** is the type the description has
 after any conversion, and a reread reports it. The **stored format** is the type on disk after the
-flip. The supplied and written formats differ exactly when a conversion applies; the written and
+flip. The supplied and written formats differ only when a conversion applies (`normalize` on an
+`F32` image converts and keeps `F32`, so the `Converted` finding is what says one applied); the written and
 stored formats differ exactly under the flip. The table judges the written format and its
 `scaling()`, and no pixel.
 
@@ -1024,7 +1025,8 @@ write does where the target or a converter forces a choice.
 | `compression()` | What the plan resolved for this image: shuffling dropped for one-byte samples, `level` the level in force (`None` for LZ4), `subblocks` as `Whole` or `Bytes(n)` and never `Auto` | `None` when the block was stored plain because nothing shrank |
 | `stored_bytes()` | The data unit's or block's size; `None` for a compressed block | Always `Some` |
 
-The written format differs from the supplied format exactly when a conversion applies, and differs
+The written format differs from the supplied format only when a conversion applies, which the
+`Converted`, `Subject::Samples` finding states whatever the formats, and differs
 from the stored format exactly when `unsigned_offset()` holds. At a refused image the report states
 what was described.
 
