@@ -107,6 +107,16 @@ fn every_variant_is_named() {
     let _ = NoObserver;
 }
 
+fn copy_default<T: Clone + Copy + std::fmt::Debug + Default>() {}
+fn clone_debug<T: Clone + std::fmt::Debug>() {}
+
+/// The observer types carry the derives the surface states.
+#[test]
+fn the_observer_types_have_their_derives() {
+    copy_default::<NoObserver>();
+    clone_debug::<SampleRun<'static>>();
+}
+
 /// The options, the compression settings, the converters and the observer, each method by its
 /// signature: a function item coerces to a function pointer of exactly its own type. A method
 /// that takes `impl Trait` has no such pointer, and is called instead.
