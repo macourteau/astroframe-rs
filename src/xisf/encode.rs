@@ -671,7 +671,9 @@ mod tests {
                 positions: vec![]
             })
         );
-        for f in [0u64, 50, 83, 84, 85, 982, 983, 984, 1_000_000] {
+        // 47, 53 and 56 have more than one solution: with these sizes, `layout(47, _, 7)` is 61
+        // and a start above the least settles on 62.
+        for f in [0u64, 47, 50, 53, 56, 83, 84, 85, 982, 983, 984, 1_000_000] {
             for alignment in [0u16, 1, 2, 7, 4096] {
                 let sizes = [10, 1, 999, 0, 5];
                 let Layout { header, positions } = layout(f, &sizes, alignment).expect("converges");
