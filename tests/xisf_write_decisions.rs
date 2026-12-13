@@ -2797,3 +2797,21 @@ mod written {
         }
     }
 }
+
+/// A keyword named `COMMENT`, `HISTORY` or blank, of kind `Other`, whose value is empty or ASCII
+/// blanks: written with its `value` as stated, and `Altered`, since the reader reports it as
+/// commentary.
+#[test]
+fn a_commentary_name_of_kind_other_writes_its_value_as_stated() {
+    for (name, value) in [("COMMENT", "  "), ("HISTORY", ""), ("", " ")] {
+        let mut spec = u8_image();
+        spec.keywords_mut().push(lit(name, value).with_comment("c"));
+        let document = Document::from(spec);
+        let plan = plan(&written::stated(Lenient), &document);
+        // The reader reports it as commentary: the plan says so.
+        assert!(on(&plan, Some(0), 0).contains(&ALTERED_TF), "{}", plan.report());
+        let text = written::header(&written::unit(&written::stated(Lenient), &document));
+        let want = format!(r#"<FITSKeyword name="{name}" value="{value}" comment="c"/>"#);
+        assert!(text.contains(&want), "{want} not in {text}");
+    }
+}
