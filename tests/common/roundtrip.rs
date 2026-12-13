@@ -122,6 +122,21 @@ impl Native {
         }
     }
 
+    /// The samples these are, floats from their bits.
+    pub fn to_samples(&self) -> Samples {
+        match self {
+            Native::U8(v) => Samples::U8(v.clone()),
+            Native::U16(v) => Samples::U16(v.clone()),
+            Native::U32(v) => Samples::U32(v.clone()),
+            Native::U64(v) => Samples::U64(v.clone()),
+            Native::I16(v) => Samples::I16(v.clone()),
+            Native::I32(v) => Samples::I32(v.clone()),
+            Native::I64(v) => Samples::I64(v.clone()),
+            Native::F32(v) => Samples::F32(v.iter().map(|&b| f32::from_bits(b)).collect()),
+            Native::F64(v) => Samples::F64(v.iter().map(|&b| f64::from_bits(b)).collect()),
+        }
+    }
+
     /// An empty run of `format`.
     pub fn empty(format: SampleFormat) -> Native {
         Native::from(Samples::zeroed(format, 0))
