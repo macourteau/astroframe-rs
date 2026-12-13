@@ -913,6 +913,30 @@ fn every_fetch_error_has_its_class() {
                 "Malformed",
             ),
             (
+                "a zstd frame that ends short",
+                p(
+                    form,
+                    string,
+                    "",
+                    r#"compression="zstd:48""#,
+                    &zstd_raw(&data[..40]),
+                ),
+                d,
+                "Malformed",
+            ),
+            (
+                "a zstd frame that runs long",
+                p(
+                    form,
+                    string,
+                    "",
+                    r#"compression="zstd:40""#,
+                    &zstd_raw(&data),
+                ),
+                d,
+                "Malformed",
+            ),
+            (
                 "an LZ4 block that is not one",
                 p(form, string, "", r#"compression="lz4:48""#, &[0xff; 8]),
                 d,
@@ -1071,6 +1095,23 @@ fn adjacent_validation_steps_fail_with_the_earlier_steps_class() {
             "P",
             "Malformed",
             &format!("{form:?}, 3-4, the dimensions"),
+        );
+        // 3-4: subblock sums that disagree with the sizes, over the per-block cap.
+        fetch_fails(
+            &p(
+                form,
+                r#"type="String""#,
+                "",
+                &format!(
+                    r#"compression="zlib:48" subblocks="{},47""#,
+                    zlib(&data).len()
+                ),
+                &zlib(&data),
+            ),
+            Limits::default().with_property_block_bytes(8),
+            "P",
+            "Malformed",
+            &format!("{form:?}, 3-4, the subblock sums"),
         );
         // 3-4: text with no whole number of bytes, over the per-block cap.
         let long = if form.is_hex() {

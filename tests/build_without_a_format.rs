@@ -111,3 +111,14 @@ fn the_xisf_fixture_is_a_file_this_build_reads() {
         assert!(outcome.is_none(), "{constructor}: {outcome:?}");
     }
 }
+
+/// `Reader::read_property_block` is gated exactly as `Reader` is, on `read` and nothing else: it
+/// exists with that signature in every build that has the reader, a build with no format
+/// included, where no description can exist for it to fetch.
+#[test]
+fn read_property_block_exists_wherever_the_reader_does() {
+    use astroframe::{BlockBytes, PropertyBlock, Seekable, Sequential};
+    type Fetch<S> = fn(&mut Reader<S>, &PropertyBlock) -> astroframe::Result<BlockBytes>;
+    let _seekable: Fetch<Seekable<Cursor<Vec<u8>>>> = Reader::read_property_block;
+    let _sequential: Fetch<Sequential<std::io::Empty>> = Reader::read_property_block;
+}
