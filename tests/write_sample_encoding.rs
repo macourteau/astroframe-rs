@@ -10,10 +10,11 @@
 mod common;
 
 use astroframe::{
-    Cause, Codec, Compression, Document, Effect, Finding, Format, ImageSpec, SampleFormat, Scaling,
-    Subject, WriteOptions, WritePlan,
+    Cause, Codec, Compression, Document, Effect, Finding, Format, ImageSpec, SampleFormat, Subject,
+    WriteOptions, WritePlan,
 };
 use common::kind;
+use common::roundtrip::{fits_pair, pair_bits};
 
 const FORMATS: [SampleFormat; 9] = [
     SampleFormat::U8,
@@ -129,18 +130,6 @@ fn spec(format: SampleFormat, pair: Option<(f64, f64)>) -> ImageSpec {
     }
 }
 
-fn pair_of(scaling: Option<Scaling>) -> Option<(f64, f64)> {
-    scaling.map(|s| match s {
-        Scaling::Fits { bscale, bzero } => (bscale, bzero),
-        other => panic!("not a FITS pair: {other:?}"),
-    })
-}
-
-/// The pair as bits, so that a sign of zero is compared too.
-fn bits(pair: Option<(f64, f64)>) -> Option<(u64, u64)> {
-    pair.map(|(a, b)| (a.to_bits(), b.to_bits()))
-}
-
 fn targets() -> Vec<Format> {
     let mut targets = Vec::new();
     if cfg!(feature = "fits") {
@@ -204,8 +193,8 @@ fn every_row_of_the_sample_encoding_table_holds() {
                         assert_eq!(report.stored_format(), format, "{case}");
                         assert!(!report.unsigned_offset(), "{case}");
                         assert_eq!(
-                            bits(pair_of(report.scaling())),
-                            bits(pair_of(image.scaling())),
+                            fits_pair(report.scaling()),
+                            fits_pair(image.scaling()),
                             "{case}"
                         );
                         let error = plan.require_lossless().expect_err("refused");
@@ -231,7 +220,11 @@ fn every_row_of_the_sample_encoding_table_holds() {
                         );
                         assert_eq!(report.stored_format(), stored, "{case}");
                         assert_eq!(report.unsigned_offset(), flip, "{case}");
-                        assert_eq!(bits(pair_of(report.scaling())), bits(scaling), "{case}");
+                        assert_eq!(
+                            fits_pair(report.scaling()),
+                            scaling.and_then(pair_bits),
+                            "{case}"
+                        );
                     }
                 }
                 rows += 1;
@@ -305,7 +298,11 @@ fn every_sample_format_under_five_scaling_states() {
                         assert!(samples(&plan).is_empty(), "{case}: {}", plan.report());
                         assert_eq!(report.stored_format(), stored, "{case}");
                         assert_eq!(report.unsigned_offset(), flip, "{case}");
-                        assert_eq!(bits(pair_of(report.scaling())), bits(scaling), "{case}");
+                        assert_eq!(
+                            fits_pair(report.scaling()),
+                            scaling.and_then(pair_bits),
+                            "{case}"
+                        );
                     }
                 }
                 cases += 1;

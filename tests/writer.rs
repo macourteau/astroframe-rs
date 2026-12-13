@@ -20,6 +20,7 @@ use astroframe::{
     SampleFormat, SampleSlice, Subject, WriteOptions, WritePlan, WriteReport, Writer,
 };
 use common::kind;
+use common::roundtrip::fits_pair;
 use common::sinks::{Call, Failing, FailingCursor, Recording, Stalled};
 
 const POISONED: &str = "invalid request: this writer failed earlier and cannot continue";
@@ -331,17 +332,6 @@ fn the_usage_sketches_work() -> astroframe::Result<()> {
 
 fn send_sync<T: Send + Sync>() {}
 
-/// A scaling pair by its bits.
-fn pair(scaling: Option<astroframe::Scaling>) -> Option<(u64, u64)> {
-    match scaling {
-        Some(astroframe::Scaling::Fits { bscale, bzero }) => {
-            Some((bscale.to_bits(), bzero.to_bits()))
-        }
-        None => None,
-        Some(other) => panic!("not a FITS pair: {other:?}"),
-    }
-}
-
 /// The write types cross threads, and a writer is exactly as `Send` and `Sync` as its sink.
 #[test]
 fn the_write_types_cross_threads() {
@@ -413,7 +403,7 @@ fn the_writer_walks_its_states() {
     }
     for (got, want) in report.images().iter().zip(planned.images()) {
         assert_eq!(got.stored_format(), want.stored_format());
-        assert_eq!(pair(got.scaling()), pair(want.scaling()));
+        assert_eq!(fits_pair(got.scaling()), fits_pair(want.scaling()));
         assert_eq!(got.stored_bytes(), want.stored_bytes());
         assert_eq!(got.stored_bytes().map(|b| b % 2880), Some(0));
     }

@@ -21,6 +21,14 @@ pub mod xisf;
 #[cfg(feature = "write")]
 pub mod sinks;
 
+// The comparison rules every criterion test grades with.
+pub mod roundtrip;
+
+// The FITS 4.0 Appendix A record classifier, and `fitsrs` as an independent reader of written
+// FITS; neither calls this crate's reader.
+pub mod appendix_a;
+pub mod independent;
+
 // Documents and options for the property test of the write validation order.
 #[cfg(feature = "write")]
 pub mod generate;

@@ -17,6 +17,7 @@ use astroframe::{
     ValueKind,
 };
 use common::kind;
+use common::roundtrip::{fits_pair, pair_bits};
 
 const FORMATS: [SampleFormat; 9] = [
     SampleFormat::U8,
@@ -154,17 +155,7 @@ fn fits_scaling_refuses_a_non_finite_value_and_nothing_else() {
             let spec = spec(1, 1, 1, format)
                 .with_fits_scaling(bscale, bzero)
                 .expect("finite");
-            let Some(Scaling::Fits {
-                bscale: b,
-                bzero: z,
-            }) = spec.scaling()
-            else {
-                panic!("the pair is stated");
-            };
-            assert_eq!(
-                (b.to_bits(), z.to_bits()),
-                (bscale.to_bits(), bzero.to_bits())
-            );
+            assert_eq!(fits_pair(spec.scaling()), pair_bits((bscale, bzero)));
         }
     }
 }

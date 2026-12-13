@@ -15,6 +15,7 @@ use astroframe::{
     SampleObserver, SampleRange, SampleRun, SampleSlice, Samples, Subject, WriteOptions,
 };
 use common::Hdu;
+use common::roundtrip::{Native, assert_same_samples};
 
 fn time() -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
@@ -22,15 +23,6 @@ fn time() -> std::time::SystemTime {
 
 fn fits() -> WriteOptions {
     WriteOptions::new(Format::Fits).with_creation_time(time())
-}
-
-/// The bits of every sample, widened to 64.
-fn bits(samples: SampleSlice<'_>) -> Vec<u64> {
-    match samples {
-        SampleSlice::F32(v) => v.iter().map(|&x| u64::from(x.to_bits())).collect(),
-        SampleSlice::F64(v) => v.iter().map(|&x| x.to_bits()).collect(),
-        other => panic!("not a float run: {:?}", other.format()),
-    }
 }
 
 /// The one image of a written FITS file, reread natively.
@@ -325,8 +317,7 @@ fn normalized_output_is_the_readers_normalization() {
         );
         let back = reread(&bytes);
         assert_eq!(back.format(), SampleFormat::F32, "{what}");
-        let want: Vec<u64> = normalized.iter().map(|v| u64::from(v.to_bits())).collect();
-        assert!(bits(back.as_slice()) == want, "{what}: the bits differ");
+        assert_same_samples(&back, Native::f32s(normalized), &what);
     }
     assert!(declined >= 4, "the declining sources were not reached");
     let expected: &[&str] = if cfg!(feature = "xisf") {
@@ -364,14 +355,6 @@ fn image(count: usize, format: SampleFormat, pair: Option<(f64, f64)>) -> ImageS
     }
 }
 
-fn f32_bits(values: impl IntoIterator<Item = f32>) -> Vec<u64> {
-    values.into_iter().map(|v| u64::from(v.to_bits())).collect()
-}
-
-fn f64_bits(values: impl IntoIterator<Item = f64>) -> Vec<u64> {
-    values.into_iter().map(f64::to_bits).collect()
-}
-
 /// Criterion 13 at 8 and 16 bits, exhaustively: `U8`, `U16` and `I16` with no scaling, (1, 0)
 /// or `I16`'s Table 11 pair are exact through both converters, and under any other scaling each
 /// sample is step 1's two roundings, then for `physical_f32` the cast. No clamp follows.
@@ -389,7 +372,7 @@ fn physical_values_are_exact_at_8_and_16_bits() {
             SampleSlice::U8(&u8s),
         );
         assert!(
-            bits(got.as_slice()) == f32_bits(u8s.iter().map(|&v| f32::from(v))),
+            Native::from(&got) == Native::f32s(u8s.iter().map(|&v| f32::from(v))),
             "{pair:?}"
         );
         let got = physical(
@@ -398,7 +381,7 @@ fn physical_values_are_exact_at_8_and_16_bits() {
             SampleSlice::U8(&u8s),
         );
         assert!(
-            bits(got.as_slice()) == f64_bits(u8s.iter().map(|&v| f64::from(v))),
+            Native::from(&got) == Native::f64s(u8s.iter().map(|&v| f64::from(v))),
             "{pair:?}"
         );
         let got = physical(
@@ -406,25 +389,25 @@ fn physical_values_are_exact_at_8_and_16_bits() {
             image(65_536, SampleFormat::U16, pair),
             SampleSlice::U16(&u16s),
         );
-        assert!(bits(got.as_slice()) == f32_bits(u16s.iter().map(|&v| f32::from(v))));
+        assert!(Native::from(&got) == Native::f32s(u16s.iter().map(|&v| f32::from(v))));
         let got = physical(
             f64(),
             image(65_536, SampleFormat::U16, pair),
             SampleSlice::U16(&u16s),
         );
-        assert!(bits(got.as_slice()) == f64_bits(u16s.iter().map(|&v| f64::from(v))));
+        assert!(Native::from(&got) == Native::f64s(u16s.iter().map(|&v| f64::from(v))));
         let got = physical(
             f32(),
             image(65_536, SampleFormat::I16, pair),
             SampleSlice::I16(&i16s),
         );
-        assert!(bits(got.as_slice()) == f32_bits(i16s.iter().map(|&v| f32::from(v))));
+        assert!(Native::from(&got) == Native::f32s(i16s.iter().map(|&v| f32::from(v))));
         let got = physical(
             f64(),
             image(65_536, SampleFormat::I16, pair),
             SampleSlice::I16(&i16s),
         );
-        assert!(bits(got.as_slice()) == f64_bits(i16s.iter().map(|&v| f64::from(v))));
+        assert!(Native::from(&got) == Native::f64s(i16s.iter().map(|&v| f64::from(v))));
     }
     // `I16` under its Table 11 pair denotes the unsigned integers, exactly.
     let table_11 = Some((1.0, 32_768.0));
@@ -434,13 +417,13 @@ fn physical_values_are_exact_at_8_and_16_bits() {
         image(65_536, SampleFormat::I16, table_11),
         SampleSlice::I16(&i16s),
     );
-    assert!(bits(got.as_slice()) == f32_bits(unsigned().map(|v| v as f32)));
+    assert!(Native::from(&got) == Native::f32s(unsigned().map(|v| v as f32)));
     let got = physical(
         f64(),
         image(65_536, SampleFormat::I16, table_11),
         SampleSlice::I16(&i16s),
     );
-    assert!(bits(got.as_slice()) == f64_bits(unsigned().map(f64::from)));
+    assert!(Native::from(&got) == Native::f64s(unsigned().map(f64::from)));
     // Any other scaling: `bscale * raw + bzero` in `f64`, two roundings, then the cast.
     for (bscale, bzero) in [(0.1, 0.3), (2.0, -3.0), (0.0, 5.0), (-1.5e-7, 1e10)] {
         let pair = Some((bscale, bzero));
@@ -450,21 +433,21 @@ fn physical_values_are_exact_at_8_and_16_bits() {
             image(256, SampleFormat::U8, pair),
             SampleSlice::U8(&u8s),
         );
-        assert!(bits(got.as_slice()) == f64_bits(u8s.iter().map(|&v| step_1(f64::from(v)))));
+        assert!(Native::from(&got) == Native::f64s(u8s.iter().map(|&v| step_1(f64::from(v)))));
         let got = physical(
             f32(),
             image(65_536, SampleFormat::I16, pair),
             SampleSlice::I16(&i16s),
         );
-        let want = f32_bits(i16s.iter().map(|&v| step_1(f64::from(v)) as f32));
-        assert!(bits(got.as_slice()) == want, "({bscale}, {bzero})");
+        let want = Native::f32s(i16s.iter().map(|&v| step_1(f64::from(v)) as f32));
+        assert!(Native::from(&got) == want, "({bscale}, {bzero})");
         let got = physical(
             f64(),
             image(65_536, SampleFormat::I16, pair),
             SampleSlice::I16(&i16s),
         );
-        let want = f64_bits(i16s.iter().map(|&v| step_1(f64::from(v))));
-        assert!(bits(got.as_slice()) == want, "({bscale}, {bzero})");
+        let want = Native::f64s(i16s.iter().map(|&v| step_1(f64::from(v))));
+        assert!(Native::from(&got) == want, "({bscale}, {bzero})");
     }
 }
 
@@ -481,8 +464,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::U32(&u32s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f64_bits([
+        Native::from(&got),
+        Native::f64s([
             0.0,
             16_777_215.0,
             16_777_216.0,
@@ -496,8 +479,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::U32(&u32s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f32_bits([
+        Native::from(&got),
+        Native::f32s([
             0.0,
             16_777_215.0,
             16_777_216.0,
@@ -512,8 +495,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::I32(&i32s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f64_bits([
+        Native::from(&got),
+        Native::f64s([
             -2_147_483_648.0,
             -16_777_217.0,
             -1.0,
@@ -527,8 +510,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::I32(&i32s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f32_bits([
+        Native::from(&got),
+        Native::f32s([
             -2_147_483_648.0,
             -16_777_216.0,
             -1.0,
@@ -543,8 +526,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::I32(&i32s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f64_bits([
+        Native::from(&got),
+        Native::f64s([
             0.0,
             2_130_706_431.0,
             2_147_483_647.0,
@@ -559,8 +542,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::U64(&u64s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f64_bits([
+        Native::from(&got),
+        Native::f64s([
             9_007_199_254_740_991.0,
             9_007_199_254_740_992.0,
             9_007_199_254_740_992.0,
@@ -573,8 +556,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::U64(&u64s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f32_bits([
+        Native::from(&got),
+        Native::f32s([
             9_007_199_254_740_992.0,
             9_007_199_254_740_992.0,
             9_007_199_254_740_992.0,
@@ -594,8 +577,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::I64(&i64s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f64_bits([
+        Native::from(&got),
+        Native::f64s([
             0.0,
             0.0,
             9_223_372_036_854_775_808.0,
@@ -609,8 +592,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::I64(&i64s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f64_bits([
+        Native::from(&got),
+        Native::f64s([
             -9_223_372_036_854_775_808.0,
             -9_223_372_036_854_775_808.0,
             -1.0,
@@ -633,7 +616,7 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         image(6, SampleFormat::F32, None),
         SampleSlice::F32(&f32s),
     );
-    assert_eq!(bits(got.as_slice()), f64_bits(f32s.map(f64::from)));
+    assert_eq!(Native::from(&got), Native::f64s(f32s.map(f64::from)));
     let nan = physical(
         f64(),
         image(1, SampleFormat::F32, None),
@@ -655,8 +638,8 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
         SampleSlice::F64(&f64s),
     );
     assert_eq!(
-        bits(got.as_slice()),
-        f32_bits([
+        Native::from(&got),
+        Native::f32s([
             1.0,
             -0.0,
             f32::INFINITY,

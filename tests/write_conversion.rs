@@ -23,6 +23,7 @@ use astroframe::{
     WriteOptions, WritePlan, WriteReport, Writer,
 };
 use common::kind;
+use common::roundtrip::{Native, assert_same_samples};
 
 const POISONED: &str = "invalid request: this writer failed earlier and cannot continue";
 
@@ -42,21 +43,6 @@ fn ramp(n: usize) -> Vec<u16> {
     (0..n).map(|i| (i * 7919 + 3) as u16).collect()
 }
 
-/// Every sample of a run as the bits of its type, widened to 64.
-fn bits(samples: SampleSlice<'_>) -> Vec<u64> {
-    match samples {
-        SampleSlice::U8(v) => v.iter().map(|&x| u64::from(x)).collect(),
-        SampleSlice::U16(v) => v.iter().map(|&x| u64::from(x)).collect(),
-        SampleSlice::U32(v) => v.iter().map(|&x| u64::from(x)).collect(),
-        SampleSlice::U64(v) => v.to_vec(),
-        SampleSlice::I16(v) => v.iter().map(|&x| u64::from(x as u16)).collect(),
-        SampleSlice::I32(v) => v.iter().map(|&x| u64::from(x as u32)).collect(),
-        SampleSlice::I64(v) => v.iter().map(|&x| x as u64).collect(),
-        SampleSlice::F32(v) => v.iter().map(|&x| u64::from(x.to_bits())).collect(),
-        SampleSlice::F64(v) => v.iter().map(|&x| x.to_bits()).collect(),
-    }
-}
-
 // ------------------------------------------------------------------ an observer that records
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +59,7 @@ struct Shown {
     channel: u32,
     range: Range<usize>,
     format: SampleFormat,
-    bits: Vec<u64>,
+    samples: Native,
 }
 
 /// Every run shown, in the order shown.
@@ -95,7 +81,7 @@ impl Log {
             channel: run.channel(),
             range: run.range(),
             format: run.samples().format(),
-            bits: bits(run.samples()),
+            samples: Native::from(run.samples()),
         });
     }
 }
@@ -163,7 +149,7 @@ fn halving() -> WriteOptions {
 /// The supplied samples of each image, and what each tap must show for them.
 struct Expected {
     supplied: Vec<Vec<u16>>,
-    written: Vec<Vec<u64>>,
+    written: Vec<Native>,
 }
 
 fn expected(document: &Document) -> Expected {
@@ -177,12 +163,9 @@ fn expected(document: &Document) -> Expected {
         .zip(document.images())
         .map(|(samples, image)| {
             if image.width() == 300 {
-                samples
-                    .iter()
-                    .map(|&v| u64::from((f32::from(v) * 0.5).to_bits()))
-                    .collect()
+                Native::f32s(samples.iter().map(|&v| f32::from(v) * 0.5))
             } else {
-                samples.iter().map(|&v| u64::from(v)).collect()
+                Native::U16(samples.clone())
             }
         })
         .collect();
@@ -325,13 +308,10 @@ fn check(
                     run.range
                 );
                 assert_eq!(run.channel as usize, channel, "{what}: the channel");
-                let want: Vec<u64> = match tap {
+                let want = match tap {
                     Tap::Before => {
                         assert_eq!(run.format, SampleFormat::U16, "{what}: supplied format");
-                        expected.supplied[i][run.range.clone()]
-                            .iter()
-                            .map(|&v| u64::from(v))
-                            .collect()
+                        Native::U16(expected.supplied[i][run.range.clone()].to_vec())
                     }
                     Tap::After => {
                         let format = if image.width() == 300 {
@@ -340,14 +320,11 @@ fn check(
                             SampleFormat::U16
                         };
                         assert_eq!(run.format, format, "{what}: written format");
-                        expected.written[i][run.range.clone()].to_vec()
+                        expected.written[i].range(run.range.start, run.range.end)
                     }
                 };
-                assert!(
-                    run.bits == want,
-                    "{what}: image {i} {tap:?} {:?}",
-                    run.range
-                );
+                let at = format!("{what}: image {i} {tap:?} {:?}", run.range);
+                assert_same_samples(run.samples.clone(), want, &at);
                 order.extend(run.range.clone());
             }
             assert!(
@@ -418,15 +395,12 @@ fn both_taps_are_called_without_a_conversion() {
         .write_image(SampleSlice::U16(&samples))
         .expect("writes");
     let (bytes, _) = writer.finish().expect("finishes");
-    let supplied: Vec<u64> = samples.iter().map(|&v| u64::from(v)).collect();
     for tap in [Tap::Before, Tap::After] {
-        let shown: Vec<u64> = log
-            .shown
-            .iter()
-            .filter(|s| s.tap == tap)
-            .flat_map(|s| s.bits.clone())
-            .collect();
-        assert!(shown == supplied, "{tap:?}");
+        let mut shown = Native::empty(SampleFormat::U16);
+        for run in log.shown.iter().filter(|s| s.tap == tap) {
+            shown.extend(&run.samples);
+        }
+        assert_same_samples(shown, Native::U16(samples.clone()), &format!("{tap:?}"));
     }
     // The file holds the flip of what the observer was shown.
     let data = &bytes[2880..2880 + 210];
@@ -1073,5 +1047,5 @@ fn a_run_borrows_the_callers_samples() {
     writer.finish().expect("finishes");
     assert_eq!(log.shown.len(), 2);
     assert_eq!(log.shown[0].range, 0..15);
-    assert!(log.shown[0].bits == bits(samples.as_slice()));
+    assert_same_samples(log.shown[0].samples.clone(), &samples, "the run shown");
 }
