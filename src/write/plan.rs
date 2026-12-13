@@ -4607,7 +4607,11 @@ mod tests {
             let refusal = step_6a_fits(&document, reports, &[size(records)]).expect("refused");
             assert_eq!(
                 (refusal.effect(), refusal.cause(), refusal.subject()),
-                (Effect::Refused, Some(Cause::TargetFormat), Subject::Document)
+                (
+                    Effect::Refused,
+                    Some(Cause::TargetFormat),
+                    Subject::Document
+                )
             );
         }
     }
