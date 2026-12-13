@@ -34,6 +34,11 @@ pub fn assert_query_and_write_agree(
     what: &str,
 ) -> Vec<u8> {
     assert_eq!(options.format, Format::Fits, "{what}: the diff knows FITS");
+    // Two writes are compared byte for byte, and the default reads the clock.
+    assert!(
+        options.creation_time.is_some(),
+        "{what}: the byte comparison needs a stated creation_time"
+    );
     let plan = options.plan(document);
     let again = options.plan(document);
     assert!(plan.report() == again.report(), "{what}: two plans differ");
