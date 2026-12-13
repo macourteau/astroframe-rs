@@ -214,6 +214,16 @@ release that ships the writer, and the version stays 0.4.1 until then.
   scratch once per writer. No decoded output moves: `src/normalize.rs` and every function the
   reader calls are unchanged, and the suite under `--all-features` and under `fits,xisf` passes
   as it did.
+- The conversion stage and the sample observer, under `write`. The writer applies the function
+  the plan resolved for an image to every run on its way in, through a 256 KiB scratch, and
+  stores what it returns. `SampleObserver` has two taps, `before_conversion` and
+  `after_conversion`, each shown a `SampleRun` (`image`, `channel`, `range`, `samples`) that
+  lies in one channel: every accepted sample once at each tap, in the order supplied, as
+  supplied and then in the written format. `Writer::with_observer` lends an observer to an
+  unobserved writer from the next accepted run on, and `finish` drops an owned one. A panic in
+  the conversion function or an observer poisons the writer. No decoded output moves:
+  `src/normalize.rs` and every function the reader calls are unchanged, and the suite under
+  `--all-features` passes as it did, `tests/normalization.rs` included.
 - Constructors on the shared metadata types, under `write`: `Keyword::string`,
   `Keyword::literal`, `Keyword::commentary` and `Keyword::with_comment`; `Property::new`,
   `Property::block`, `Property::with_bytes`, `Property::with_comment` and
@@ -223,6 +233,11 @@ release that ships the writer, and the version stays 0.4.1 until then.
 
 ### Documentation
 
+- The library design's § Layering gives layer 1 its two directions and says when the writer
+  reaches layer 2, and its § Module layout gives the ban on format modules in
+  `src/normalize.rs` its converse: no write module names `Normalizer` except
+  `src/write/sample_convert.rs`. `docs/intentional-patterns.md` says the same under the
+  normalization line, with why the conversion loop holds no reduction.
 - The library design states the property-block amendments the property-blocks design records:
   the fetches in the API diagram, the forward-only rule for property blocks, block-stored values
   in the format support matrix, the two caps, the seventh fuzz target and its oracle term, I4

@@ -132,6 +132,12 @@ guarantee is therefore *structural*, not a convention two code paths have to rem
 honor. Layer 2 is also a **pure function of a raw sample, the scaling, and the range**, so
 the exhaustive test that pins it needs no file at all.
 
+Layer 1 has two directions: the reader takes native samples out of a container, and the writer
+of [the write design](2026-12-12-astroframe-write.md) puts them into one. Layer 2 is reached
+from the reader, and from the writer's conversion stage only when a caller attaches a sample
+converter. With none attached, no write module calls it, and the writer stores the samples it
+is handed.
+
 **The primitive owns every step**: the `f64` scaling, the narrowing cast, the multiply,
 the saturating clamp, and the zero normalization. It is a small public value built once
 per image from the scaling and the range — the `f32` reciprocal `k` computed at
@@ -2795,7 +2801,7 @@ The file layout is the implementer's, with these exceptions that carry decisions
 
 | Path | Why it is named here |
 | --- | --- |
-| `src/normalize.rs` | **Layer 2 lives alone.** It holds the three-step primitive and the range type, and contains no `use` of any format module. That import ban is the mechanical enforcement of invariant I1: a format cannot grow its own arithmetic without the dependency edge becoming visible in review. It is also the file the exhaustive tests target, which is why it must not depend on I/O |
+| `src/normalize.rs` | **Layer 2 lives alone.** It holds the three-step primitive and the range type, and contains no `use` of any format module. That import ban is the mechanical enforcement of invariant I1: a format cannot grow its own arithmetic without the dependency edge becoming visible in review. It is also the file the exhaustive tests target, which is why it must not depend on I/O. The ban has its converse on the write side: no write module names `Normalizer`, or anything of `normalize.rs` beyond `SampleRange`, `Sample` and `Scaling`, except `src/write/sample_convert.rs`, the conversion stage's built-in converters. A grep in CI holds both directions |
 | `src/keyword_text.rs`, `src/xisf/scalars.rs` | **The FITS value lexers and the XISF scalar grammars of §8.3 are shared with the writer.** It calls them to decide agreement and validity, and never to format: whether a keyword's text states what the image states, and whether a property's text is a serialization of its type, must be the answer the reader gives when it reads the file back. So they sit outside the `read` gate, and no formatter sits beside them ([the write design](2026-12-12-astroframe-write.md), § Module layout) |
 | `docs/intentional-patterns.md` | Why the normalization line looks the way it does. Written **before** the first review, not after — its whole purpose is to be found by the next person who wants to simplify that line |
 | `tests/COVERAGE.md` | The invariant-to-test map required by § Invariants |

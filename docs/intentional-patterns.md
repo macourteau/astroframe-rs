@@ -35,6 +35,14 @@ input it previously decoded is a breaking change. `tests/normalization.rs` fails
 is changed — it asserts the *count* of divergent levels, not merely that the current
 implementation matches itself.
 
+The writer reaches this line through one file. No write module names `Normalizer`, or anything
+of `normalize.rs` beyond `SampleRange`, `Sample` and `Scaling`, except
+`src/write/sample_convert.rs`, whose built-in converters call `Normalizer::normalize` and the
+step 1 function it calls, and a grep in the CI `greps` lane holds that. The conversion loop
+there is element-wise and holds no reduction: one sample in, one sample out, the function
+called once per sample, so no cut of an image into runs changes what is written, and nothing in
+the loop accumulates across samples where a reordering could move a bit.
+
 ### Five smaller things in the same lines, each load-bearing
 
 - **`(hi - lo) as f32` — the cast is not redundant.** Narrowing the width and then taking
