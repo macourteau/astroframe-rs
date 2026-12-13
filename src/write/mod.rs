@@ -108,8 +108,11 @@ pub struct WriteOptions {
     /// FITS: how a short character string is padded on its card.
     /// [`FitsStringPadding::Eight`] unless set.
     pub fits_string_padding: FitsStringPadding,
-    /// FITS: whether each HDU carries `CHECKSUM` and `DATASUM` cards (§4.4.2.7). `false` unless
-    /// set.
+    /// FITS: whether each HDU carries `CHECKSUM` and `DATASUM` cards (§4.4.2.7), computed by
+    /// the writer for the bytes it writes and carrying no comment. `false` unless set. The
+    /// cards precede the data they sum: a seekable sink has them patched when each image
+    /// completes, and a sequential sink has each data unit held while it is summed. The reader
+    /// reports both as string keywords and verifies neither.
     pub fits_checksum: bool,
     /// The metadata converters, in attachment order.
     metadata_converters: Arc<Vec<MetadataConverter>>,

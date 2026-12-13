@@ -2676,6 +2676,11 @@ pub(super) struct FitsHeader {
     pub(super) cards: Vec<FitsCard>,
     /// The records the plan counted, `END` included.
     pub(super) records: u64,
+    /// Header step 4 under `fits_checksum`: the writer appends `DATASUM` and `CHECKSUM`, whose
+    /// values depend on the bytes, after the cards above. The plan counted their two records.
+    pub(super) sums: bool,
+    /// `FitsStringPadding::Eight`, which `DATASUM` follows like any string card.
+    pub(super) pad: bool,
 }
 
 /// One card as the plan resolved it: the text it carries, and every input of the layout
@@ -5377,6 +5382,8 @@ mod fits_cards {
                 image: None,
                 cards: laid.cards,
                 records: laid.size.records,
+                sums: fits.checksum,
+                pad,
             });
             reached = Behind::Dataless;
         }
@@ -5454,6 +5461,8 @@ mod fits_cards {
                 image: Some(i),
                 cards: laid.cards,
                 records: laid.size.records,
+                sums: fits.checksum,
+                pad,
             });
         }
         out

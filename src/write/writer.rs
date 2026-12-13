@@ -102,7 +102,10 @@ impl WritePlan {
     /// A writer over `sink`, used forward-only: it never seeks.
     ///
     /// For a FITS target the opener writes the first header, and a data-less primary, before
-    /// it returns.
+    /// it returns. Under [`WriteOptions::fits_checksum`] an image's header states the sum of its
+    /// data unit, so each data unit is held while it is summed, and the complete header and the
+    /// data unit go out when the image's last sample arrives; the opener writes only a
+    /// data-less primary.
     ///
     /// # Errors
     ///
@@ -122,7 +125,12 @@ impl WritePlan {
     /// as they are.
     ///
     /// A FITS target without `fits_checksum` is written exactly as
-    /// [`sequential`](Self::sequential) writes it, and no seek happens.
+    /// [`sequential`](Self::sequential) writes it, and no seek happens. Under
+    /// [`WriteOptions::fits_checksum`] each image's header goes out with its `CHECKSUM` and
+    /// `DATASUM` cards blank, its samples stream and are summed, and when the last arrives the
+    /// writer seeks back to write the two cards and then to the end of the data unit: those two
+    /// seeks per image are the only ones a FITS write makes. A write abandoned partway leaves the
+    /// unfinished HDU's cards blank, so no partial file carries a wrong sum.
     ///
     /// # Errors
     ///
@@ -240,10 +248,15 @@ struct Out<W> {
     bound: u64,
     /// `R`: stored bytes not yet handed to the sink.
     buffer: Vec<u8>,
+    /// Under `fits_checksum` on a seekable sink, the sum of the data unit being written, which
+    /// every byte handed to the sink joins.
+    sum: Option<OnesSum>,
 }
 
 /// One HDU as the writer places it.
 struct Hdu {
+    /// Where its header begins, from `start`.
+    begin: u64,
     /// Its header's length, as the plan counted it.
     header: u64,
     /// The bytes of its samples at the stored width, before the fill.
@@ -310,6 +323,7 @@ impl<W: Write> Writer<W> {
                 written: 0,
                 bound,
                 buffer,
+                sum: None,
             },
             plan,
             observer: NoObserver,
@@ -366,7 +380,9 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     /// earlier; every image is complete; the samples are not of the image's supplied format;
     /// `write_at` has begun the image, or the length is not its sample count. [`Error::Io`] when
     /// the sink fails, an allocation is refused or an internal check fails, after which the
-    /// writer is poisoned and the sink holds an unspecified prefix.
+    /// writer is poisoned and the sink holds an unspecified prefix. Under `fits_checksum` on a
+    /// seekable sink, a failed seek is `Io`, and so is a sink that is not where it was told to
+    /// be after the patch of the checksum cards, as a file opened for appending is not.
     pub fn write_image(&mut self, samples: SampleSlice<'_>) -> Result<()> {
         self.station_3("write_image", samples)?;
         let count = self.sample_count();
@@ -408,7 +424,9 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     /// earlier; every image is complete; the samples are not of the image's supplied format;
     /// `offset` is not the next one in the feed order, or the run goes past the end of the
     /// image or of its row. [`Error::Io`] when the sink fails, an allocation is refused or an
-    /// internal check fails, after which the writer is poisoned.
+    /// internal check fails, after which the writer is poisoned; under `fits_checksum` on a
+    /// seekable sink, also for a failed seek or a sink that is not where it was told to be
+    /// after the patch of the checksum cards, as a file opened for appending is not.
     pub fn write_at(&mut self, offset: usize, samples: SampleSlice<'_>) -> Result<()> {
         self.station_3("write_at", samples)?;
         let (expected, room) = self.next();
@@ -580,25 +598,66 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         result
     }
 
-    /// What every opener writes: a data-less primary, and the first image's header.
+    /// What every opener writes: a data-less primary, and the first image's header unless its
+    /// data unit is held.
     fn at_open(&mut self) -> Result<()> {
         if self.plan.fits.first().is_some_and(|h| h.image.is_none()) {
             self.write_header()?;
         }
-        if !self.plan.fits.is_empty() {
+        if !self.plan.fits.is_empty() && !self.holds_data_unit(self.headers) {
             self.write_header()?;
         }
         Ok(())
     }
 
-    /// The next header, rendered from the plan into one buffer and handed to the sink whole.
+    /// Whether HDU `h`'s data unit is held, to be summed before its header is written: under
+    /// `fits_checksum` on a sequential sink, for an HDU that has one.
+    fn holds_data_unit(&self, h: usize) -> bool {
+        self.out.seek.is_none()
+            && self
+                .plan
+                .fits
+                .get(h)
+                .is_some_and(|p| p.sums && p.image.is_some())
+    }
+
+    /// The next header, rendered from the plan into one buffer and handed to the sink whole. A
+    /// data-less primary is complete with its header, so its checksum cards are final; an image's
+    /// header written before its samples carries them blank, and the sum of its data unit
+    /// starts.
     fn write_header(&mut self) -> Result<()> {
         let h = self.headers;
-        let (Some(planned), Some(hdu)) = (self.plan.fits.get(h), self.hdus.get(h)) else {
+        let Some(planned) = self.plan.fits.get(h) else {
             return Ok(());
         };
+        let (dataless, sums) = (planned.image.is_none(), planned.sums);
+        let step_4 = match (sums, dataless) {
+            (false, _) => Sums::Absent,
+            (true, true) => Sums::Summed(0),
+            (true, false) => Sums::Unknown,
+        };
+        let buffer = self.render(h, step_4)?;
+        self.out.flush().map_err(|f| self.fault(f))?;
+        self.out.write(&buffer).map_err(|f| self.fault(f))?;
+        self.headers += 1;
+        if dataless {
+            self.check_end(h)?;
+        } else if sums {
+            self.out.sum = Some(OnesSum::default());
+        }
+        Ok(())
+    }
+
+    /// HDU `h`'s header, rendered from the plan into one buffer, with header step 4 as `step_4`
+    /// gives it. Once the data unit's sum is known, `CHECKSUM` is computed over the header as
+    /// rendered with the final `DATASUM` and sixteen zeros in `CHECKSUM`, and its encoding
+    /// written over the zeros.
+    fn render(&self, h: usize, step_4: Sums) -> Result<Vec<u8>> {
+        let (Some(planned), Some(hdu)) = (self.plan.fits.get(h), self.hdus.get(h)) else {
+            return Ok(Vec::new());
+        };
         let mut buffer = allocate(hdu.header, "a FITS header")?;
-        let records = render_fits(planned, &mut buffer);
+        let records = render_fits(planned, step_4, &mut buffer);
         if records != planned.records {
             let observed = Observed::HeaderRecords {
                 hdu: h,
@@ -607,13 +666,17 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             };
             return Err(self.failed(observed));
         }
-        self.out.flush().map_err(|f| self.fault(f))?;
-        self.out.write(&buffer).map_err(|f| self.fault(f))?;
-        self.headers += 1;
-        if planned.image.is_none() {
-            self.check_end(h)?;
+        if let Sums::Summed(data) = step_4 {
+            let mut header = OnesSum::default();
+            header.add(&buffer);
+            let total = ones_add(header.value(), data);
+            // `CHECKSUM` is the record before `END`; the plan counted both.
+            let at = record_offset(records.saturating_sub(2));
+            if let Some(record) = buffer.get_mut(at..at + RECORD) {
+                seal(record, !total);
+            }
         }
-        Ok(())
+        Ok(buffer)
     }
 
     /// Accepts samples of the current image at channel-planar `offset`, checked by station 3:
@@ -623,8 +686,12 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     fn accept(&mut self, offset: usize, samples: SampleSlice<'_>, accumulate: bool) -> Result<()> {
         let image = self.image;
         let dataless = usize::from(self.plan.fits.first().is_some_and(|h| h.image.is_none()));
+        // A data unit summed before its header is accumulated whole, whatever the supply: one
+        // rule per sink kind, with no hashing pass ahead of a streaming one for a whole image.
+        let held = self.holds_data_unit(image + dataless);
+        let accumulate = accumulate || held;
         // A header goes out when its image's first samples arrive; the first went out at open.
-        if self.done == 0 && self.headers == image + dataless {
+        if self.done == 0 && self.headers == image + dataless && !held {
             self.write_header()?;
         }
         let report = &self.plan.report.images()[image];
@@ -679,10 +746,23 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         Ok(())
     }
 
-    /// The last sample of the current image has arrived: what is held goes to the sink, then
-    /// the zero fill to the 2880-byte boundary, and the writer moves to the next image.
+    /// The last sample of the current image has arrived: a held data unit's header, then what
+    /// is held, go to the sink, then the zero fill to the 2880-byte boundary. Under
+    /// `fits_checksum` on a seekable sink the two checksum cards are then patched. The writer
+    /// moves to the next image with this HDU whole in the sink.
     fn complete(&mut self, h: usize) -> Result<()> {
-        if !self.held.is_empty() {
+        if self.holds_data_unit(h) {
+            let held = std::mem::take(&mut self.held);
+            let mut data = OnesSum::default();
+            // The fill is zeros, which add nothing to a ones' complement sum: the held samples
+            // sum to what the data unit does.
+            data.add(&held);
+            let header = self.render(h, Sums::Summed(data.value()))?;
+            self.out.flush().map_err(|f| self.fault(f))?;
+            self.out.write(&header).map_err(|f| self.fault(f))?;
+            self.headers += 1;
+            self.out.write(&held).map_err(|f| self.fault(f))?;
+        } else if !self.held.is_empty() {
             let held = std::mem::take(&mut self.held);
             self.out.flush().map_err(|f| self.fault(f))?;
             self.out.write(&held).map_err(|f| self.fault(f))?;
@@ -696,9 +776,27 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         }
         self.out.flush().map_err(|f| self.fault(f))?;
         self.check_end(h)?;
+        if let (Some(data), Some(seek)) = (self.out.sum.take(), self.out.seek) {
+            self.patch(h, data.value(), seek)?;
+        }
         self.image += 1;
         self.done = 0;
         Ok(())
+    }
+
+    /// The final `DATASUM` and `CHECKSUM` of HDU `h`, whose data unit sums to `data`, written
+    /// over the blank cards its header went out with.
+    fn patch(&mut self, h: usize, data: u32, seek: SeekFn<W>) -> Result<()> {
+        let header = self.render(h, Sums::Summed(data))?;
+        let records = self.plan.fits.get(h).map_or(0, |p| p.records);
+        let begin = self.hdus.get(h).map_or(0, |hdu| hdu.begin);
+        // `DATASUM` and `CHECKSUM` are the two records before `END`.
+        let at = record_offset(records.saturating_sub(3));
+        let cards = header.get(at..at + 2 * RECORD).unwrap_or_default();
+        let position = begin.saturating_add(at as u64);
+        self.out
+            .patch(position, cards, seek)
+            .map_err(|f| self.fault(f))
     }
 
     /// The HDU ends where the plan placed its end.
@@ -807,6 +905,35 @@ impl<W: Write> Out<W> {
         result
     }
 
+    /// Writes `bytes` over what the sink holds at `at`, from `start`, and seeks back to the end
+    /// of what was written. A sink that stands anywhere else after that seek, as a file opened
+    /// for appending does, which writes at its end whatever the seek, is a sink fault.
+    fn patch(&mut self, at: u64, bytes: &[u8], seek: SeekFn<W>) -> std::result::Result<(), Fault> {
+        let length = bytes.len() as u64;
+        let end = at.checked_add(length).filter(|&end| end <= self.written);
+        let back = end.and_then(|end| i64::try_from(self.written - end).ok());
+        let (Some(_), Some(back)) = (end, back) else {
+            return Err(Fault::Check(Observed::Bound {
+                at,
+                length,
+                bound: self.written,
+            }));
+        };
+        // `start + written` fits: the opener checked `start + bound`.
+        let expected = self.start + self.written;
+        seek(&mut self.sink, SeekFrom::Start(self.start + at))?;
+        self.sink.write_all(bytes)?;
+        let now = seek(&mut self.sink, SeekFrom::Current(back))?;
+        if now != expected {
+            return Err(Fault::Io(io::Error::other(format!(
+                "after patching the checksum cards the sink stands at byte {now}, and the unit \
+                 ends at byte {expected}: the sink writes elsewhere than it seeks to, as a file \
+                 opened for appending does, so the cards cannot be patched"
+            ))));
+        }
+        Ok(())
+    }
+
     /// One `write_all`, after the position it ends at is checked against the unit's bound.
     fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), Fault> {
         let end = self
@@ -822,8 +949,79 @@ impl<W: Write> Out<W> {
         };
         self.sink.write_all(bytes)?;
         self.written = end;
+        if let Some(sum) = &mut self.sum {
+            sum.add(bytes);
+        }
         Ok(())
     }
+}
+
+/// Header step 4 as a header is rendered.
+#[derive(Clone, Copy, Debug)]
+enum Sums {
+    /// No `fits_checksum`: no step 4.
+    Absent,
+    /// The HDU is not complete: both cards blank.
+    Unknown,
+    /// The HDU's data unit sums to this: the final cards.
+    Summed(u32),
+}
+
+/// One header record.
+const RECORD: usize = 80;
+
+/// Where record `n` of a header starts.
+fn record_offset(n: u64) -> usize {
+    usize::try_from(n).map_or(usize::MAX, |n| n.saturating_mul(RECORD))
+}
+
+/// The ones' complement sum of bytes read as big-endian 32-bit unsigned integers (FITS 4.0
+/// Appendix J.1): a carry out of bit 31 is added back into bit 0. The bytes may arrive in any
+/// pieces: up to three that do not yet make a word are kept until the next, so the sum is the
+/// same however a data unit is cut into runs.
+#[derive(Clone, Copy, Debug, Default)]
+struct OnesSum {
+    total: u32,
+    pending: [u8; 4],
+    /// The bytes of `pending` in use, at most three between calls.
+    held: usize,
+}
+
+impl OnesSum {
+    fn add(&mut self, mut bytes: &[u8]) {
+        if self.held > 0 {
+            let take = (4 - self.held).min(bytes.len());
+            self.pending[self.held..self.held + take].copy_from_slice(&bytes[..take]);
+            self.held += take;
+            bytes = &bytes[take..];
+            if self.held < 4 {
+                return;
+            }
+            self.total = ones_add(self.total, u32::from_be_bytes(self.pending));
+            self.held = 0;
+        }
+        let (words, rest) = bytes.as_chunks::<4>();
+        for word in words {
+            self.total = ones_add(self.total, u32::from_be_bytes(*word));
+        }
+        self.pending[..rest.len()].copy_from_slice(rest);
+        self.held = rest.len();
+    }
+
+    /// The sum, bytes still pending completed with zeros: a header and a data unit are whole
+    /// 2880-byte blocks, so none are pending at the end of either.
+    fn value(&self) -> u32 {
+        let mut last = [0u8; 4];
+        last[..self.held].copy_from_slice(&self.pending[..self.held]);
+        ones_add(self.total, u32::from_be_bytes(last))
+    }
+}
+
+/// `a + b` in ones' complement: the carry out of bit 31 goes back into bit 0. The sum before
+/// the carry is at most `2^32 - 2` when there is one, so adding it back does not overflow.
+fn ones_add(a: u32, b: u32) -> u32 {
+    let (sum, carry) = a.overflowing_add(b);
+    sum + u32::from(carry)
 }
 
 /// The HDUs of the file in order, with their sizes and where each ends; `None` when a size does
@@ -846,8 +1044,10 @@ fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
                 (samples, samples.checked_next_multiple_of(FITS_BLOCK)?)
             }
         };
+        let begin = end;
         end = end.checked_add(bytes)?.checked_add(data)?;
         hdus.push(Hdu {
+            begin,
             header: bytes,
             samples,
             end,
@@ -893,12 +1093,14 @@ fn out_of_memory(bytes: u64, what: &str) -> Error {
     ))
 }
 
-/// The header's cards through the layout function the plan judged them with, then `END` and
-/// the fill. Returns the records written.
+/// The header's cards through the layout function the plan judged them with, then the cards of
+/// step 4 as `step_4` gives them, then `END` and the fill. Returns the records written.
 #[cfg(feature = "fits")]
-fn render_fits(header: &FitsHeader, out: &mut Vec<u8>) -> u64 {
+fn render_fits(header: &FitsHeader, step_4: Sums, out: &mut Vec<u8>) -> u64 {
     use super::plan::{CardForm, CardText, Formatted};
-    use crate::fits::encode::{self, Card, Name, Value, real};
+    use crate::fits::encode::{
+        self, Card, Name, SUMMED_CHECKSUM, UNKNOWN_CHECKSUM, UNKNOWN_DATASUM, Value, real,
+    };
     use std::borrow::Cow;
     // Every card's name, value and comment first, the writer's own spelled, so that each card
     // can borrow its text.
@@ -948,15 +1150,37 @@ fn render_fits(header: &FitsHeader, out: &mut Vec<u8>) -> u64 {
                 spans: card.spans,
             }
         });
-    encode::header(cards, out)
+    let datasum = match step_4 {
+        Sums::Summed(data) => Cow::Owned(data.to_string()),
+        Sums::Absent | Sums::Unknown => Cow::Borrowed(UNKNOWN_DATASUM),
+    };
+    let checksum = match step_4 {
+        Sums::Summed(_) => SUMMED_CHECKSUM,
+        Sums::Absent | Sums::Unknown => UNKNOWN_CHECKSUM,
+    };
+    let sums = encode::sum_cards(&datasum, checksum, header.pad);
+    let step_4 = sums
+        .into_iter()
+        .filter(|_| header.sums && !matches!(step_4, Sums::Absent));
+    encode::header(cards.chain(step_4), out)
 }
 
 /// A build without the `fits` feature refuses a FITS target at step 1b, so no writer renders a
 /// FITS header in it.
 #[cfg(not(feature = "fits"))]
-fn render_fits(_header: &FitsHeader, _out: &mut Vec<u8>) -> u64 {
+fn render_fits(_header: &FitsHeader, _step_4: Sums, _out: &mut Vec<u8>) -> u64 {
     0
 }
+
+/// Writes the Appendix J.2 encoding of `complement` over the zeros of a `CHECKSUM` record.
+#[cfg(feature = "fits")]
+fn seal(record: &mut [u8], complement: u32) {
+    crate::fits::encode::seal(record, complement);
+}
+
+/// A build without the `fits` feature writes no FITS header.
+#[cfg(not(feature = "fits"))]
+fn seal(_record: &mut [u8], _complement: u32) {}
 
 impl<W: Write, O: SampleObserver> fmt::Debug for Writer<W, O> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1375,6 +1599,16 @@ mod tests {
         }
     }
 
+    impl io::Seek for Recording {
+        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+            self.calls += 1;
+            match to {
+                io::SeekFrom::Current(0) => Ok(self.bytes.len() as u64),
+                _ => Err(io::Error::other("the recording does not seek")),
+            }
+        }
+    }
+
     /// One text in every field of the document that holds text, and none of it may reach the
     /// message.
     const SENTINEL: &str = "SENTINEL-OBSERVATORY-49.3N";
@@ -1508,6 +1742,72 @@ mod tests {
         );
         assert_eq!(message(&error), expected(&observed, "not started"));
         assert_eq!(writer.out.sink.calls, 0);
+    }
+
+    /// `position-overflow` at the patch of the checksum cards, tripped by an HDU placed where
+    /// its cards would end past what was written: the check fails before the seek to the cards,
+    /// so the sink sees neither a seek nor a write after it.
+    #[test]
+    fn position_overflow_before_the_checksum_patch() {
+        use std::io::Seek;
+        let plan = WriteOptions::new(Format::Fits)
+            .with_fits_checksum(true)
+            .plan(&Document::from(
+                ImageSpec::new(5, 3, 1, SampleFormat::U16).expect("sizes"),
+            ));
+        let seek = <Recording as Seek>::seek;
+        let mut writer =
+            Writer::from_plan(plan, Recording::default(), Some(seek), 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.hdus[0].begin = 5760;
+        writer
+            .write_at(0, SampleSlice::U16(&[SAMPLE; 14]))
+            .expect("a run");
+        let calls = writer.out.sink.calls;
+        let error = writer
+            .write_at(14, SampleSlice::U16(&[SAMPLE; 1]))
+            .expect_err("the cards would pass the unit");
+        let text = message(&error);
+        assert!(
+            text.starts_with(
+                "astroframe internal check failed: position-overflow: a write of 160 bytes at \
+                 byte 6320 passes the unit's 5760 bytes."
+            ),
+            "{text}"
+        );
+        // The data unit went out, as one write of the run buffer, and nothing after it.
+        assert_eq!(writer.out.sink.calls, calls + 1);
+        assert_eq!(writer.out.sink.bytes.len(), 5760);
+        assert!(matches!(
+            writer.write_at(0, SampleSlice::U16(&[SAMPLE; 1])),
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+
+    /// The data sum is the same however the bytes are cut: every piece length from one to
+    /// seven bytes, at every offset, against the whole.
+    #[test]
+    fn the_data_sum_keeps_its_pending_bytes_between_pieces() {
+        let bytes: Vec<u8> = (0..2880u32).map(|i| (i * 251 + 17) as u8 | 0x80).collect();
+        let mut whole = super::OnesSum::default();
+        whole.add(&bytes);
+        for first in 0..8 {
+            for piece in 1..8 {
+                let mut cut = super::OnesSum::default();
+                cut.add(&bytes[..first]);
+                for chunk in bytes[first..].chunks(piece) {
+                    cut.add(chunk);
+                }
+                assert_eq!(cut.value(), whole.value(), "{first}, then {piece}");
+            }
+        }
+        // A carry out of bit 31 goes back into bit 0, every time: three words of all ones sum
+        // to all ones, `0x80000000` takes that to `0x80000000`, and `0x80000001` to 2.
+        let mut carries = super::OnesSum::default();
+        carries.add(&[0xFF; 12]);
+        assert_eq!(carries.value(), 0xFFFF_FFFF);
+        carries.add(&[0x80, 0, 0, 0, 0x80, 0, 0, 1]);
+        assert_eq!(carries.value(), 2);
     }
 
     /// The message carries no text of the document, the options, the converters or the

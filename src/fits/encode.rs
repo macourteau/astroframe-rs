@@ -443,10 +443,11 @@ const END: Record = {
 /// One header block (§3.1).
 const BLOCK: usize = 2880;
 
-/// Header steps 1 to 3 and 5 into `out`: each card's records, in order, as [`lay_out`] gives
-/// them, then `END` and ASCII spaces to the 2880-byte boundary (§3.3.1). Returns the records
-/// written, `END` included. A card no record holds adds none: the plan kept only cards that
-/// lay out, and the caller compares the count with the plan's.
+/// Header steps 1 to 5 into `out`: each card's records, in order, as [`lay_out`] gives them,
+/// the cards of step 4 among them when the caller passes them last, then `END` and ASCII
+/// spaces to the 2880-byte boundary (§3.3.1). Returns the records written, `END` included. A
+/// card no record holds adds none: the plan kept only cards that lay out, and the caller
+/// compares the count with the plan's.
 pub(crate) fn header<'a>(cards: impl IntoIterator<Item = Card<'a>>, out: &mut Vec<u8>) -> u64 {
     let start = out.len();
     let mut records = 0u64;
@@ -491,6 +492,84 @@ pub(crate) fn real(value: f64) -> String {
     } else {
         display
     }
+}
+
+// ------------------------------------------------------------------ CHECKSUM and DATASUM
+//
+// Written from the prose of FITS 4.0 §4.4.2.7 and Appendix J.1 and J.2 alone, never from the
+// appendix's code listings.
+
+/// `DATASUM` while its HDU is incomplete: eight blanks, the value §4.4.2.7 gives for
+/// "unknown", and never the null string.
+pub(crate) const UNKNOWN_DATASUM: &str = "        ";
+
+/// `CHECKSUM` while its HDU is incomplete: sixteen blanks, so that its quotes stand in bytes 11
+/// and 28 as they will in the final card.
+pub(crate) const UNKNOWN_CHECKSUM: &str = "                ";
+
+/// `CHECKSUM` while the header is summed: sixteen ASCII zeros (Appendix J.1), which the
+/// encoded complement then replaces.
+pub(crate) const SUMMED_CHECKSUM: &str = "0000000000000000";
+
+/// Where `CHECKSUM`'s value starts in its record: byte 12, after `CHECKSUM= '`.
+const CHECKSUM_VALUE: usize = 11;
+
+/// Header step 4: `DATASUM`, then `CHECKSUM`, neither with a comment, since the timestamp
+/// §4.4.2.7 recommends there would make two writes of one document differ. `DATASUM` follows
+/// the string padding like any string card (`pad` is `FitsStringPadding::Eight`); `CHECKSUM`'s
+/// sixteen characters are never padded, so the card is fixed format with its quotes in bytes
+/// 11 and 28, as Appendix J requires.
+pub(crate) fn sum_cards<'a>(datasum: &'a str, checksum: &'a str, pad: bool) -> [Card<'a>; 2] {
+    let card = |name, value, pad| Card {
+        name: Name::Field(name),
+        value: Value::String(value),
+        comment: None,
+        mandatory: false,
+        pad,
+        spans: false,
+    };
+    [
+        card("DATASUM", datasum, pad),
+        card("CHECKSUM", checksum, false),
+    ]
+}
+
+/// Writes the encoding of `complement` (Appendix J.2) over the sixteen zeros of a `CHECKSUM`
+/// record laid out by [`sum_cards`].
+pub(crate) fn seal(record: &mut [u8], complement: u32) {
+    if let Some(value) = record.get_mut(CHECKSUM_VALUE..CHECKSUM_VALUE + 16) {
+        value.copy_from_slice(&encode_checksum(complement));
+    }
+}
+
+/// Appendix J.2: the sixteen characters of `CHECKSUM` for the complement of an HDU's sum.
+///
+/// Each of the complement's four bytes, most significant first, is divided into four parts as
+/// near equal as they can be, the remainder going to the first, and 48 (`0`) is added to each.
+/// The four parts of a byte form two pairs; within a pair the first is incremented and the
+/// second decremented, which keeps their sum, until both are digits or letters. The sixteen
+/// characters are then interleaved byte by byte, so that each byte's parts fall in that byte's
+/// column of the 32-bit words, and rotated right by one, because the value starts at byte 12 of
+/// its card, which is the last byte of a word. In place of the zeros, the parts add the
+/// complement to the sum, which makes the HDU's sum all ones.
+pub(crate) fn encode_checksum(complement: u32) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (byte, value) in complement.to_be_bytes().into_iter().enumerate() {
+        let (quarter, remainder) = (value / 4, value % 4);
+        let mut parts = [quarter + remainder, quarter, quarter, quarter].map(|p| p + b'0');
+        for pair in parts.as_chunks_mut::<2>().0 {
+            // Every byte value terminates within the ASCII range: the unit test runs all 256.
+            while !(pair[0].is_ascii_alphanumeric() && pair[1].is_ascii_alphanumeric()) {
+                pair[0] += 1;
+                pair[1] -= 1;
+            }
+        }
+        for (part, character) in parts.into_iter().enumerate() {
+            out[4 * part + byte] = character;
+        }
+    }
+    out.rotate_right(1);
+    out
 }
 
 #[cfg(test)]
@@ -860,6 +939,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The worked example of Appendix J.3.
+    #[test]
+    fn the_checksum_encoding_has_the_appendix_j3_answer() {
+        assert_eq!(&encode_checksum(0xCC3F_DFE2), b"hcHjjc9ghcEghc9g");
+    }
+
+    /// Every byte value encodes to four digits or letters that add up to it, in its own column
+    /// of the words, so any complement adds itself to the sum.
+    #[test]
+    fn every_byte_encodes_to_alphanumerics_in_its_column() {
+        for value in 0..=u8::MAX {
+            for column in 0..4 {
+                let complement = u32::from(value) << (8 * (3 - column));
+                let mut encoded = encode_checksum(complement);
+                assert!(encoded.iter().all(u8::is_ascii_alphanumeric), "{value}");
+                // Undo the rotation, then each column holds one byte's four parts.
+                encoded.rotate_left(1);
+                for c in 0..4 {
+                    let parts: u32 = (0..4).map(|p| u32::from(encoded[4 * p + c]) - 48).sum();
+                    let want = if c == column { u32::from(value) } else { 0 };
+                    assert_eq!(parts, want, "{value} in column {column}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sum_cards_have_no_comment_and_checksum_is_fixed_format() {
+        let records = |datasum, checksum, pad| -> Vec<String> {
+            sum_cards(datasum, checksum, pad)
+                .iter()
+                .map(|card| {
+                    let laid = lay_out(card).expect("lays out");
+                    assert_eq!(laid.records.len(), 1);
+                    text(&laid.records[0]).to_owned()
+                })
+                .collect()
+        };
+        let unknown = records(UNKNOWN_DATASUM, UNKNOWN_CHECKSUM, true);
+        assert_eq!(unknown[0], format!("{:<80}", "DATASUM = '        '"));
+        assert_eq!(
+            unknown[1],
+            format!("{:<80}", "CHECKSUM= '                '")
+        );
+        assert_eq!((&unknown[1][10..11], &unknown[1][27..28]), ("'", "'"));
+        assert_eq!(
+            records("0", SUMMED_CHECKSUM, true),
+            [
+                format!("{:<80}", "DATASUM = '0       '"),
+                format!("{:<80}", "CHECKSUM= '0000000000000000'")
+            ]
+        );
+        assert_eq!(
+            records("1234567890", SUMMED_CHECKSUM, false)[0],
+            format!("{:<80}", "DATASUM = '1234567890'")
+        );
+        assert_eq!(
+            records("0", SUMMED_CHECKSUM, false)[0],
+            format!("{:<80}", "DATASUM = '0'")
+        );
+        let mut checksum = records("0", SUMMED_CHECKSUM, true)[1].clone().into_bytes();
+        seal(&mut checksum, 0xCC3F_DFE2);
+        assert_eq!(
+            String::from_utf8(checksum).expect("ASCII"),
+            format!("{:<80}", "CHECKSUM= 'hcHjjc9ghcEghc9g'")
+        );
     }
 
     /// The records the layout emits are folded back by this crate's own reader to the keyword
