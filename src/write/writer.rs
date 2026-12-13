@@ -1272,3 +1272,280 @@ impl fmt::Display for Failure {
         )
     }
 }
+
+/// The shape of the writer, graded from outside the crate. Each block fails to compile for the
+/// one reason it names.
+///
+/// A writer is built from a plan and from nothing else: there is no `Writer::create` and no
+/// other constructor.
+///
+/// ```compile_fail
+/// let _ = astroframe::Writer::<std::fs::File>::create("out.fits");
+/// ```
+///
+/// ```compile_fail
+/// fn f() -> astroframe::Writer<Vec<u8>> { astroframe::Writer::new(Vec::new()) }
+/// ```
+///
+/// An opener consumes the plan.
+///
+/// ```compile_fail
+/// fn f(p: astroframe::WritePlan) {
+///     let _w = p.sequential(Vec::new());
+///     let _ = p.report();
+/// }
+/// ```
+///
+/// A dropped writer is a missing call.
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// fn f(p: astroframe::WritePlan) -> astroframe::Result<()> {
+///     p.sequential(Vec::new())?;
+///     Ok(())
+/// }
+/// ```
+///
+/// The writer has no configuration call, and no image is declared after an opener.
+///
+/// ```compile_fail
+/// fn f(w: astroframe::Writer<Vec<u8>>) { let _ = w.with_limits(astroframe::Limits::default()); }
+/// ```
+///
+/// ```compile_fail
+/// fn f(w: &mut astroframe::Writer<Vec<u8>>, s: astroframe::ImageSpec) { w.push(s); }
+/// ```
+///
+/// No per-image writer, no `write_chunk` and no `copy_image`: each is caller code over
+/// `write_at`.
+///
+/// ```compile_fail
+/// fn f(w: &mut astroframe::Writer<Vec<u8>>) { let _ = w.image(0); }
+/// ```
+///
+/// ```compile_fail
+/// fn f(w: &mut astroframe::Writer<Vec<u8>>, c: &astroframe::Chunk<'_>) { let _ = w.write_chunk(c); }
+/// ```
+///
+/// ```compile_fail
+/// fn f<S>(w: &mut astroframe::Writer<Vec<u8>>, r: &mut astroframe::Reader<S>) { let _ = w.copy_image(r); }
+/// ```
+///
+/// A failed `finish` returns neither the sink nor the report.
+///
+/// ```compile_fail
+/// fn f(w: astroframe::Writer<Vec<u8>>) {
+///     if let Err(e) = w.finish() { let _sink: Vec<u8> = e.into_inner(); }
+/// }
+/// ```
+#[cfg(doctest)]
+struct WriterShape;
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+
+    use super::{POISONED, Writer};
+    use crate::error::Error;
+    use crate::header::Format;
+    use crate::metadata::{Cfa, Keyword, Property, PropertyType};
+    use crate::samples::{SampleFormat, SampleSlice};
+    use crate::spec::{Document, ImageSpec};
+    use crate::write::{SampleConverter, WriteOptions, WritePlan};
+
+    /// A sink that records every call made on it.
+    #[derive(Default)]
+    struct Recording {
+        bytes: Vec<u8>,
+        calls: usize,
+    }
+
+    impl Write for Recording {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.calls += 1;
+            Ok(())
+        }
+    }
+
+    /// One text in every field of the document that holds text, and none of it may reach the
+    /// message.
+    const SENTINEL: &str = "SENTINEL-OBSERVATORY-49.3N";
+
+    /// The samples' sentinel: a value no number of the message is.
+    const SAMPLE: u16 = 48_879;
+
+    fn document() -> Document {
+        let mut spec = ImageSpec::new(5, 3, 1, SampleFormat::U16).expect("sizes");
+        spec.id = Some(SENTINEL.into());
+        spec.uuid = Some(SENTINEL.into());
+        spec.keywords_mut()
+            .push(Keyword::string("OBSERVER", SENTINEL).with_comment(SENTINEL));
+        spec.keywords_mut()
+            .push(Keyword::commentary("HISTORY", SENTINEL));
+        spec.properties_mut().push(
+            Property::new("Observation:Location:Name", PropertyType::String, SENTINEL)
+                .with_comment(SENTINEL),
+        );
+        spec.cfa = Some(Cfa::new("RGGB", 2, 2).with_name(SENTINEL));
+        let mut document = Document::from(spec);
+        document
+            .keywords_mut()
+            .push(Keyword::string("ORIGIN", SENTINEL));
+        document
+    }
+
+    fn plan() -> WritePlan {
+        let options = WriteOptions::new(Format::Fits)
+            .with_metadata_converter(SENTINEL, |_, _| {})
+            .with_sample_converter(SampleConverter::new(SENTINEL, |_, _| {
+                crate::write::Conversion::unchanged()
+            }));
+        let plan = options.plan(&document());
+        assert!(!plan.is_refused(), "{}", plan.report());
+        plan
+    }
+
+    /// The message a failed `position-overflow` check gives, with what this build supplies
+    /// spliced in.
+    fn expected(observed: &str, supply: &str) -> String {
+        let features: Vec<&str> = [
+            ("read", cfg!(feature = "read")),
+            ("write", cfg!(feature = "write")),
+            ("fits", cfg!(feature = "fits")),
+            ("xisf", cfg!(feature = "xisf")),
+            ("checksum", cfg!(feature = "checksum")),
+        ]
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect();
+        format!(
+            "astroframe internal check failed: position-overflow: {observed}. This is a defect in \
+             astroframe, not in the calling program, its data or the sink. The output is \
+             incomplete and must be discarded. Please report it at \
+             https://github.com/macourteau/astroframe-rs/issues and paste this message whole. It \
+             carries what the report needs: astroframe {}; features {}; {}-{}, {}-bit; target \
+             FITS; options format=Fits conformance=Strict limits=default compression=none \
+             checksum=none byte_order=Little location=Attachment block_alignment=0 \
+             max_inline_block_bytes=0 creator_application=unset creator_os=unset \
+             creation_time=unset fits_layout=Derived fits_string_padding=Eight \
+             fits_checksum=false metadata-converters=1 sample-converters=1 observer=none; sink \
+             sequential, supply {supply}; images 1: 5x3x1 U16>I16 planar planar 2kw 1pr. Do not \
+             add pixel data, the input or output file, or any keyword, property or attribute \
+             text: they can carry observatory coordinates.",
+            env!("CARGO_PKG_VERSION"),
+            features.join(","),
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            usize::BITS,
+        )
+    }
+
+    fn message(error: &Error) -> String {
+        match error {
+            Error::Io(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::Other);
+                e.to_string()
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    /// `position-overflow`, tripped by a bound lowered under the writer: the write that would
+    /// pass it is never handed to the sink, the error is `Io` with the fixed message, and every
+    /// later call is `InvalidRequest`.
+    #[test]
+    fn position_overflow_is_io_before_the_bytes_it_protects() {
+        let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        let calls = writer.out.sink.calls;
+        let header = writer.out.written;
+        writer.out.bound = header + 10;
+        let samples = [SAMPLE; 15];
+        let error = writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect_err("the data unit passes the lowered bound");
+        let observed = format!(
+            "a write of 2880 bytes at byte {header} passes the unit's {} bytes",
+            header + 10
+        );
+        assert_eq!(message(&error), expected(&observed, "whole"));
+        assert_eq!(error.to_string(), format!("i/o error: {}", message(&error)));
+        assert_eq!(writer.out.sink.calls, calls, "nothing after the check");
+        assert_eq!(writer.out.sink.bytes.len() as u64, header);
+        for later in [
+            writer.write_image(SampleSlice::U16(&samples)),
+            writer.write_at(0, SampleSlice::U16(&samples)),
+        ] {
+            match later {
+                Err(Error::InvalidRequest(reason)) => assert_eq!(reason, POISONED),
+                other => panic!("expected InvalidRequest, got {other:?}"),
+            }
+        }
+        assert!(matches!(writer.finish(), Err(Error::InvalidRequest(_))));
+    }
+
+    /// The same check in an opener, on a header the plan counted one record short: nothing is
+    /// written, and the supply is `not started`.
+    #[test]
+    fn position_overflow_in_an_opener_says_not_started() {
+        let mut plan = plan();
+        plan.fits[0].records += 1;
+        let records = plan.fits[0].records;
+        let mut writer = Writer::from_plan(plan, Recording::default(), None, 0).expect("opens");
+        let error = writer.at_open().expect_err("the header is not the plan's");
+        let observed = format!(
+            "the header of HDU 0 renders {} records and the plan placed {records}",
+            records - 1
+        );
+        assert_eq!(message(&error), expected(&observed, "not started"));
+        assert_eq!(writer.out.sink.calls, 0);
+    }
+
+    /// The message carries no text of the document, the options, the converters or the
+    /// samples, whatever check fails and wherever.
+    #[test]
+    fn the_message_says_nothing_it_must_not() {
+        let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.out.bound = writer.out.written;
+        let error = writer
+            .write_image(SampleSlice::U16(&[SAMPLE; 15]))
+            .expect_err("trips");
+        let text = message(&error);
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert!(!text.contains(&SAMPLE.to_string()), "{text}");
+        assert!(!text.contains(&format!("{SAMPLE:x}")), "{text}");
+    }
+
+    /// Past sixteen images the message counts the rest.
+    #[test]
+    fn the_message_describes_sixteen_images_at_most() {
+        let mut document = Document::new();
+        for _ in 0..18 {
+            document.push(ImageSpec::new(2, 2, 1, SampleFormat::U8).expect("sizes"));
+        }
+        let plan = WriteOptions::new(Format::Fits).plan(&document);
+        let failure = super::Failure::new(
+            &plan,
+            super::SinkKind::Seekable,
+            Some(super::Supply::Runs),
+            false,
+            super::Observed::UnitSize,
+        );
+        let text = failure.to_string();
+        assert_eq!(
+            text.matches("2x2x1 U8>U8 planar planar 0kw 0pr").count(),
+            16
+        );
+        assert!(text.contains("images 18: 2x2x1"), "{text}");
+        assert!(text.contains("2x2x1 U8>U8 planar planar 0kw 0pr; and 2 more. Do not"));
+        assert!(text.contains("sink seekable, supply runs;"), "{text}");
+    }
+}
