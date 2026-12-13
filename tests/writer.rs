@@ -1075,6 +1075,64 @@ fn the_writer_runs_no_converter() {
     );
 }
 
+/// The caller's document is not touched: before `plan` and after a complete write from it with
+/// a metadata converter and a sample converter attached, it compares equal under the
+/// comparison rules, while the plan's document holds what the converters made of it.
+#[test]
+fn the_callers_document_is_not_touched() {
+    use common::roundtrip::{Tuple, tuples};
+    fn seen(document: &Document) -> (Vec<Tuple>, Vec<String>) {
+        let mut keywords = tuples(document.keywords());
+        let mut images = Vec::new();
+        for image in document.images() {
+            keywords.extend(tuples(image.keywords()));
+            images.push(format!(
+                "{:?} {:?} {:?} {:?}",
+                image.geometry(),
+                image.sample_format(),
+                image.feed_order(),
+                fits_pair(image.scaling()),
+            ));
+        }
+        (keywords, images)
+    }
+    let mut document = small();
+    document
+        .keywords_mut()
+        .push(Keyword::string("ORIGIN", "here"));
+    let mut second = u16_spec(5, 3, 1);
+    second
+        .keywords_mut()
+        .push(Keyword::literal("EXPTIME", "300.0"));
+    document.push(second);
+    let before = seen(&document);
+    let options = fits()
+        .with_metadata_converter("adds", |document, _| {
+            document
+                .keywords_mut()
+                .push(Keyword::string("OBSERVER", "me"));
+            for image in document.images_mut() {
+                image.keywords_mut().clear();
+            }
+        })
+        .with_sample_converter(SampleConverter::normalize());
+    let plan = options.plan(&document);
+    assert!(!plan.is_refused(), "{}", plan.report());
+    assert_ne!(
+        seen(plan.document()),
+        before,
+        "the converters changed the plan's copy"
+    );
+    let mut writer = plan.sequential(Vec::new()).expect("opens");
+    for _ in 0..2 {
+        writer
+            .write_image(SampleSlice::U16(&ramp(15)))
+            .expect("writes");
+    }
+    writer.finish().expect("finishes");
+    assert_eq!(seen(&document), before);
+}
+
 /// A header is one buffer handed over with one `write`, and samples go out through the
 /// 256 KiB run buffer: runs of one sample reach the sink as writes of 262 144 bytes, then the
 /// rest with the fill when the image completes.

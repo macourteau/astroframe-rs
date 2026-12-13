@@ -15,7 +15,7 @@ use astroframe::{
     SampleObserver, SampleRange, SampleRun, SampleSlice, Samples, Subject, WriteOptions,
 };
 use common::Hdu;
-use common::roundtrip::{Native, assert_same_samples};
+use common::roundtrip::{Native, assert_same_samples, pair_bits};
 
 fn time() -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
@@ -740,10 +740,7 @@ fn the_observer_sketch_runs_on_fits() -> astroframe::Result<()> {
     let values: Vec<f64> = written.as_slice().iter_f64().collect();
     let min = values.iter().copied().fold(f64::INFINITY, f64::min);
     let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    assert_eq!(
-        (extent.min.to_bits(), extent.max.to_bits()),
-        (min.to_bits(), max.to_bits())
-    );
+    assert_eq!(pair_bits((extent.min, extent.max)), pair_bits((min, max)));
     Ok(())
 }
 
@@ -862,4 +859,97 @@ fn a_conversion_does_not_depend_on_the_readers_row_interleaved_chunks() {
         astroframe::FeedOrder::RowInterleaved,
         &chunk_ranges(xisf),
     );
+}
+
+// ------------------------------------------------------------------ the observer, reread
+
+/// Each tap's runs, placed at their ranges.
+struct Taps {
+    before: Vec<Option<Native>>,
+    after: Vec<Option<Native>>,
+}
+
+impl Taps {
+    fn new(count: usize) -> Taps {
+        Taps {
+            before: vec![None; count],
+            after: vec![None; count],
+        }
+    }
+
+    fn place(slots: &mut [Option<Native>], run: &SampleRun<'_>) {
+        let samples = Native::from(run.samples());
+        for (k, at) in run.range().enumerate() {
+            assert!(slots[at].is_none(), "sample {at} shown twice");
+            slots[at] = Some(samples.range(k, k + 1));
+        }
+    }
+
+    /// The samples a tap was shown, every one exactly once.
+    fn concatenated(slots: &[Option<Native>], format: SampleFormat) -> Native {
+        let mut all = Native::empty(format);
+        for (at, sample) in slots.iter().enumerate() {
+            all.extend(
+                sample
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("sample {at} never shown")),
+            );
+        }
+        all
+    }
+}
+
+impl SampleObserver for Taps {
+    fn before_conversion(&mut self, run: SampleRun<'_>) {
+        Taps::place(&mut self.before, &run);
+    }
+
+    fn after_conversion(&mut self, run: SampleRun<'_>) {
+        Taps::place(&mut self.after, &run);
+    }
+}
+
+/// Criterion 38 against a reread: the runs shown at `before_conversion` form the supplied
+/// image, every sample once by its bits, and those shown at `after_conversion` are the
+/// samples this crate's reader returns from the written file, with no converter (`U16`, which
+/// the reader returns as stored, so through the Table 11 flip) and through `physical_f32()`,
+/// in runs of 7.
+#[test]
+fn the_observers_taps_are_the_supplied_and_the_reread_samples() {
+    let supplied: Vec<u16> = (0..60).map(|i| (i * 1093 + 7) as u16).collect();
+    for (name, options, written) in [
+        ("no converter", fits(), SampleFormat::U16),
+        (
+            "physical-f32",
+            fits().with_sample_converter(SampleConverter::physical_f32()),
+            SampleFormat::F32,
+        ),
+    ] {
+        let document = Document::from(ImageSpec::new(5, 4, 3, SampleFormat::U16).expect("sizes"));
+        let mut taps = Taps::new(supplied.len());
+        let mut writer = options
+            .plan(&document)
+            .sequential(Vec::new())
+            .expect("opens")
+            .with_observer(&mut taps);
+        for from in (0..supplied.len()).step_by(7) {
+            let to = supplied.len().min(from + 7);
+            writer
+                .write_at(from, SampleSlice::U16(&supplied[from..to]))
+                .expect("writes");
+        }
+        let (bytes, _) = writer.finish().expect("finishes");
+        assert_same_samples(
+            Taps::concatenated(&taps.before, SampleFormat::U16),
+            Native::U16(supplied.clone()),
+            &format!("{name}: before_conversion"),
+        );
+        // The reader returns unsigned samples as stored, through the flip.
+        let after = Taps::concatenated(&taps.after, written);
+        let after = match written {
+            SampleFormat::U16 => after.flipped(),
+            _ => after,
+        };
+        assert_same_samples(after, &reread(&bytes), &format!("{name}: after_conversion"));
+    }
 }
