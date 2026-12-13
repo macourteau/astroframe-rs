@@ -1341,7 +1341,9 @@ impl fmt::Display for Failure {
 #[cfg(doctest)]
 struct WriterShape;
 
-#[cfg(test)]
+// The internal checks a write reaches are FITS's: an XISF plan is not written by this version,
+// and a build without `fits` refuses every FITS plan before a writer exists.
+#[cfg(all(test, feature = "fits"))]
 mod tests {
     use std::io::{self, Write};
 
