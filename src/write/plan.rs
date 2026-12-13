@@ -194,6 +194,8 @@ pub struct WritePlan {
     pub(super) conversions: Vec<Option<Function>>,
     /// On a FITS target, every header as laid out, in file order; empty on XISF.
     pub(super) fits: Vec<FitsHeader>,
+    /// On an XISF target the plan walked, its header as resolved; `None` otherwise.
+    pub(super) xisf: Option<XisfHeader>,
     /// The options, as a failed internal check of the writer reports them.
     pub(super) settings: Settings,
 }
@@ -1162,6 +1164,7 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
     }
     let mut header = 0;
     let mut fits_headers = Vec::new();
+    let mut xisf_header = None;
     if walked {
         // The record of a left-out primary list is read from the caller's document, so no
         // metadata converter clears it.
@@ -1188,7 +1191,8 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
                     place,
                     creator,
                 };
-                header = steps_xisf(unit, &working, &images, refusals, &mut findings);
+                (header, xisf_header) =
+                    steps_xisf(unit, &working, &images, refusals, &mut findings);
             }
         }
     }
@@ -1208,6 +1212,7 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
         unit,
         conversions,
         fits: fits_headers,
+        xisf: xisf_header,
         settings,
     }
 }
@@ -2838,7 +2843,8 @@ struct XisfUnit<'a> {
 }
 
 /// The XISF steps after the first note of 4a, in station order: the rest of 4a, 4b, 4c, then
-/// 5.1 to 5.6 per image, 6a, 6b and 6c. Returns the header's upper bound.
+/// 5.1 to 5.6 per image, 6a, 6b and 6c. Returns the header's upper bound, and the header as
+/// resolved.
 #[cfg(feature = "xisf")]
 fn steps_xisf(
     unit: XisfUnit<'_>,
@@ -2846,8 +2852,9 @@ fn steps_xisf(
     reports: &[ImageReport],
     refusals: Vec<Option<Finding>>,
     findings: &mut Vec<Finding>,
-) -> u64 {
-    xisf_items::steps(unit, document, reports, refusals, findings)
+) -> (u64, Option<XisfHeader>) {
+    let (bound, header) = xisf_items::steps(unit, document, reports, refusals, findings);
+    (bound, Some(header))
 }
 
 /// A build without the `xisf` feature refuses an XISF target at step 1b, so no step after it
@@ -2859,9 +2866,19 @@ fn steps_xisf(
     _reports: &[ImageReport],
     _refusals: Vec<Option<Finding>>,
     _findings: &mut Vec<Finding>,
-) -> u64 {
-    0
+) -> (u64, Option<XisfHeader>) {
+    (0, None)
 }
+
+/// On an XISF target, the header as the plan resolved it, which the writer renders.
+#[cfg(feature = "xisf")]
+pub(super) use crate::xisf::encode::Header as XisfHeader;
+
+/// A build without the `xisf` feature refuses every XISF plan at step 1b, so it resolves no
+/// header: the type has no value.
+#[cfg(not(feature = "xisf"))]
+#[derive(Debug)]
+pub(super) enum XisfHeader {}
 
 /// The `Note`, `ReaderLimits` of step 6c for one cap the output exceeds.
 fn limit_note(cap: &str, limit: u64, found: u64) -> Finding {
@@ -3220,11 +3237,13 @@ mod xisf_items {
     };
     use crate::header::ImageType;
     use crate::keyword_text::{
-        escape, hierarch, is_commentary_name, is_name, is_value, quoted_content, zero_led,
+        hierarch, is_commentary_name, is_name, is_value, quoted_content, zero_led,
     };
     use crate::metadata::{BlockBytes, BlockDimensions, PropertyType, ResolutionUnit};
     use crate::xisf::encode::{
-        self, Dimensions, Encoding, ImageText, Length, Location, PropertyText, Stored,
+        self, Dimensions, DisplayParameters, Encoding, Generated, GeneratedValue, Header,
+        ImageItem, ImageText, ItemValue, KeywordItem, Location, PropertyItem, Stored,
+        keyword_value,
     };
     use crate::xisf::scalars;
     use crate::xisf::wire;
@@ -3497,13 +3516,12 @@ mod xisf_items {
         Bare,
     }
 
-    /// What judging one keyword list found: its findings, the length its written keywords
-    /// add, and whether any is written, and any written with no comment.
+    /// What judging one keyword list found: its findings, the keywords written, and whether
+    /// any is written with no comment.
     #[derive(Default)]
     struct Keywords {
         findings: Vec<Finding>,
-        length: Length,
-        written: bool,
+        kept: Vec<KeywordItem>,
         uncommented: bool,
     }
 
@@ -3523,14 +3541,15 @@ mod xisf_items {
     }
 
     /// Steps 4a (after its first note), 4b, 4c, 5.1 to 5.6 per image, 6a, 6b and 6c. Returns
-    /// the header's upper bound, `F + 20n`, saturated where it does not compute.
+    /// the header's upper bound, `F + 20n`, saturated where it does not compute, and the header
+    /// as resolved, which the writer renders.
     pub(super) fn steps(
         unit: XisfUnit<'_>,
         document: &Document,
         reports: &[ImageReport],
         refusals: Vec<Option<Finding>>,
         findings: &mut Vec<Finding>,
-    ) -> u64 {
+    ) -> (u64, Header) {
         let lenient = unit.rules == Conformance::Lenient;
         let dataless = Hdu {
             primary: true,
@@ -3573,7 +3592,7 @@ mod xisf_items {
 
         // Step 4a: the notes, then the document keywords.
         let generated = generated(unit);
-        if document_keywords.written {
+        if !document_keywords.kept.is_empty() {
             findings.push(note(Cause::TargetFormat, DOCUMENT_KEYWORDS));
         }
         if document_keywords.uncommented || image_keywords.iter().any(|k| k.uncommented) {
@@ -3584,7 +3603,7 @@ mod xisf_items {
         {
             findings.push(note(Cause::TargetFormat, BOTH_SCOPES));
         }
-        for (id, ..) in &generated {
+        for Generated { id, .. } in &generated {
             if !document.properties().iter().any(|p| p.id() == *id) {
                 findings.push(Finding::new(
                     None,
@@ -3611,66 +3630,51 @@ mod xisf_items {
             }
         }
 
-        // The header, element by element, with the block text each object adds.
-        let mut length = Length::default();
-        length.prolog();
-        length.metadata_start();
-        for (id, type_name, value) in &generated {
-            let text = PropertyText {
-                id,
-                type_name,
-                value: None,
-                format: None,
-                comment: None,
-            };
-            if *type_name == "String" {
-                length.text_property(&text, Some(value));
-            } else {
-                let text = PropertyText {
-                    value: Some(value),
-                    ..text
-                };
-                length.text_property(&text, None);
-            }
-        }
-        let mut attached = Vec::new();
-        let mut blocks = Vec::new();
-        let metadata_text = property_lengths(
-            &document_properties.written,
-            unit,
-            &mut length,
-            &mut attached,
-            &mut blocks,
-        );
-        length.metadata_end();
-        let mut texts = Vec::with_capacity(reports.len());
-        let mut stored = Vec::with_capacity(reports.len());
-        let images = document.images().iter().zip(reports);
-        for (i, (image, report)) in images.enumerate() {
-            length.between_children();
-            let block = pixel_block(unit, image, report);
-            length.image_start(&image_text(unit, image, report));
-            length.image_block(&block);
-            length.repeat(&image_keywords[i].length, 1);
-            length.repeat(&document_keywords.length, 1);
-            let mut text = property_lengths(
-                &image_properties[i].written,
-                unit,
-                &mut length,
-                &mut attached,
-                &mut blocks,
-            );
-            children(image, &mut length);
-            length.image_end(&block);
-            if let Location::Embedded(encoding) = block.location {
-                text.embedded = text
-                    .embedded
-                    .saturating_add(encoding.text(block.bytes).unwrap_or(u64::MAX));
-            }
-            texts.push(text);
-            stored.push(block);
-        }
-        length.epilog();
+        // The header, item by item as written, and what each object adds of block text.
+        let images: Vec<ImageItem> = document
+            .images()
+            .iter()
+            .zip(reports)
+            .zip(image_keywords.iter_mut().zip(&image_properties))
+            .map(|((image, report), (keywords, properties))| {
+                let (resolution, display_function) = children(image);
+                ImageItem {
+                    attributes: image_text(unit, image, report),
+                    block: pixel_block(unit, image, report),
+                    keywords: std::mem::take(&mut keywords.kept),
+                    properties: property_items(&properties.written, unit),
+                    cfa: image.cfa.clone(),
+                    resolution,
+                    display_function,
+                }
+            })
+            .collect();
+        let mut header = Header {
+            time: unit.creator.time,
+            generated,
+            metadata: property_items(&document_properties.written, unit),
+            document_keywords: document_keywords.kept,
+            images,
+            counted: 0,
+        };
+        let length = header.length();
+        header.counted = length.bytes;
+        let metadata_text = text_of(&header.metadata);
+        let texts: Vec<Text> = header
+            .images
+            .iter()
+            .map(|image| {
+                let mut text = text_of(&image.properties);
+                if let Location::Embedded(encoding) = image.block.location {
+                    text.embedded = text
+                        .embedded
+                        .saturating_add(encoding.text(image.block.bytes).unwrap_or(u64::MAX));
+                }
+                text
+            })
+            .collect();
+        let stored: Vec<Stored> = header.images.iter().map(|image| image.block).collect();
+        let blocks: Vec<Stored> = header.property_blocks().map(|(b, _)| *b).collect();
         let bound = length.bound();
 
         // Step 5.4's header bound, against the cap: the first object whose block text carries
@@ -3755,11 +3759,7 @@ mod xisf_items {
         }
 
         // Step 6a: every size in checked arithmetic, blocks in file order.
-        let pixels = stored
-            .iter()
-            .filter(|b| matches!(b.location, Location::Attachment))
-            .map(|b| b.bytes);
-        let layout = bound.and_then(|b| walk(b, attached.iter().copied().chain(pixels), unit));
+        let layout = bound.and_then(|b| walk(b, header.attachments().into_iter(), unit));
         if layout.is_none() {
             findings.push(Finding::refused(
                 None,
@@ -3908,7 +3908,7 @@ mod xisf_items {
                 total,
             ));
         }
-        bound.unwrap_or(u64::MAX)
+        (bound.unwrap_or(u64::MAX), header)
     }
 
     fn note(cause: Cause, detail: &'static str) -> Finding {
@@ -3961,26 +3961,13 @@ mod xisf_items {
             if kept == Kept::No {
                 continue;
             }
-            out.written = true;
             out.uncommented |= keyword.comment().is_none();
-            let comment = match kept {
-                Kept::Whole => keyword.comment().unwrap_or(""),
-                _ => "",
-            };
-            out.length
-                .keyword(keyword.name(), &rendered(keyword), comment);
+            out.kept.push(KeywordItem {
+                keyword: keyword.clone(),
+                comment: kept == Kept::Whole,
+            });
         }
         out
-    }
-
-    /// The `value` attribute as written: a character string through the quoting routine,
-    /// commentary empty, any other value as stated.
-    fn rendered(keyword: &Keyword) -> Cow<'_, str> {
-        match keyword.value_kind() {
-            ValueKind::CharacterString => Cow::Owned(format!("'{}'", escape(keyword.value()))),
-            ValueKind::Commentary => Cow::Borrowed(""),
-            ValueKind::Other => Cow::Borrowed(keyword.value()),
-        }
     }
 
     /// One keyword through the tiers: its findings, and how it is written.
@@ -4023,7 +4010,7 @@ mod xisf_items {
         }
 
         // Tier 2: no form the reader reads back as stated.
-        let value = rendered(k);
+        let value = keyword_value(k);
         if !is_char(k.name()) || !is_char(k.value()) || commentary && !is_char(text) {
             return lost(Cause::TargetFormat, KEYWORD_CHAR);
         }
@@ -4534,24 +4521,29 @@ mod xisf_items {
 
     // ---------------------------------------------------------------- the header
 
-    /// The generated `Metadata` properties the write writes, in table order: identifier, type
-    /// name, and the value at its widest.
-    fn generated(unit: XisfUnit<'_>) -> Vec<(&'static str, &'static str, Cow<'static, str>)> {
+    /// The generated `Metadata` properties the write writes, in table order. Every value but the
+    /// creation time is known here; the opener fixes that one.
+    fn generated(unit: XisfUnit<'_>) -> Vec<Generated> {
+        let text = |id, type_name, value: Cow<'static, str>| Generated {
+            id,
+            type_name,
+            value: GeneratedValue::Text(value),
+        };
         let mut out = vec![
-            (
-                "XISF:CreationTime",
-                "TimePoint",
-                Cow::Borrowed("0000-01-01T00:00:00Z"),
-            ),
-            (
+            Generated {
+                id: "XISF:CreationTime",
+                type_name: "TimePoint",
+                value: GeneratedValue::CreationTime,
+            },
+            text(
                 "XISF:CreatorApplication",
                 "String",
                 Cow::Owned(unit.creator.application.unwrap_or(CREATOR).to_owned()),
             ),
-            ("XISF:CreatorModule", "String", Cow::Borrowed(CREATOR)),
+            text("XISF:CreatorModule", "String", Cow::Borrowed(CREATOR)),
         ];
         if let Some(os) = unit.creator.os {
-            out.push(("XISF:CreatorOS", "String", Cow::Owned(os.to_owned())));
+            out.push(text("XISF:CreatorOS", "String", Cow::Owned(os.to_owned())));
         }
         if let Some(c) = unit.coding {
             // Every spelling the unit can use: a block of one-byte samples, or a property
@@ -4561,7 +4553,7 @@ mod xisf_items {
                 true => format!("{name},{name}{}", wire::codec::SHUFFLED),
                 false => name.to_owned(),
             };
-            out.push(("XISF:CompressionCodecs", "String", Cow::Owned(codecs)));
+            out.push(text("XISF:CompressionCodecs", "String", Cow::Owned(codecs)));
             let level = c.level.unwrap_or(1);
             let scaled = match c.codec {
                 Codec::Zlib => Some(1 + 11 * level),
@@ -4569,7 +4561,7 @@ mod xisf_items {
                 Codec::Lz4 => None,
             };
             if let Some(scaled) = scaled {
-                out.push((
+                out.push(text(
                     "XISF:CompressionLevel",
                     "Int32",
                     Cow::Owned(scaled.to_string()),
@@ -4577,7 +4569,7 @@ mod xisf_items {
             }
         }
         if let Some(digest) = unit.digest {
-            out.push((
+            out.push(text(
                 "XISF:ChecksumAlgorithms",
                 "String",
                 Cow::Borrowed(checksum_name(digest)),
@@ -4585,14 +4577,14 @@ mod xisf_items {
         }
         let attached = unit.place.location == BlockLocation::Attachment;
         if unit.place.block_alignment >= 2 && attached {
-            out.push((
+            out.push(text(
                 "XISF:BlockAlignmentSize",
                 "UInt16",
                 Cow::Owned(unit.place.block_alignment.to_string()),
             ));
         }
         if unit.place.max_inline_block_bytes > 0 && attached {
-            out.push((
+            out.push(text(
                 "XISF:MaxInlineBlockSize",
                 "UInt16",
                 Cow::Owned(unit.place.max_inline_block_bytes.to_string()),
@@ -4637,56 +4629,45 @@ mod xisf_items {
         }
     }
 
-    /// The written properties of one list, counted into the header; attached blocks are
-    /// appended to `attached` in file order, and every stored block to `blocks`. Returns the
-    /// block text the list adds.
-    fn property_lengths(
-        written: &[(&Property, bool)],
-        unit: XisfUnit<'_>,
-        length: &mut Length,
-        attached: &mut Vec<u64>,
-        blocks: &mut Vec<Stored>,
-    ) -> Text {
-        let mut text = Text::default();
-        for &(p, comment) in written {
-            let ty = PropertyType::classify(p.property_type().as_str());
-            let mut out = PropertyText {
-                id: p.id(),
-                type_name: ty.as_str(),
-                value: None,
-                format: p.format(),
-                comment: p.comment().filter(|_| comment),
-            };
-            match p.value() {
-                PropertyValue::Bytes(bytes) => {
-                    let len = bytes.as_slice().len() as u64;
-                    let block = property_block(unit, len);
-                    let dimensions = match bytes.dimensions() {
-                        BlockDimensions::Vector { length } => Dimensions::Vector(length),
-                        BlockDimensions::Matrix { rows, columns } => {
-                            Dimensions::Matrix(rows, columns)
-                        }
-                        BlockDimensions::Unspecified => Dimensions::None,
-                    };
-                    let big = bytes.byte_order() == ByteOrder::Big;
-                    length.block_property(&out, dimensions, big, &block);
-                    let encoded = |e: Encoding| e.text(len).unwrap_or(u64::MAX);
-                    match block.location {
-                        Location::Attachment => attached.push(len),
-                        Location::Inline(e) => text.inline = text.inline.saturating_add(encoded(e)),
-                        Location::Embedded(e) => {
-                            text.embedded = text.embedded.saturating_add(encoded(e))
-                        }
-                    }
-                    blocks.push(block);
+    /// The written properties of one list, each with its value as written.
+    fn property_items(written: &[(&Property, bool)], unit: XisfUnit<'_>) -> Vec<PropertyItem> {
+        written
+            .iter()
+            .map(|&(p, comment)| {
+                let value = match p.value() {
+                    PropertyValue::Bytes(bytes) => ItemValue::Block {
+                        stored: property_block(unit, bytes.as_slice().len() as u64),
+                        dimensions: match bytes.dimensions() {
+                            BlockDimensions::Vector { length } => Dimensions::Vector(length),
+                            BlockDimensions::Matrix { rows, columns } => {
+                                Dimensions::Matrix(rows, columns)
+                            }
+                            BlockDimensions::Unspecified => Dimensions::None,
+                        },
+                        big_endian: bytes.byte_order() == ByteOrder::Big,
+                    },
+                    _ => ItemValue::Text,
+                };
+                PropertyItem {
+                    property: p.clone(),
+                    comment,
+                    value,
                 }
-                value => {
-                    let value = value.as_str().unwrap_or("");
-                    if ty == PropertyType::String {
-                        length.text_property(&out, Some(value));
-                    } else {
-                        out.value = Some(value);
-                        length.text_property(&out, None);
+            })
+            .collect()
+    }
+
+    /// The block text one list of properties adds to the header.
+    fn text_of(items: &[PropertyItem]) -> Text {
+        let mut text = Text::default();
+        for item in items {
+            if let ItemValue::Block { stored, .. } = &item.value {
+                let encoded = |e: Encoding| e.text(stored.bytes).unwrap_or(u64::MAX);
+                match stored.location {
+                    Location::Attachment => {}
+                    Location::Inline(e) => text.inline = text.inline.saturating_add(encoded(e)),
+                    Location::Embedded(e) => {
+                        text.embedded = text.embedded.saturating_add(encoded(e))
                     }
                 }
             }
@@ -4746,11 +4727,7 @@ mod xisf_items {
         stored(unit, location, bytes, report.compression, Some(item as u8))
     }
 
-    fn image_text<'a>(
-        unit: XisfUnit<'_>,
-        image: &'a ImageSpec,
-        report: &ImageReport,
-    ) -> ImageText<'a> {
+    fn image_text(unit: XisfUnit<'_>, image: &ImageSpec, report: &ImageReport) -> ImageText {
         ImageText {
             geometry: (image.width(), image.height(), image.channels()),
             sample_format: wire::spelling(wire::SAMPLE_FORMATS, report.stored_format)
@@ -4763,50 +4740,42 @@ mod xisf_items {
             pixel_storage: (image.pixel_storage == Some(PixelStorage::Normal))
                 .then(|| wire::spelling(wire::PIXEL_STORAGES, PixelStorage::Normal))
                 .flatten(),
-            image_type: image.image_type.as_ref().map(ImageType::as_str),
+            image_type: image.image_type.clone(),
             offset: image.offset.filter(|o| o.to_bits() != 0f64.to_bits()),
             orientation: image
                 .orientation
-                .as_ref()
-                .filter(|o| **o != Orientation::Identity)
-                .map(Orientation::as_str),
-            id: image.id.as_deref(),
-            uuid: image.uuid.as_deref(),
+                .clone()
+                .filter(|o| *o != Orientation::Identity),
+            id: image.id.clone(),
+            uuid: image.uuid.clone(),
             big_endian: unit.order == ByteOrder::Big && report.stored_format.bytes() > 1,
         }
     }
 
-    /// `ColorFilterArray`, `Resolution` and `DisplayFunction`, each where it differs from the
+    /// `Resolution` and `DisplayFunction`, each where it differs, bit for bit, from the
     /// specification's default.
-    fn children(image: &ImageSpec, length: &mut Length) {
-        if let Some(cfa) = &image.cfa {
-            length.color_filter_array(cfa.pattern(), cfa.width(), cfa.height(), cfa.name());
-        }
-        if let Some(r) = &image.resolution {
-            let default = Resolution::default();
-            if r.horizontal.to_bits() != default.horizontal.to_bits()
+    fn children(image: &ImageSpec) -> (Option<Resolution>, Option<Box<DisplayParameters>>) {
+        let default = Resolution::default();
+        let resolution = image.resolution.clone().filter(|r| {
+            r.horizontal.to_bits() != default.horizontal.to_bits()
                 || r.vertical.to_bits() != default.vertical.to_bits()
                 || r.unit != default.unit
-            {
-                length.resolution(
-                    r.horizontal,
-                    r.vertical,
-                    (r.unit != ResolutionUnit::Inch).then(|| r.unit.as_str()),
-                );
-            }
-        }
-        if let Some(d) = &image.display_function
-            && display_bits(d) != display_bits(&DisplayFunction::default())
-        {
-            let bits = display_bits(d);
-            let mut parameters = [[0.0; 4]; 5];
-            for (k, channel) in parameters.iter_mut().enumerate() {
-                for (j, value) in channel.iter_mut().enumerate() {
-                    *value = f64::from_bits(bits[4 * k + j]);
+        });
+        let display = image
+            .display_function
+            .as_ref()
+            .map(display_bits)
+            .filter(|bits| *bits != display_bits(&DisplayFunction::default()))
+            .map(|bits| {
+                let mut parameters = Box::new([[0.0; 4]; 5]);
+                for (k, channel) in parameters.iter_mut().enumerate() {
+                    for (j, value) in channel.iter_mut().enumerate() {
+                        *value = f64::from_bits(bits[4 * k + j]);
+                    }
                 }
-            }
-            length.display_function(parameters);
-        }
+                parameters
+            });
+        (resolution, display)
     }
 
     // ---------------------------------------------------------------- steps 5.2, 5.3
@@ -6548,6 +6517,7 @@ mod tests {
                     ),
                     conversions: Vec::new(),
                     fits: Vec::new(),
+                    xisf: None,
                     settings: plan_of(Vec::new()).settings,
                 };
                 assert_eq!(plan.is_refused(), refused, "{case}");

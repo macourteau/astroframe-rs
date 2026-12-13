@@ -15,7 +15,7 @@ use std::path::Path;
 use super::observe::{NoObserver, SampleObserver, SampleRun};
 use super::plan::{
     CONVERSION_SCRATCH, FITS_BLOCK, FitsHeader, RUN_BUFFER, SinkKind, Supply, WritePlan,
-    WriteReport,
+    WriteReport, XisfHeader,
 };
 use super::sample_convert::Function;
 use super::samples::{part, store};
@@ -108,14 +108,20 @@ impl WritePlan {
     /// data unit go out when the image's last sample arrives; the opener writes only a
     /// data-less primary.
     ///
+    /// For an XISF target the opener writes the signature and the whole header, every block's
+    /// position resolved, and each image's pixel block then streams.
+    ///
     /// # Errors
     ///
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, as [`require_lossless`](Self::require_lossless) gives it, before the sink is
     /// touched: no byte written and no other call made. Then [`Error::Unsupported`] for an XISF
-    /// target, which this version plans and does not yet write, also before the sink is
-    /// touched. Then [`Error::Io`] when an allocation is refused, the bytes written at opening
-    /// fail, or an internal check fails; the sink then holds an unspecified prefix.
+    /// target this version does not write, also before the sink is touched: one that compresses
+    /// or checksums a block, places blocks other than as attachments or aligns them, states the
+    /// big-endian byte order for samples wider than a byte or the `Normal` pixel storage, or
+    /// holds a block-valued property. Then [`Error::Io`] when an allocation is refused, the
+    /// bytes written at opening fail, or an internal check fails; the sink then holds an
+    /// unspecified prefix.
     pub fn sequential<W: Write>(self, sink: W) -> Result<Writer<W>> {
         self.admit()?;
         Writer::open(self, sink, None, 0)
@@ -125,7 +131,7 @@ impl WritePlan {
     /// the sink stands now, and bytes the sink holds past the end of the written unit are left
     /// as they are.
     ///
-    /// A FITS target without `fits_checksum` is written exactly as
+    /// A FITS target without `fits_checksum`, and every XISF target, is written exactly as
     /// [`sequential`](Self::sequential) writes it, and no seek happens. Under
     /// [`WriteOptions::fits_checksum`] each image's header goes out with its `CHECKSUM` and
     /// `DATASUM` cards blank, its samples stream and are summed, and when the last arrives the
@@ -137,8 +143,8 @@ impl WritePlan {
     ///
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, before the sink is touched: no byte written and no seek made. Then
-    /// [`Error::Unsupported`] for an XISF target, which this version plans and does not yet
-    /// write. Then [`Error::Io`] when `stream_position` fails; [`Error::InvalidRequest`] when the
+    /// [`Error::Unsupported`] for an XISF target this version does not write, as
+    /// [`sequential`](Self::sequential) gives it. Then [`Error::Io`] when `stream_position` fails; [`Error::InvalidRequest`] when the
     /// sink stands where the unit's length does not fit in a `u64` after it; and
     /// [`Error::Io`] when an allocation is refused, the bytes written at opening fail, or an
     /// internal check fails.
@@ -158,9 +164,10 @@ impl WritePlan {
     ///
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, before anything is opened: a refused plan leaves no file at `path` and does not
-    /// truncate one there. Then [`Error::Unsupported`] for an XISF target, which this version
-    /// plans and does not yet write, also before anything is opened. Then [`Error::Io`] when the
-    /// file cannot be created, and the errors of [`seekable`](Self::seekable).
+    /// truncate one there. Then [`Error::Unsupported`] for an XISF target this version does not
+    /// write, as [`sequential`](Self::sequential) gives it, also before anything is opened. Then
+    /// [`Error::Io`] when the file cannot be created, and the errors of
+    /// [`seekable`](Self::seekable).
     pub fn create(self, path: impl AsRef<Path>) -> Result<Writer<File>> {
         self.admit()?;
         let file = File::create(path)?;
@@ -173,13 +180,16 @@ impl WritePlan {
         if let Some(error) = self.report.refusal() {
             return Err(error);
         }
-        match self.report.target() {
-            Format::Fits => Ok(()),
-            Format::Xisf => Err(Error::Unsupported(
-                "cannot write XISF: this version of astroframe plans an XISF write and writes \
-                 FITS only"
-                    .to_owned(),
-            )),
+        match &self.xisf {
+            Some(header) => match unwritten(header, &self.settings) {
+                None => Ok(()),
+                Some(what) => Err(Error::Unsupported(format!(
+                    "cannot write XISF {what}: this version of astroframe writes an XISF header \
+                     at open, over uncompressed and unchecksummed blocks attached unaligned, in \
+                     the little-endian byte order and the Planar storage"
+                ))),
+            },
+            None => Ok(()),
         }
     }
 }
@@ -265,7 +275,9 @@ struct Out<W> {
     sum: Option<OnesSum>,
 }
 
-/// One HDU as the writer places it.
+/// One HDU as the writer places it. An XISF unit is laid out the same way: its header, with
+/// the zero bytes before the first block, as a data-less HDU, then each image's pixel block as
+/// an HDU with no header.
 struct Hdu {
     /// Where its header begins, from `start`.
     begin: u64,
@@ -273,6 +285,9 @@ struct Hdu {
     header: u64,
     /// The bytes of its samples at the stored width, before the fill.
     samples: u64,
+    /// The zero bytes after its samples: the fill to the 2880-byte boundary in FITS, the gap
+    /// to the next block in XISF.
+    fill: u64,
     /// Where its data unit ends, or its header for a data-less primary, from `start`.
     end: u64,
 }
@@ -311,10 +326,14 @@ impl<W: Write> Writer<W> {
         } else {
             SinkKind::Sequential
         };
-        let hdus = match layout(&plan) {
-            Some(hdus) => hdus,
-            None => {
-                let failure = Failure::new(&plan, kind, None, false, Observed::UnitSize);
+        let laid_out = match &plan.xisf {
+            Some(header) => xisf_layout(header, &plan.settings),
+            None => layout(&plan).ok_or(Observed::UnitSize),
+        };
+        let hdus = match laid_out {
+            Ok(hdus) => hdus,
+            Err(observed) => {
+                let failure = Failure::new(&plan, kind, None, false, observed);
                 return Err(failure.into_error());
             }
         };
@@ -519,9 +538,9 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
 
     /// Completes the write: checks that every image is complete, flushes the sink once, and
     /// returns it with the final report, whose [`WriteReport::bytes_written`] is the length of
-    /// the unit from where the sink stood when the writer was built. A FITS file is whole in
-    /// the sink when the last image's last sample has been accepted, so `finish` writes nothing
-    /// to it. It never syncs a file: durability is the caller's, through the `File` it returns.
+    /// the unit from where the sink stood when the writer was built. A FITS file, and an XISF
+    /// unit whose header went out at open, is whole in the sink when the last image's last
+    /// sample has been accepted, so `finish` writes nothing to it. It never syncs a file: durability is the caller's, through the `File` it returns.
     ///
     /// A caller that may be short of samples asks [`remaining`](Self::remaining) first: the
     /// call consumes the writer whatever its outcome, and a failed one returns neither the sink
@@ -650,9 +669,18 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         result
     }
 
-    /// What every opener writes: a data-less primary, and the first image's header unless its
-    /// data unit is held.
+    /// What every opener writes: an XISF unit's header whole; or a data-less primary, and the
+    /// first image's header unless its data unit is held.
     fn at_open(&mut self) -> Result<()> {
+        if let Some(header) = &self.plan.xisf {
+            let length = self.hdus.first().map_or(0, |unit| unit.end);
+            let mut bytes = allocate(length, "the XISF header")?;
+            xisf_header(header, &self.hdus, &mut bytes).map_err(|o| self.failed(o))?;
+            self.out.write(&bytes).map_err(|f| self.fault(f))?;
+            // One header states every block, so no image's samples wait for one.
+            self.headers = self.hdus.len();
+            return self.check_end(0);
+        }
         if self.plan.fits.first().is_some_and(|h| h.image.is_none()) {
             self.write_header()?;
         }
@@ -771,7 +799,8 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     /// holds its last sample.
     fn accept(&mut self, offset: usize, samples: SampleSlice<'_>, accumulate: bool) -> Result<()> {
         let image = self.image;
-        let dataless = usize::from(self.plan.fits.first().is_some_and(|h| h.image.is_none()));
+        // The HDUs before the first image's: a data-less primary, or an XISF unit's header.
+        let dataless = self.hdus.len() - self.count();
         // A data unit summed before its header is accumulated whole, whatever the supply: one
         // rule per sink kind, with no hashing pass ahead of a streaming one for a whole image.
         let held = self.holds_data_unit(image + dataless);
@@ -787,6 +816,10 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let place = Place {
             flip,
             width: stored.bytes() as usize,
+            order: match self.plan.report.target() {
+                Format::Fits => ByteOrder::Big,
+                Format::Xisf => self.plan.settings.byte_order,
+            },
             accumulate,
         };
         // The function and the scratch are taken out of the writer for the run, so that the
@@ -890,7 +923,8 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     }
 
     /// The last sample of the current image has arrived: a held data unit's header, then what
-    /// is held, go to the sink, then the zero fill to the 2880-byte boundary. Under
+    /// is held, go to the sink, then the zero fill to the 2880-byte boundary or the next XISF
+    /// block. Under
     /// `fits_checksum` on a seekable sink the two checksum cards are then patched. The writer
     /// moves to the next image with this HDU whole in the sink.
     fn complete(&mut self, h: usize) -> Result<()> {
@@ -910,9 +944,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             self.out.flush().map_err(|f| self.fault(f))?;
             self.out.write(&held).map_err(|f| self.fault(f))?;
         }
-        let fill = self.hdus.get(h).map_or(0, |hdu| {
-            (FITS_BLOCK - hdu.samples % FITS_BLOCK) % FITS_BLOCK
-        });
+        let fill = self.hdus.get(h).map_or(0, |hdu| hdu.fill);
         match self.out.buffered(fill as usize) {
             Ok(into) => into.fill(0),
             Err(f) => return Err(self.fault(f)),
@@ -998,6 +1030,8 @@ fn fault<W: Write>(
 struct Place {
     flip: bool,
     width: usize,
+    /// The stored byte order: big-endian in FITS, the option's in XISF.
+    order: ByteOrder,
     /// Into the accumulated image, at the run's offset; otherwise through the run buffer.
     accumulate: bool,
 }
@@ -1025,7 +1059,7 @@ impl Place {
                     held: held.len() as u64,
                 }));
             };
-            store(samples, self.flip, ByteOrder::Big, into);
+            store(samples, self.flip, self.order, into);
             return Ok(());
         }
         // The run buffer holds whole samples, at least one: `RUN_BUFFER` is a multiple of
@@ -1047,7 +1081,7 @@ impl Place {
                 return Err(unfit);
             };
             let into = out.buffered(bytes)?;
-            store(piece, self.flip, ByteOrder::Big, into);
+            store(piece, self.flip, self.order, into);
             at = to;
         }
         Ok(())
@@ -1238,10 +1272,162 @@ fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
             begin,
             header: bytes,
             samples,
+            fill: data - samples,
             end,
         });
     }
     Some(hdus)
+}
+
+/// Why this version does not write the XISF unit `header` resolves, or `None` when it does:
+/// the header goes out at open, so every block is one whose header text is known before its
+/// bytes are, and the unit holds pixel blocks alone, attached one after another.
+#[cfg(feature = "xisf")]
+fn unwritten(header: &XisfHeader, settings: &Settings) -> Option<&'static str> {
+    use crate::xisf::encode::Location;
+    let blocks = || header.images.iter().map(|image| &image.block);
+    if blocks().any(|b| b.codec.is_some()) {
+        return Some("with a compressed block");
+    }
+    if blocks().any(|b| b.checksum.is_some()) {
+        return Some("with a block checksum");
+    }
+    if blocks().any(|b| !matches!(b.location, Location::Attachment)) {
+        return Some("with an embedded block");
+    }
+    if settings.block_alignment > 1 {
+        return Some("with a block alignment");
+    }
+    if header
+        .images
+        .iter()
+        .any(|image| image.attributes.big_endian)
+    {
+        return Some("in the big-endian byte order");
+    }
+    if header
+        .images
+        .iter()
+        .any(|image| image.attributes.pixel_storage.is_some())
+    {
+        return Some("in the Normal pixel storage");
+    }
+    if header.property_blocks().next().is_some() {
+        return Some("with a block-valued property");
+    }
+    None
+}
+
+/// A build without the `xisf` feature resolves no XISF header.
+#[cfg(not(feature = "xisf"))]
+fn unwritten(header: &XisfHeader, _settings: &Settings) -> Option<&'static str> {
+    match *header {}
+}
+
+/// The HDUs of an XISF unit: its header, through the zero bytes before the first block, then
+/// each image's pixel block and the zero bytes before the next. The positions are the least
+/// fixed point of § Writing XISF → File layout, from the header's length as the plan counted
+/// it and the blocks' exact sizes.
+#[cfg(feature = "xisf")]
+fn xisf_layout(
+    header: &XisfHeader,
+    settings: &Settings,
+) -> std::result::Result<Vec<Hdu>, Observed> {
+    use crate::xisf::encode::{self, LayoutFault};
+    let sizes = header.attachments();
+    let laid_out = encode::layout(header.counted, &sizes, settings.block_alignment);
+    let laid_out = laid_out.map_err(|fault| match fault {
+        LayoutFault::Overflow => Observed::UnitSize,
+        LayoutFault::Convergence { steps } => Observed::Convergence {
+            steps,
+            blocks: sizes.len() as u64,
+        },
+    })?;
+    // The signature, the length field and the reserved bytes, then the header.
+    let preamble = 16;
+    let header_end = laid_out
+        .header
+        .checked_add(preamble)
+        .ok_or(Observed::UnitSize)?;
+    let first = laid_out.positions.first().copied().unwrap_or(header_end);
+    let mut hdus = vec![Hdu {
+        begin: 0,
+        header: header_end,
+        samples: 0,
+        fill: first - header_end,
+        end: first,
+    }];
+    // Attached property blocks precede the pixel blocks (`Header::attachments`).
+    let pixels = laid_out.positions.len() - header.images.len().min(laid_out.positions.len());
+    let positions = &laid_out.positions[pixels..];
+    if positions.len() != header.images.len() {
+        return Err(Observed::Attachments {
+            images: header.images.len() as u64,
+            placed: positions.len() as u64,
+        });
+    }
+    for (i, (image, &begin)) in header.images.iter().zip(positions).enumerate() {
+        let samples = image.block.bytes;
+        let ends = begin.checked_add(samples).ok_or(Observed::UnitSize)?;
+        let end = positions.get(i + 1).copied().unwrap_or(ends);
+        hdus.push(Hdu {
+            begin,
+            header: 0,
+            samples,
+            fill: end - ends,
+            end,
+        });
+    }
+    Ok(hdus)
+}
+
+/// A build without the `xisf` feature resolves no XISF header.
+#[cfg(not(feature = "xisf"))]
+fn xisf_layout(
+    header: &XisfHeader,
+    _settings: &Settings,
+) -> std::result::Result<Vec<Hdu>, Observed> {
+    match *header {}
+}
+
+/// An XISF unit's first bytes into `out`, which has room for them: the signature, the header's
+/// length, the reserved bytes, the header with every position `hdus` places, and the zero bytes
+/// before the first block. `XISF:CreationTime` is the time stated, or the clock read now. A
+/// header of another length than the layout fixed is the check, before any byte is written.
+#[cfg(feature = "xisf")]
+fn xisf_header(
+    header: &XisfHeader,
+    hdus: &[Hdu],
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), Observed> {
+    use std::time::SystemTime;
+    let (Some(unit), Some(blocks)) = (hdus.first(), hdus.get(1..)) else {
+        return Err(Observed::UnitSize);
+    };
+    let laid_out = unit.header - 16;
+    let field = u32::try_from(laid_out).map_err(|_| Observed::HeaderField { length: laid_out })?;
+    out.extend_from_slice(b"XISF0100");
+    out.extend_from_slice(&field.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    let positions: Vec<u64> = blocks.iter().map(|block| block.begin).collect();
+    let time = header.time.unwrap_or_else(SystemTime::now);
+    header.render(time, &positions, out);
+    let rendered = out.len() as u64 - 16;
+    if rendered != laid_out {
+        return Err(Observed::HeaderLength { rendered, laid_out });
+    }
+    out.resize(out.len() + unit.fill as usize, 0);
+    Ok(())
+}
+
+/// A build without the `xisf` feature resolves no XISF header.
+#[cfg(not(feature = "xisf"))]
+fn xisf_header(
+    header: &XisfHeader,
+    _hdus: &[Hdu],
+    _out: &mut Vec<u8>,
+) -> std::result::Result<(), Observed> {
+    match *header {}
 }
 
 /// A buffer of `bytes` bytes' capacity, allocated fallibly: a refusal is [`Error::Io`] with
@@ -1425,12 +1611,16 @@ enum Check {
     /// A position or size the plan bounded computes without overflow, before the bytes at it
     /// are written.
     PositionOverflow,
+    /// The header length and the first block position reach the fixed point, before the header
+    /// is written.
+    XisfLayoutConvergence,
 }
 
 impl fmt::Display for Check {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Check::PositionOverflow => "position-overflow",
+            Check::XisfLayoutConvergence => "xisf-layout-convergence",
         })
     }
 }
@@ -1474,11 +1664,28 @@ enum Observed {
         records: u64,
         bytes: u64,
     },
+    /// The XISF header's length is past its 32-bit field.
+    #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
+    HeaderField { length: u64 },
+    /// The XISF layout took `steps` steps over `blocks` attached blocks, past `19n + 1`.
+    #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
+    Convergence { steps: u64, blocks: u64 },
+    /// The XISF layout placed another number of pixel blocks than the unit has images.
+    #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
+    Attachments { images: u64, placed: u64 },
+    /// The XISF header renders another length than the layout fixed.
+    #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
+    HeaderLength { rendered: u64, laid_out: u64 },
 }
 
 impl Observed {
     fn check(self) -> Check {
-        Check::PositionOverflow
+        match self {
+            Observed::Convergence { .. }
+            | Observed::Attachments { .. }
+            | Observed::HeaderLength { .. } => Check::XisfLayoutConvergence,
+            _ => Check::PositionOverflow,
+        }
     }
 }
 
@@ -1535,6 +1742,24 @@ impl fmt::Display for Observed {
                 f,
                 "{count} checksum records {back} from the end of the {records} records of HDU \
                  {hdu} are not within its {bytes} rendered bytes"
+            ),
+            Observed::HeaderField { length } => write!(
+                f,
+                "the header's {length} bytes do not fit its 32-bit length field"
+            ),
+            Observed::Convergence { steps, blocks } => write!(
+                f,
+                "the layout took {steps} steps over {blocks} attached blocks and converges in \
+                 at most {}",
+                blocks.saturating_mul(19).saturating_add(1)
+            ),
+            Observed::Attachments { images, placed } => write!(
+                f,
+                "the layout placed {placed} pixel blocks for {images} images"
+            ),
+            Observed::HeaderLength { rendered, laid_out } => write!(
+                f,
+                "the rendered header is {rendered} bytes and the layout fixed {laid_out}"
             ),
         }
     }
