@@ -464,6 +464,16 @@ were learnt by the property being wrong first.
   share is four kilobytes or four hundred — which is the invariant above stated as a
   measurement. An axis added there names both of its caps.
 
+**The invariant covers the write report.** A description shares the reader's lists, so the
+multiplier a header offers the reader it offers the plan too: 256 images pushed from one source
+share one keyword list, and a rule that cannot write a keyword on that list finds it 256 times.
+A `Finding` holds its item by reference count, the `Keyword` or `Property` itself with its
+`Arc<str>` texts, never a `String` copy of a name, so those 256 findings hold one keyword; the
+`detail` of a rule is a string literal wherever the rule's sentence allows one. A finding about
+the document as a whole (`Subject::Document`, a document-scope list) is raised once, not once
+per image that reaches it: the note for an array-holding primary list `push_header` left out is
+one finding whatever the image count.
+
 ## Autovectorization is fine; reductions are not
 
 Element-wise autovectorization of `normalize_into` changes no bits. Rust emits no fast-math

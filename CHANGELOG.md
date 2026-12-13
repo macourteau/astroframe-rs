@@ -150,6 +150,21 @@ release that ships the writer, and the version stays 0.4.1 until then.
   copying a list. Building a description reads and decodes nothing, so no decoded output moves:
   no function the reader calls changed, and the suite under `--all-features` and under
   `read,fits,xisf,checksum` passes as it did.
+- `WriteOptions`, `WritePlan`, `WriteReport`, `ImageReport` and `Finding`, under `write`: the
+  options of a write and the plan made from them before anything is written. `WriteOptions`
+  has fifteen flat fields, one `with_` setter each, and the enums they take (`Conformance`,
+  `Compression` with `Codec` and `Subblocks`, `Checksum`, `BlockLocation`, `FitsLayout`,
+  `FitsStringPadding`). `WriteOptions::plan` never fails and reads no sample, no clock and no
+  sink: what cannot be written is a finding (`Effect`, `Cause`, `Subject`, `Change`), and the
+  plan answers `is_refused`, `samples_lossless`, `metadata_lossless`, `is_lossless` and
+  `is_verbatim` from its findings alone, `WriteReport::is_conforming` beside them.
+  `require_lossless` is the one strict form; a refused plan's error has the class of its first
+  refusal. `WritePlan::residency` bounds what the writer will hold on a `SinkKind` under a
+  `Supply`, as a `Residency` class and a byte count. The plan judges the settings (a setting of
+  the other format; a digest without `checksum`; `Codec::Zstd`, which no build encodes; levels,
+  subblock sizes and the creator statements out of range) and each image's sample format and
+  scaling against the target. No function the reader calls changed, so no decoded output
+  moves: the suite under `--all-features` and under `fits,xisf` passes as it did.
 - Constructors on the shared metadata types, under `write`: `Keyword::string`,
   `Keyword::literal`, `Keyword::commentary` and `Keyword::with_comment`; `Property::new`,
   `Property::block`, `Property::with_bytes`, `Property::with_comment` and
