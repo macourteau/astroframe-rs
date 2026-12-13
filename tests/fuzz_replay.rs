@@ -794,6 +794,30 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
                 .data_f32(&[1.5, -0.0]),
         ]),
     ));
+    // The two shapes `copy_lenient` found, as `tests/fits_copy.rs` builds them: a name the
+    // name field holds beside a comment its `HIERARCH` record does not, and a later `BLANK` the
+    // reader does not consult.
+    seeds.push((
+        "fits/copy-name-field-comment".into(),
+        common::file(&[Hdu::primary()
+            .image_2d(8, 1, 1)
+            .raw(
+                format!(
+                    "ET CHIP = /CCD-1' / the chip{}HISTORY calibr",
+                    " ".repeat(38)
+                )
+                .as_bytes(),
+            )
+            .data_u8(&[7])]),
+    ));
+    seeds.push((
+        "fits/copy-later-blank".into(),
+        common::file(&[Hdu::primary()
+            .image_2d(16, 2, 1)
+            .card("BLANK", "5")
+            .raw(b"BLANK   =                    5                        *")
+            .data_i16(&[1, -2])]),
+    ));
     seeds.push((
         "fits/copy-inherit-behind-an-image".into(),
         common::file(&[
