@@ -2742,12 +2742,20 @@ mod tests {
         );
         every(
             &plain
+                .clone()
                 .with_location(BlockLocation::EmbeddedBase64)
                 .with_checksum(Checksum::Sha256),
             &document,
             Residency::Unit {
                 bytes: R + 126 + base64,
             },
+        );
+        // Base64 rounds up to whole groups of three bytes: 14 bytes are 20 characters.
+        let odd = Document::from(spec(7, 1, 1));
+        every(
+            &plain.with_location(BlockLocation::EmbeddedBase64),
+            &odd,
+            Residency::Unit { bytes: R + 20 },
         );
     }
 
