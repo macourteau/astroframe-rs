@@ -20,10 +20,10 @@ use super::{
     Subblocks, WriteOptions,
 };
 use crate::error::{Error, Result};
-use crate::header::{Format, PixelStorage};
+use crate::header::{ColorSpace, Format, Orientation, PixelStorage};
 use crate::limits::Limits;
-use crate::metadata::{ByteOrder, Keyword, Property, PropertyValue};
-use crate::normalize::Scaling;
+use crate::metadata::{ByteOrder, DisplayFunction, Keyword, Property, PropertyValue, Resolution};
+use crate::normalize::{SampleRange, Scaling};
 use crate::samples::SampleFormat;
 use crate::spec::{Document, FeedOrder, ImageSpec};
 
@@ -46,7 +46,7 @@ macro_rules! lenient_value {
 /// The `detail` of a `NotWritten`, `Conformance` finding under `Strict`: what was found and the
 /// section that forbids it, then the setting that writes it. A string literal, so the finding
 /// allocates nothing.
-#[cfg_attr(not(test), allow(unused_macros))]
+#[cfg_attr(not(feature = "fits"), allow(unused_macros))]
 macro_rules! strict_not_written {
     ($found:literal, $section:literal) => {
         concat!(
@@ -84,7 +84,7 @@ macro_rules! strict_refused {
 }
 
 /// The `detail` of a `NonConforming` finding under `Lenient`.
-#[cfg_attr(not(test), allow(unused_macros))]
+#[cfg_attr(not(feature = "fits"), allow(unused_macros))]
 macro_rules! lenient_written {
     ($found:literal, $section:literal) => {
         concat!(
@@ -564,7 +564,7 @@ impl Finding {
 
     /// A finding on the keyword at `position` of the list `image` selects (`None`: the
     /// document's). The keyword is held by reference count, removed or not.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(feature = "fits"), allow(dead_code))]
     fn on_keyword(
         image: Option<usize>,
         position: usize,
@@ -581,7 +581,6 @@ impl Finding {
 
     /// A finding on the property at `position` of the list `image` selects, held as
     /// [`on_keyword`](Self::on_keyword) holds a keyword.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn on_property(
         image: Option<usize>,
         position: usize,
@@ -972,8 +971,8 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
     let target = *format;
     // The rules on metadata (steps 4 and 5) read the conformance setting, and step 6c compares
     // the output with the limits.
-    let _rules: Conformance = *conformance;
-    let _reader: Limits = *limits;
+    let rules: Conformance = *conformance;
+    let reader: Limits = *limits;
     // The byte order and flip stage; the shuffle, split and compress stages; the digest; the
     // placement; the generated `Metadata` values; the FITS HDU sequence and cards.
     let order: ByteOrder = *byte_order;
@@ -997,24 +996,44 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
 
     let mut findings = Vec::new();
     let walked = step_1(target, document, &mut findings);
+    // Step 5.1 judges each image on its format alone, so its reports are made first: the FITS
+    // headers of steps 4a and 5.5 are laid out from them before any finding is listed.
+    let mut images = Vec::with_capacity(document.images().len());
+    let mut refusals = Vec::with_capacity(document.images().len());
+    for (i, image) in document.images().iter().enumerate() {
+        let (report, refusal) = if walked {
+            step_5_1(target, coding, i, image)
+        } else {
+            (ImageReport::described(target, coding, image), None)
+        };
+        images.push(report);
+        refusals.push(refusal);
+    }
+    let mut header = 0;
     if walked {
         step_2a(target, coding, digest, order, place, fits, &mut findings);
         step_2b(target, coding, digest, &mut findings);
         step_2c(target, coding, creator, HAS_CLOCK, &mut findings);
         step_4a(document, &mut findings);
+        match target {
+            Format::Fits => {
+                header = steps_fits(
+                    rules,
+                    reader,
+                    fits,
+                    document,
+                    &images,
+                    refusals,
+                    &mut findings,
+                );
+            }
+            Format::Xisf => findings.extend(refusals.into_iter().flatten()),
+        }
     }
-    let mut images = Vec::with_capacity(document.images().len());
-    for (i, image) in document.images().iter().enumerate() {
-        let report = if walked {
-            let (report, refusal) = step_5_1(target, coding, i, image);
-            findings.extend(refusal);
-            report
-        } else {
-            ImageReport::described(target, coding, image)
-        };
-        images.push(report);
+    let mut unit = Unit::new(target, document, &images, coding, digest, place, fits);
+    if target == Format::Fits {
+        unit.block_text = header;
     }
-    let unit = Unit::new(target, document, &images, coding, digest, place, fits);
     WritePlan {
         document: document.clone(),
         report: WriteReport {
@@ -1619,8 +1638,8 @@ struct Unit {
     compressed: bool,
     checksum: bool,
     location: BlockLocation,
-    /// `H` as far as the description's blocks make it, for a unit that is held: the text of
-    /// every inline and embedded block.
+    /// `H`: on XISF, as far as the description's blocks make it, the text of every inline and
+    /// embedded block; on FITS, the largest header, which the writer lays out whole.
     block_text: u64,
     /// The attached property blocks: their total length, the largest one, and the compression
     /// it is stored under.
@@ -1888,6 +1907,1722 @@ fn encoder_state(compression: Compression) -> u64 {
         (Codec::Zstd, 3..=8) => 64 << 20,
         (Codec::Zstd, 9..=16) => 192 << 20,
         (Codec::Zstd, _) => 256 << 20,
+    }
+}
+
+// ------------------------------------------------------------------ FITS: steps 4 to 6
+
+/// The ten `XISF:` properties a writer generates (§11.4, the table of § Writing XISF → The
+/// `Metadata` element). A copy of one in `Document::properties` describes another unit's header
+/// and encoder: on either target it is not written as stated and is a `Note`, not a loss.
+const GENERATED: [&str; 10] = [
+    "XISF:CreationTime",
+    "XISF:CreatorApplication",
+    "XISF:CreatorModule",
+    "XISF:CreatorOS",
+    "XISF:CompressionCodecs",
+    "XISF:CompressionLevel",
+    "XISF:ChecksumAlgorithms",
+    "XISF:BlockAlignmentSize",
+    "XISF:MaxInlineBlockSize",
+    "XISF:OutputHints",
+];
+
+/// Whether the FITS layout writes a primary HDU with no data: `Extensions` always, `Derived`
+/// when the document has keywords of its own, `PrimaryImage` never.
+fn dataless_primary(layout: FitsLayout, document: &Document) -> bool {
+    match layout {
+        FitsLayout::Derived => !document.keywords().is_empty(),
+        FitsLayout::PrimaryImage => false,
+        FitsLayout::Extensions => true,
+    }
+}
+
+/// Step 4a on a FITS target, after the left-out-list note: the one note of § Writing FITS →
+/// HDU layout that applies, then the `fits_checksum` note.
+fn step_4a_fits(document: &Document, fits: FitsUnit, findings: &mut Vec<Finding>) {
+    let keywords = !document.keywords().is_empty();
+    let several = document.images().len() > 1;
+    let layout = match fits.layout {
+        FitsLayout::PrimaryImage if keywords => Some((
+            Cause::TargetFormat,
+            "under `FitsLayout::PrimaryImage` the document keywords are written in the primary \
+             header, after the first image's own: a reread reports them as the first image's own \
+             keywords and behind every extension, the reading an XISF target gives them",
+        )),
+        FitsLayout::Derived | FitsLayout::PrimaryImage if several && !keywords => Some((
+            Cause::TargetFormat,
+            "the first image is the primary HDU of a file of several images: a reread reports its \
+             keywords again behind every extension, tagged `PrimaryHeader`",
+        )),
+        FitsLayout::Extensions if !keywords => Some((
+            Cause::WriterOwned,
+            "`FitsLayout::Extensions` writes a primary HDU with no data that the document does not \
+             state: a reread reports its mandatory cards behind every image",
+        )),
+        _ => None,
+    };
+    if let Some((cause, detail)) = layout {
+        findings.push(Finding::new(
+            None,
+            Item::Document,
+            Effect::Note,
+            cause,
+            detail,
+        ));
+    }
+    if fits.checksum {
+        findings.push(Finding::new(
+            None,
+            Item::Setting("fits_checksum"),
+            Effect::Note,
+            Cause::WriterOwned,
+            "every HDU is written with CHECKSUM and DATASUM cards, valid for the bytes written \
+             (FITS 4.0 §4.4.2.7), which the document does not hold",
+        ));
+    }
+}
+
+/// Steps 4b and 5.6 on a FITS target: FITS has no home for a property. Each is `NotWritten`,
+/// once, except a copy of a generated `XISF:` property in the document's list, which is a
+/// `Note`.
+fn fits_properties(image: Option<usize>, properties: &[Property], findings: &mut Vec<Finding>) {
+    for (at, property) in properties.iter().enumerate() {
+        findings.push(if image.is_none() && GENERATED.contains(&property.id()) {
+            Finding::on_property(
+                None,
+                at,
+                property,
+                Effect::Note,
+                Cause::WriterOwned,
+                "a copy of a property an XISF writer generates, which describes the source's \
+                 header and encoder; not written",
+            )
+        } else {
+            Finding::on_property(
+                image,
+                at,
+                property,
+                Effect::NotWritten,
+                Cause::TargetFormat,
+                "FITS has no form for a property; not written",
+            )
+        });
+    }
+}
+
+/// The range a FITS reread reports when the file states none: the reader's own default, for an
+/// integer stored format under `BSCALE = 1` and the `BZERO` that makes it unsigned.
+fn fits_reread_bounds(report: &ImageReport) -> Option<SampleRange> {
+    let (bscale, bzero) = match report.scaling {
+        Some(Scaling::Fits { bscale, bzero }) => (bscale, bzero),
+        _ => (1.0, 0.0),
+    };
+    let unsigned = match report.stored_format {
+        SampleFormat::U8 => 0.0,
+        SampleFormat::I16 | SampleFormat::I32 | SampleFormat::I64 => {
+            table_11_bzero(report.stored_format)?
+        }
+        _ => return None,
+    };
+    if bscale != 1.0 || bzero != unsigned {
+        return None;
+    }
+    SampleRange::unsigned_default(report.stored_format.bytes() * 8)
+}
+
+/// Step 5.2 on a FITS target, cases 2 and 3 of its first match: a source range the reader
+/// could not use with none stated since, then a stated range, which FITS 4.0 has no home for.
+fn step_5_2_fits(i: usize, image: &ImageSpec, report: &ImageReport) -> Option<Finding> {
+    let finding = |effect, cause, detail: &'static str| {
+        Some(Finding::new(
+            Some(i),
+            Item::Attribute("bounds"),
+            effect,
+            cause,
+            detail,
+        ))
+    };
+    match image.bounds {
+        None if image.unusable_source_bounds() => finding(
+            Effect::NotWritten,
+            Cause::ValueUnavailable,
+            "the source declared a range the reader could not use, and none is stated since; \
+             a reread reports the format's default, or none",
+        ),
+        None => None,
+        Some(range) => {
+            let default = fits_reread_bounds(report).is_some_and(|d| {
+                d.lo().to_bits() == range.lo().to_bits() && d.hi().to_bits() == range.hi().to_bits()
+            });
+            if default {
+                finding(
+                    Effect::Note,
+                    Cause::TargetFormat,
+                    "FITS 4.0 has no home for a range; the one stated is the default a reread \
+                     reports",
+                )
+            } else {
+                finding(
+                    Effect::NotWritten,
+                    Cause::TargetFormat,
+                    "FITS 4.0 has no home for a range; a reread reports the format's default, or \
+                     none",
+                )
+            }
+        }
+    }
+}
+
+/// The twenty values of a display function, by bit pattern.
+fn display_bits(function: &DisplayFunction) -> [u64; 20] {
+    let mut out = [0; 20];
+    let channels = [
+        &function.midtones,
+        &function.shadows,
+        &function.highlights,
+        &function.low_range,
+        &function.high_range,
+    ];
+    for (k, c) in channels.iter().enumerate() {
+        for (j, v) in [c.red_gray, c.green, c.blue, c.lightness]
+            .iter()
+            .enumerate()
+        {
+            out[4 * k + j] = v.to_bits();
+        }
+    }
+    out
+}
+
+/// Step 5.3 on a FITS target: each other attribute, in declaration order, with no FITS home. A
+/// value equal bit for bit to the XISF default is no finding; any other is `NotWritten`.
+fn step_5_3_fits(i: usize, image: &ImageSpec, findings: &mut Vec<Finding>) {
+    let mut lost = |name: &'static str, detail: &'static str| {
+        findings.push(Finding::new(
+            Some(i),
+            Item::Attribute(name),
+            Effect::NotWritten,
+            Cause::TargetFormat,
+            detail,
+        ));
+    };
+    match image.color_space {
+        Some(ColorSpace::Rgb | ColorSpace::CieLab) => lost(
+            "color_space",
+            "FITS 4.0 has no statement that axis 3 is colour; no card is invented to carry one",
+        ),
+        Some(ColorSpace::Gray) if image.channels() > 1 => lost(
+            "color_space",
+            "Gray on several channels designates the later ones as alpha, which FITS 4.0 has no \
+             statement of",
+        ),
+        _ => {}
+    }
+    if image.pixel_storage == Some(PixelStorage::Normal) {
+        lost(
+            "pixel_storage",
+            "FITS has one layout, the channels as planes; the samples are written in it",
+        );
+    }
+    if image.offset.is_some_and(|o| o.to_bits() != 0f64.to_bits()) {
+        lost("offset", "FITS 4.0 has no home for a pedestal");
+    }
+    if image
+        .orientation
+        .as_ref()
+        .is_some_and(|o| *o != Orientation::Identity)
+    {
+        lost(
+            "orientation",
+            "FITS 4.0 has no home for an orientation, and none is derived into a ROWORDER card",
+        );
+    }
+    if image.image_type.is_some() {
+        lost("image_type", "FITS 4.0 has no home for an image type");
+    }
+    if image.id.is_some() {
+        lost("id", "FITS 4.0 has no home for an image identifier");
+    }
+    if image.uuid.is_some() {
+        lost("uuid", "FITS 4.0 has no home for a UUID");
+    }
+    if image.cfa.is_some() {
+        lost("cfa", "FITS 4.0 has no home for a colour filter array");
+    }
+    if image.resolution.as_ref().is_some_and(|r| {
+        let default = Resolution::default();
+        r.horizontal.to_bits() != default.horizontal.to_bits()
+            || r.vertical.to_bits() != default.vertical.to_bits()
+            || r.unit != default.unit
+    }) {
+        lost("resolution", "FITS 4.0 has no home for a resolution");
+    }
+    if image
+        .display_function
+        .as_ref()
+        .is_some_and(|d| display_bits(d) != display_bits(&DisplayFunction::default()))
+    {
+        lost(
+            "display_function",
+            "FITS 4.0 has no home for a display function",
+        );
+    }
+}
+
+/// What laying out the FITS headers found: the findings on keywords, at the steps that list
+/// them, and the size of each header.
+#[derive(Debug, Default)]
+struct Headers {
+    /// Step 4a: the document keywords, in list order.
+    document: Vec<Finding>,
+    /// Step 5.5: each image's keywords, in list order.
+    images: Vec<Vec<Finding>>,
+    /// Each HDU, in file order.
+    hdus: Vec<HduSize>,
+}
+
+/// One header's size, as the reader will measure it.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(feature = "fits"), allow(dead_code))]
+struct HduSize {
+    /// The records, `END` included: the cards the reader counts.
+    records: u64,
+    /// The longest value the reader assembles from a `CONTINUE` chain here, as it measures it.
+    chain_bytes: u64,
+}
+
+/// The FITS steps after the first note of 4a, in station order: the rest of 4a, 4b, then 5.1
+/// to 5.6 per image, 6a and 6c (6b is XISF's). Returns the largest header's length, which the
+/// writer holds while it lays one out.
+fn steps_fits(
+    rules: Conformance,
+    reader: Limits,
+    fits: FitsUnit,
+    document: &Document,
+    reports: &[ImageReport],
+    refusals: Vec<Option<Finding>>,
+    findings: &mut Vec<Finding>,
+) -> u64 {
+    step_4a_fits(document, fits, findings);
+    let Headers {
+        document: keywords,
+        images,
+        hdus,
+    } = fits_headers(rules, fits, document, reports);
+    findings.extend(keywords);
+    fits_properties(None, document.properties(), findings);
+    let each = document
+        .images()
+        .iter()
+        .zip(reports)
+        .zip(refusals)
+        .zip(images);
+    for (i, (((image, report), refusal), keywords)) in each.enumerate() {
+        findings.extend(refusal);
+        findings.extend(step_5_2_fits(i, image, report));
+        step_5_3_fits(i, image, findings);
+        findings.extend(keywords);
+        fits_properties(Some(i), image.properties(), findings);
+    }
+    findings.extend(step_6a_fits(document, reports, &hdus));
+    let dataless = dataless_primary(fits.layout, document);
+    step_6c_fits(reader, document, reports, &hdus, dataless, findings);
+    hdus.iter()
+        .map(|h| header_bytes(h.records))
+        .max()
+        .unwrap_or(0)
+}
+
+/// A header of `records` records, padded to whole 2880-byte blocks. A length that does not
+/// compute is step 6a's to refuse; the figure saturates.
+fn header_bytes(records: u64) -> u64 {
+    records
+        .saturating_mul(RECORD_BYTES)
+        .div_ceil(FITS_BLOCK)
+        .saturating_mul(FITS_BLOCK)
+}
+
+/// Steps 4a and 5.5 on a FITS target: every header laid out, before any finding is listed.
+#[cfg(feature = "fits")]
+fn fits_headers(
+    rules: Conformance,
+    fits: FitsUnit,
+    document: &Document,
+    reports: &[ImageReport],
+) -> Headers {
+    fits_cards::headers(rules, fits, document, reports)
+}
+
+/// A build without the `fits` feature refuses a FITS target at step 1b, so no header is laid
+/// out.
+#[cfg(not(feature = "fits"))]
+fn fits_headers(
+    _rules: Conformance,
+    _fits: FitsUnit,
+    _document: &Document,
+    reports: &[ImageReport],
+) -> Headers {
+    Headers {
+        images: vec![Vec::new(); reports.len()],
+        ..Headers::default()
+    }
+}
+
+/// Step 6a on a FITS target: every size in checked `u64`, each header and data unit padded to
+/// its 2880-byte blocks, and the file's total. A size that does not compute refuses the plan.
+fn step_6a_fits(document: &Document, reports: &[ImageReport], hdus: &[HduSize]) -> Option<Finding> {
+    let pad = |bytes: u64| bytes.checked_next_multiple_of(FITS_BLOCK);
+    let headers = hdus
+        .iter()
+        .map(|h| h.records.checked_mul(RECORD_BYTES).and_then(pad));
+    let units = document
+        .images()
+        .iter()
+        .zip(reports)
+        .map(|(image, report)| {
+            (image.sample_count() as u64)
+                .checked_mul(u64::from(report.stored_format.bytes()))
+                .and_then(pad)
+        });
+    let total = headers
+        .chain(units)
+        .try_fold(0u64, |total, part| total.checked_add(part?));
+    total.is_none().then(|| {
+        Finding::refused(
+            None,
+            Item::Document,
+            Refusal::TargetFormat,
+            "the file's size, its headers and data units each padded to 2880 bytes, does not \
+             compute in 64 bits; expected a file whose size does",
+        )
+    })
+}
+
+/// One FITS header record.
+const RECORD_BYTES: u64 = 80;
+
+/// Step 6c on a FITS target: the output against the reader's limits, one `Note` per cap
+/// exceeded, each measured as the reader measures it.
+fn step_6c_fits(
+    limits: Limits,
+    document: &Document,
+    reports: &[ImageReport],
+    hdus: &[HduSize],
+    dataless: bool,
+    findings: &mut Vec<Finding>,
+) {
+    let mut note = |cap: &str, limit: u64, found: u64| {
+        findings.push(Finding::new(
+            None,
+            Item::Document,
+            Effect::Note,
+            Cause::ReaderLimits,
+            format!(
+                "`Limits::{cap}` is {limit}, and the output reaches {found}: a reader at these \
+                 limits refuses it; raise the limit on the reading side to read it"
+            ),
+        ));
+    };
+    let largest = |measure: &dyn Fn(&ImageSpec, &ImageReport) -> u64| {
+        document
+            .images()
+            .iter()
+            .zip(reports)
+            .map(|(image, report)| measure(image, report))
+            .max()
+            .unwrap_or(0)
+    };
+    let count = document.images().len() as u64;
+    if count > u64::from(limits.images_per_source) {
+        note("images_per_source", limits.images_per_source.into(), count);
+    }
+    let samples = largest(&|image, _| image.sample_count() as u64);
+    if samples > limits.total_samples {
+        note("total_samples", limits.total_samples, samples);
+    }
+    // What `read_samples` fills: the written format at its native width.
+    let decoded = largest(&|image, report| {
+        (image.sample_count() as u64).saturating_mul(u64::from(report.written_format.bytes()))
+    });
+    if decoded > limits.decoded_output_bytes {
+        note("decoded_output_bytes", limits.decoded_output_bytes, decoded);
+    }
+    // One staging row: a row of one plane at the stored width.
+    let row = largest(&|image, report| {
+        u64::from(image.width()) * u64::from(report.stored_format.bytes())
+    });
+    if row > limits.materialized_bytes {
+        note("materialized_bytes", limits.materialized_bytes, row);
+    }
+    let unit = largest(&|image, report| fits_data_unit(block_bytes(image, report.stored_format)));
+    if unit > limits.skipped_block_bytes {
+        note("skipped_block_bytes", limits.skipped_block_bytes, unit);
+    }
+    let cards = hdus.iter().map(|h| h.records).max().unwrap_or(0);
+    if cards > u64::from(limits.fits_header_cards) {
+        note("fits_header_cards", limits.fits_header_cards.into(), cards);
+    }
+    // The reader reads a header's first block whatever the cap, and refuses at the first block
+    // past it.
+    let header = hdus
+        .iter()
+        .map(|h| header_bytes(h.records))
+        .max()
+        .unwrap_or(0);
+    if header > FITS_BLOCK && header > limits.fits_header_bytes {
+        note("fits_header_bytes", limits.fits_header_bytes, header);
+    }
+    let traversed = u64::from(dataless);
+    if traversed > u64::from(limits.hdus_per_advance) {
+        note(
+            "hdus_per_advance",
+            limits.hdus_per_advance.into(),
+            traversed,
+        );
+    }
+    let chain = hdus.iter().map(|h| h.chain_bytes).max().unwrap_or(0);
+    if chain > limits.keyword_value_bytes {
+        note("keyword_value_bytes", limits.keyword_value_bytes, chain);
+    }
+}
+
+/// The keyword rules of a FITS target: the owned cards, the rule tiers of steps 4a and 5.5,
+/// and the layout of every header, through the one layout function `fits/encode.rs` holds.
+#[cfg(feature = "fits")]
+mod fits_cards {
+    use std::collections::HashSet;
+
+    use super::{
+        Cause, Conformance, Document, Effect, Finding, FitsLayout, FitsStringPadding, FitsUnit,
+        HduSize, Headers, ImageReport, Scaling, dataless_primary,
+    };
+    use crate::fits::encode::{COMMENTARY, Card, Layout, Name, Value, is_trimmed, lay_out, real};
+    use crate::keyword_text::{
+        Declared, Family, comment_text, declared_type, holds_hierarch, is_commentary_name, is_name,
+        is_standard, is_value, lex_integer, lex_logical, lex_number, never_written, quoted_content,
+        split_value_comment, zero_led,
+    };
+    use crate::metadata::{Keyword, ValueKind};
+
+    /// The two details of a rule `Conformance` moves: the `Strict` one and the `Lenient` one.
+    #[derive(Clone, Copy)]
+    struct Rule {
+        strict: &'static str,
+        lenient: &'static str,
+    }
+
+    macro_rules! rule {
+        ($found:literal, $section:literal) => {
+            Rule {
+                strict: strict_not_written!($found, $section),
+                lenient: lenient_written!($found, $section),
+            }
+        };
+    }
+
+    const ZERO_LED: Rule = rule!(
+        "a reserved indexed root with a zero or zero-led counter",
+        "FITS 4.0 §4.1.2.1, §8.2"
+    );
+    const BLOCKED: Rule = rule!("BLOCKED in an extension", "FITS 4.0 §7.1.2");
+    const GROUPS: Rule = rule!(
+        "GROUPS with a value other than the logical T, in an image HDU",
+        "FITS 4.0 §6"
+    );
+    const RANDOM_GROUPS: Rule = rule!("a random-groups keyword in an image HDU", "FITS 4.0 §6");
+    const TABLE: Rule = rule!(
+        "a keyword that defines the structure of a table, in an image HDU",
+        "FITS 4.0 §7.2, §7.3"
+    );
+    const TILE: Rule = rule!(
+        "a tile-compression keyword in an HDU that is not tile-compressed",
+        "FITS 4.0 §10"
+    );
+    const TIME: Rule = rule!(
+        "a time keyword that must not be used in images",
+        "FITS 4.0 §9.4.1, §9.4.2"
+    );
+    const BLANK_FLOAT: Rule = rule!(
+        "BLANK beside floating-point samples",
+        "FITS 4.0 §4.4.2.5, §5.3"
+    );
+    const TYPE: Rule = rule!(
+        "a reserved keyword whose kind or text is not of the type its definition gives",
+        "FITS 4.0 §4.4.2, §7.1.2"
+    );
+    const NAME_FIELD: Rule = rule!(
+        "a name outside the keyword alphabet that no HIERARCH record gives back, in the name \
+         field",
+        "FITS 4.0 §4.1.2.1"
+    );
+    const NOT_A_VALUE: Rule = rule!(
+        "a non-string value that is not a FITS value",
+        "FITS 4.0 §4.2"
+    );
+    const COMMENT_CHARSET: Rule = rule!(
+        "a byte outside 0x20 to 0x7E in the comment",
+        "FITS 4.0 §3.2, §4.1.2.3"
+    );
+    const COMMENTARY_CHARSET: Rule = rule!(
+        "a byte outside 0x20 to 0x7E in commentary text",
+        "FITS 4.0 §3.2, §4.1.2.3"
+    );
+    const CHAIN: Rule = rule!(
+        "a string under a keyword the standard defines that needs a CONTINUE chain",
+        "FITS 4.0 §4.2.1.2"
+    );
+    const CHAIN_COMMENT: Rule = rule!(
+        "the comment of a string under a keyword the standard defines, which only a CONTINUE \
+         chain carries",
+        "FITS 4.0 §4.2.1.2"
+    );
+    const HIERARCH_CHAIN: Rule = rule!(
+        "a string too long for its one HIERARCH record",
+        "FITS 4.0 §4.2.1.2"
+    );
+    const ORPHAN: Rule = rule!(
+        "a CONTINUE record that continues nothing",
+        "FITS 4.0 §4.2.1.2"
+    );
+    const INHERIT_STRICT: &str = strict_not_written!(
+        "INHERIT = T, by which an extension takes the primary's BSCALE, BZERO and ROWORDER under \
+         a convention outside the standard",
+        "FITS 4.0 §4.4.2.6, Appendix K"
+    );
+
+    // Tier 1: what the writer owns.
+    const OWNED_ONCE: &str = "a copy of a keyword the writer owns that agrees with the HDU; the \
+         output states the fact once, in the card of that name or in none where an absent card \
+         means it, so this copy is not written";
+    const OWNED_RESPELLED: &str = "a copy of a keyword the writer owns that agrees with the HDU, \
+         spelled other than as the fixed-format FITS value the card takes; written in the \
+         writer's spelling, with its comment";
+    const OWNED_ALTERED: &str = "a copy of a keyword the writer owns that disagrees with the HDU \
+         as described; the card of that name states the HDU's own value, and this copy is not \
+         written";
+    const OWNED_LOST: &str = "a copy of a keyword the writer owns that disagrees with the HDU as \
+         described, which has no card of that name; not written";
+    const SUMS: &str = "CHECKSUM and DATASUM describe the source's bytes, which the output does \
+         not have; not written (the writer's own cards are `WriteOptions::fits_checksum`'s)";
+    const END: &str = "END ends the header, so a keyword of that name is not written";
+    const CONTINUE: &str = "a valued CONTINUE would append to the string before it; not written";
+    const GUEST_AGREES: &str = "a document keyword under a name the writer owns states a fact \
+         about a data-less primary HDU, which `FitsLayout::PrimaryImage` does not write; it \
+         agreed with one, and is not written";
+    const GUEST_DISAGREES: &str = "a document keyword under a name the writer owns states a fact \
+         about a data-less primary HDU, which `FitsLayout::PrimaryImage` does not write; it \
+         disagreed with one, and is not written";
+    const INHERIT_PRIMARY: &str = "INHERIT = T in a primary header, where it gates nothing \
+         (FITS 4.0 §4.4.2.6): not written, and a reread applies nothing through it";
+    const INHERIT_UNASKED: &str = "INHERIT = T after a first INHERIT keyword that is not the \
+         logical T, which is the copy a reader consults; not written";
+    const INHERIT_BSCALE: &str = "INHERIT = T behind the first image, whose BSCALE card would \
+         reach this extension through it and state another number than this image's pair; not \
+         written, so a reread does not apply the primary's ROWORDER to the extension, and the \
+         extension writes the pair `Header::scaling()` reported";
+    const INHERIT_BZERO: &str = "INHERIT = T behind the first image, whose BZERO card would \
+         reach this extension through it and state another number than this image's pair; not \
+         written, so a reread does not apply the primary's ROWORDER to the extension, and the \
+         extension writes the pair `Header::scaling()` reported";
+    const INHERIT_ROWORDER: &str = "INHERIT = T behind the first image, whose ROWORDER card \
+         would reach this extension through it, which writes none of its own; not written, so a \
+         reread does not apply the primary's ROWORDER to the extension, and the extension writes \
+         the pair `Header::scaling()` reported";
+
+    // Tier 2: no form the reader reads back.
+    const NAME_CHARSET: &str = "a byte outside 0x20 to 0x7E in the name, for which the reader \
+         refuses the whole header; not written";
+    const VALUE_CHARSET: &str = "a byte outside 0x20 to 0x7E in the value, for which the reader \
+         refuses the whole header; not written";
+    const GROUPS_T: &str = "GROUPS = T makes the data unit random groups (FITS 4.0 §6), and the \
+         reader declines such an image; not written";
+    const BLANK_UNREAD: &str = "a BLANK that is not an integer the reader lexes, for which it \
+         declines the image (FITS 4.0 §4.4.2.5); not written";
+    const NO_NAME_FORM: &str = "a name outside FITS 4.0 §4.1.2.1 that no HIERARCH record gives \
+         back and that the name field does not hold (at most eight characters, non-blank at both \
+         ends, not END or CONTINUE); not written";
+    const HIERARCH_EQUALS: &str = "commentary named HIERARCH with `=` after a character other \
+         than the space, which the reader folds into a keyword of another name or refuses; not \
+         written";
+    const COMMENTARY_LONG: &str = "commentary over 72 bytes under a name other than COMMENT, \
+         HISTORY or blank, where a later record could open with `= `; not written";
+    const COMMENTARY_INDICATOR: &str = "commentary opening with `= ` under a name that is not \
+         commentary by name, which makes the record a valued card; not written";
+    const ORPHAN_CONTINUES: &str = "a CONTINUE commentary record opening with a quoted string, \
+         directly after a string the reader leaves open with `&`, which it would continue; not \
+         written";
+    const NO_RECORD: &str = "a value no record holds: a non-string value over 70 bytes, or a \
+         string no record or chain of this name holds; not written";
+    const SPLIT_CUTS: &str = "a non-string value the reader's split would cut at a slash or read \
+         as a string; not written";
+
+    // Tier 4: a comment with no form.
+    const COMMENT_NO_ROOM: &str =
+        "a comment no record holds beside its value; the keyword is written without it";
+    const COMMENT_SPLIT: &str = "a comment beside which the reader's split of the record reads \
+         another value; the keyword is written without it";
+
+    // Tier 6: written, and a reread differs.
+    const STRING_BLANKS: &str = "a string ending in a blank the reader trims; written as given, \
+         and a reread reports it without";
+    const VALUE_BLANKS: &str = "a non-string value with a blank the reader trims at either end; \
+         written as given, and a reread reports it without";
+    const COMMENTARY_BLANKS: &str = "commentary ending in a blank the reader trims; written as \
+         given, and a reread reports it without";
+    const COMMENT_BLANKS: &str = "a comment with a blank the reader trims at either end; written \
+         as given, and a reread reports it without";
+    const BLANK_RECORD: &str = "a blank record, which a reread does not report; written as given";
+    const SPLIT: &str = "commentary over 72 bytes, split across records of the same name: it \
+         rereads as several keywords, whose texts concatenate to the text";
+    const SPLIT_LOST: &str = "commentary over 72 bytes, split across records of the same name: \
+         it rereads as several keywords, and concatenating them does not give the text back, \
+         since the reader trims blanks no cut could avoid";
+    const VALUED_COMMENTARY: &str = "a value under COMMENT, HISTORY or the blank name, written \
+         in the valued layout, which a reread reports as commentary opening with `= `";
+    const COMMENTARY_KIND: &str = "a keyword of a commentary name with an empty value, written as \
+         a commentary record of its comment, which a reread reports as commentary";
+
+    // Tier 7: written, and a reread is equal.
+    const CHAINED: &str =
+        "a string written as a CONTINUE chain (FITS 4.0 §4.2.1.2); it rereads as stated";
+    const HIERARCH: &str = "a name outside FITS 4.0 §4.1.2.1, written in the HIERARCH form, a \
+         convention outside the standard that its grammar reads as commentary; it rereads as \
+         stated";
+
+    /// The keyword a finding is on: its list, its index there, and the keyword.
+    #[derive(Clone, Copy)]
+    struct On<'a> {
+        scope: Option<usize>,
+        at: usize,
+        keyword: &'a Keyword,
+    }
+
+    impl On<'_> {
+        fn finding(&self, effect: Effect, cause: Cause, detail: &'static str) -> Finding {
+            Finding::on_keyword(self.scope, self.at, self.keyword, effect, cause, detail)
+        }
+
+        /// An item's findings: its one difference finding, then, under `Lenient`, its one
+        /// `NonConforming` finding.
+        fn outcome(
+            &self,
+            difference: Option<(Effect, Cause, &'static str)>,
+            nonconforming: Option<&'static str>,
+        ) -> Vec<Finding> {
+            let mut out: Vec<Finding> = difference
+                .map(|(effect, cause, detail)| self.finding(effect, cause, detail))
+                .into_iter()
+                .collect();
+            out.extend(
+                nonconforming
+                    .map(|detail| self.finding(Effect::NonConforming, Cause::Conformance, detail)),
+            );
+            out
+        }
+
+        fn lost(&self, cause: Cause, detail: &'static str) -> Vec<Finding> {
+            self.outcome(Some((Effect::NotWritten, cause, detail)), None)
+        }
+    }
+
+    /// What judging one keyword decided for its header.
+    #[derive(Default)]
+    struct Judged {
+        findings: Vec<Finding>,
+        /// The records written at the keyword's place in the list.
+        records: u64,
+        /// The assembled value the reader measures, for a chain.
+        chain_bytes: u64,
+        /// Whether the last record leaves a string the reader continues with a `CONTINUE`.
+        open: bool,
+    }
+
+    impl Judged {
+        fn lost(findings: Vec<Finding>) -> Judged {
+            Judged {
+                findings,
+                ..Judged::default()
+            }
+        }
+    }
+
+    /// Every byte in 0x20 to 0x7E.
+    fn printable(text: &str) -> bool {
+        text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    }
+
+    /// The name-field fallback of `Lenient`: the reader checks the name field for 0x20 to 0x7E,
+    /// trims it and reports it verbatim.
+    fn name_field_holds(name: &str) -> bool {
+        (1..=8).contains(&name.len())
+            && !name.starts_with(' ')
+            && !name.ends_with(' ')
+            && !matches!(name, "END" | "CONTINUE")
+    }
+
+    /// The facts of one HDU that its owned keywords state.
+    struct Hdu {
+        primary: bool,
+        dataless: bool,
+        /// `NAXIS1` … `NAXISn`.
+        axes: Vec<u64>,
+        bitpix: i64,
+        pair: (f64, f64),
+        /// The file has more than one HDU.
+        several: bool,
+    }
+
+    /// A keyword the writer owns on a FITS target, by exact name.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Owned {
+        Simple,
+        Xtension,
+        Bitpix,
+        Naxis,
+        NaxisN(u16),
+        Pcount,
+        Gcount,
+        Extend,
+        Bscale,
+        Bzero,
+        Inherit,
+        Sum,
+        End,
+        Continue,
+    }
+
+    /// The BITPIX values of FITS 4.0 Table 8.
+    const TABLE_8: [i64; 6] = [8, 16, 32, 64, -32, -64];
+
+    fn owned(keyword: &Keyword) -> Option<Owned> {
+        Some(match keyword.name() {
+            "SIMPLE" => Owned::Simple,
+            "XTENSION" => Owned::Xtension,
+            "BITPIX" => Owned::Bitpix,
+            "NAXIS" => Owned::Naxis,
+            "PCOUNT" => Owned::Pcount,
+            "GCOUNT" => Owned::Gcount,
+            "EXTEND" => Owned::Extend,
+            "BSCALE" => Owned::Bscale,
+            "BZERO" => Owned::Bzero,
+            "INHERIT" => Owned::Inherit,
+            "CHECKSUM" | "DATASUM" => Owned::Sum,
+            "END" => Owned::End,
+            "CONTINUE" if keyword.value_kind() != ValueKind::Commentary => Owned::Continue,
+            name => {
+                // `NAXISn` by exact name: a positive counter of up to three digits, no leading
+                // zero. `NAXIS01` and `NAXIS0` are not `NAXISn`.
+                let digits = name.strip_prefix("NAXIS")?;
+                let counter = (1..=3).contains(&digits.len())
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && !digits.starts_with('0');
+                return counter
+                    .then(|| digits.parse().ok().map(Owned::NaxisN))
+                    .flatten();
+            }
+        })
+    }
+
+    /// The copy's value as the reader lexes a structural card: never a string.
+    fn lexed(keyword: &Keyword) -> Option<&str> {
+        (keyword.value_kind() != ValueKind::CharacterString).then(|| keyword.value().trim_ascii())
+    }
+
+    /// Whether `INHERIT` is the logical `T`, the reader's test.
+    fn inherit_t(keyword: &Keyword) -> bool {
+        lexed(keyword).and_then(lex_logical) == Some(true)
+    }
+
+    impl Hdu {
+        fn mandatory(owned: Owned) -> bool {
+            matches!(
+                owned,
+                Owned::Simple
+                    | Owned::Xtension
+                    | Owned::Bitpix
+                    | Owned::Naxis
+                    | Owned::NaxisN(_)
+                    | Owned::Pcount
+                    | Owned::Gcount
+            )
+        }
+
+        fn may_appear(&self, owned: Owned, carried: bool) -> bool {
+            match owned {
+                Owned::Simple | Owned::Extend => self.primary,
+                Owned::Xtension | Owned::Pcount | Owned::Gcount => !self.primary,
+                Owned::Bitpix | Owned::Naxis | Owned::Bscale | Owned::Bzero => true,
+                Owned::NaxisN(n) => usize::from(n) <= self.axes.len(),
+                Owned::Inherit => carried,
+                Owned::Sum | Owned::End | Owned::Continue => false,
+            }
+        }
+
+        /// Whether the writer formats a card of this name when no copy agrees.
+        fn writer_formats(&self, owned: Owned) -> bool {
+            match owned {
+                Owned::Extend => self.primary && self.several,
+                Owned::Bscale | Owned::Bzero => self.pair != (1.0, 0.0),
+                Owned::Inherit | Owned::Sum | Owned::End | Owned::Continue => false,
+                other => Hdu::mandatory(other) && self.may_appear(other, false),
+            }
+        }
+
+        /// Whether a copy agrees: a value of the type §4.4 gives the keyword, equal to the fact.
+        fn agrees(&self, owned: Owned, keyword: &Keyword, inherit: bool) -> bool {
+            if owned == Owned::Xtension {
+                return keyword.value_kind() == ValueKind::CharacterString
+                    && keyword.value().trim_ascii_end() == "IMAGE";
+            }
+            let Some(text) = lexed(keyword) else {
+                return false;
+            };
+            let integer = lex_integer(text);
+            let fact = |n: u64| integer.is_some_and(|v| u64::try_from(v) == Ok(n));
+            match owned {
+                Owned::Simple => lex_logical(text) == Some(true),
+                Owned::Bitpix if self.dataless => integer.is_some_and(|v| TABLE_8.contains(&v)),
+                Owned::Bitpix => integer == Some(self.bitpix),
+                Owned::Naxis => fact(self.axes.len() as u64),
+                Owned::NaxisN(n) => fact(self.axes.get(usize::from(n) - 1).copied().unwrap_or(1)),
+                Owned::Pcount => fact(0),
+                Owned::Gcount => fact(1),
+                Owned::Extend if self.several => lex_logical(text) == Some(true),
+                Owned::Extend => lex_logical(text).is_some(),
+                Owned::Bscale => lex_number(text) == Some(self.pair.0),
+                Owned::Bzero => lex_number(text) == Some(self.pair.1),
+                Owned::Inherit => lex_logical(text) == Some(inherit),
+                Owned::Xtension | Owned::Sum | Owned::End | Owned::Continue => false,
+            }
+        }
+
+        /// The writer's spelling of the value an agreeing copy states.
+        fn rendering(&self, owned: Owned, keyword: &Keyword) -> String {
+            let text = keyword.value().trim_ascii();
+            match owned {
+                Owned::Bscale => real(self.pair.0),
+                Owned::Bzero => real(self.pair.1),
+                Owned::Extend | Owned::Simple | Owned::Inherit => {
+                    if lex_logical(text) == Some(false) {
+                        "F"
+                    } else {
+                        "T"
+                    }
+                    .to_owned()
+                }
+                _ => lex_integer(text).map(|v| v.to_string()).unwrap_or_default(),
+            }
+        }
+    }
+
+    /// The INHERIT decision for one HDU.
+    #[derive(Clone, Copy)]
+    enum Carry {
+        /// The image's first copy is the card.
+        Yes,
+        /// `Lenient` carries it; this plan is `Strict`.
+        Strict,
+        /// Not carried, for the reason the detail gives.
+        No(&'static str),
+    }
+
+    /// What the first image's header puts where an extension's `INHERIT` reaches it.
+    #[derive(Clone, Copy)]
+    struct Reached {
+        bscale: Option<f64>,
+        bzero: Option<f64>,
+        roworder: bool,
+    }
+
+    /// Where an image's HDU stands, for its `INHERIT`.
+    #[derive(Clone, Copy)]
+    enum Behind {
+        /// The image is the primary HDU.
+        Nothing,
+        /// An extension behind a data-less primary.
+        Dataless,
+        /// An extension behind the first image.
+        Image(Reached),
+    }
+
+    /// One header as laid out: what the plan reads of it after its keywords are judged.
+    struct Laid {
+        size: HduSize,
+        bscale_card: bool,
+        bzero_card: bool,
+        roworder: bool,
+    }
+
+    /// Every header of the file, laid out in file order.
+    pub(super) fn headers(
+        rules: Conformance,
+        fits: FitsUnit,
+        document: &Document,
+        reports: &[ImageReport],
+    ) -> Headers {
+        let pad = fits.string_padding == FitsStringPadding::Eight;
+        let lenient = rules == Conformance::Lenient;
+        let dataless = dataless_primary(fits.layout, document);
+        let several = document.images().len() + usize::from(dataless) > 1;
+        let doc = document.keywords();
+        let mut out = Headers {
+            images: vec![Vec::new(); document.images().len()],
+            ..Headers::default()
+        };
+        let mut reached = Behind::Nothing;
+        if dataless {
+            let bitpix = doc
+                .iter()
+                .filter(|k| k.name() == "BITPIX")
+                .filter_map(|k| lexed(k).and_then(lex_integer))
+                .find(|v| TABLE_8.contains(v))
+                .unwrap_or(8);
+            let hdu = Hdu {
+                primary: true,
+                dataless: true,
+                axes: Vec::new(),
+                bitpix,
+                pair: (1.0, 0.0),
+                several,
+            };
+            let (laid, own, _) =
+                header(&hdu, lenient, pad, fits.checksum, (None, doc), &[], |_| {
+                    Carry::No(INHERIT_PRIMARY)
+                });
+            out.document = own;
+            out.hdus.push(laid.size);
+            reached = Behind::Dataless;
+        }
+        let guests = if fits.layout == FitsLayout::PrimaryImage {
+            doc
+        } else {
+            &[]
+        };
+        for (i, (image, report)) in document.images().iter().zip(reports).enumerate() {
+            let primary = i == 0 && !dataless;
+            let mut axes = vec![u64::from(image.width()), u64::from(image.height())];
+            if image.channels() > 1 {
+                axes.push(u64::from(image.channels()));
+            }
+            let pair = match report.scaling {
+                Some(Scaling::Fits { bscale, bzero }) => (bscale, bzero),
+                _ => (1.0, 0.0),
+            };
+            let hdu = Hdu {
+                primary,
+                dataless: false,
+                axes,
+                bitpix: bitpix(report),
+                pair,
+                several,
+            };
+            let behind = reached;
+            let asks = image
+                .keywords()
+                .iter()
+                .find(|k| k.name() == "INHERIT")
+                .is_some_and(inherit_t);
+            let decide = |laid: &Laid| -> Carry {
+                let yes = if lenient { Carry::Yes } else { Carry::Strict };
+                match behind {
+                    Behind::Nothing => Carry::No(INHERIT_PRIMARY),
+                    _ if !asks => Carry::No(INHERIT_UNASKED),
+                    Behind::Dataless => yes,
+                    Behind::Image(first) => {
+                        let holds = |card: bool, primary: Option<f64>, own: f64| {
+                            card || primary.is_none_or(|v| v == own)
+                        };
+                        if !holds(laid.bscale_card, first.bscale, pair.0) {
+                            Carry::No(INHERIT_BSCALE)
+                        } else if !holds(laid.bzero_card, first.bzero, pair.1) {
+                            Carry::No(INHERIT_BZERO)
+                        } else if !laid.roworder && first.roworder {
+                            Carry::No(INHERIT_ROWORDER)
+                        } else {
+                            yes
+                        }
+                    }
+                }
+            };
+            let (laid, own, guest) = header(
+                &hdu,
+                lenient,
+                pad,
+                fits.checksum,
+                (Some(i), image.keywords()),
+                if primary { guests } else { &[] },
+                decide,
+            );
+            out.images[i] = own;
+            if primary {
+                out.document = guest;
+                reached = Behind::Image(Reached {
+                    bscale: laid.bscale_card.then_some(pair.0),
+                    bzero: laid.bzero_card.then_some(pair.1),
+                    roworder: laid.roworder,
+                });
+            }
+            out.hdus.push(laid.size);
+        }
+        out
+    }
+
+    /// The BITPIX of an image's stored format.
+    fn bitpix(report: &ImageReport) -> i64 {
+        use crate::samples::SampleFormat::{F32, F64, I16, I32, I64, U8, U16, U32, U64};
+        match report.stored_format {
+            U8 => 8,
+            I16 | U16 => 16,
+            I32 | U32 => 32,
+            I64 | U64 => 64,
+            F32 => -32,
+            F64 => -64,
+        }
+    }
+
+    /// One header: its own keywords, then the document keywords `PrimaryImage` puts after them
+    /// (`guests`), each judged in list order, with the cards the writer adds counted around
+    /// them. `decide` answers for `INHERIT` once the rest of the header is laid out.
+    fn header(
+        hdu: &Hdu,
+        lenient: bool,
+        pad: bool,
+        checksum: bool,
+        (scope, own): (Option<usize>, &[Keyword]),
+        guests: &[Keyword],
+        decide: impl FnOnce(&Laid) -> Carry,
+    ) -> (Laid, Vec<Finding>, Vec<Finding>) {
+        // The card of each owned name: the first agreeing copy that may appear here.
+        let mut cards: HashSet<Owned> = HashSet::new();
+        let mut card_at = vec![false; own.len()];
+        for (at, keyword) in own.iter().enumerate() {
+            let Some(o) = owned(keyword) else { continue };
+            if o != Owned::Inherit
+                && hdu.may_appear(o, false)
+                && hdu.agrees(o, keyword, false)
+                && cards.insert(o)
+            {
+                card_at[at] = true;
+            }
+        }
+        let mandatory = 3 + hdu.axes.len() as u64 + if hdu.primary { 0 } else { 2 };
+        let mut records = mandatory;
+        let mut chain_bytes = 0;
+        let mut open = false;
+        let mut roworder = false;
+        let mut judged: Vec<Option<Vec<Finding>>> = Vec::with_capacity(own.len());
+        for (at, keyword) in own.iter().enumerate() {
+            let on = On { scope, at, keyword };
+            match owned(keyword) {
+                Some(Owned::Inherit) => judged.push(None),
+                Some(o) => {
+                    let has_card = cards.contains(&o) || hdu.writer_formats(o);
+                    let findings = if card_at[at] {
+                        if !Hdu::mandatory(o) {
+                            // `EXTEND`, `BSCALE` and `BZERO` stay where the list has them.
+                            records += 1;
+                            open = false;
+                        }
+                        owned_card(on, o, hdu, lenient, pad)
+                    } else {
+                        owned_copy(on, o, hdu.agrees(o, keyword, false), has_card)
+                    };
+                    judged.push(Some(findings));
+                }
+                None => {
+                    let verdict = judge(on, hdu, lenient, pad, open);
+                    if verdict.records > 0 {
+                        records += verdict.records;
+                        open = verdict.open;
+                        roworder |= keyword.name() == "ROWORDER";
+                    }
+                    chain_bytes = chain_bytes.max(verdict.chain_bytes);
+                    judged.push(Some(verdict.findings));
+                }
+            }
+        }
+        // A data-less primary's facts, for the owned copies among `PrimaryImage`'s guests.
+        let dataless = Hdu {
+            primary: true,
+            dataless: true,
+            axes: Vec::new(),
+            bitpix: 8,
+            pair: (1.0, 0.0),
+            several: hdu.several,
+        };
+        let mut guest_findings = Vec::new();
+        for (at, keyword) in guests.iter().enumerate() {
+            let on = On {
+                scope: None,
+                at,
+                keyword,
+            };
+            match owned(keyword) {
+                Some(Owned::Sum) => {
+                    guest_findings.push(on.finding(Effect::Note, Cause::WriterOwned, SUMS))
+                }
+                Some(o @ (Owned::End | Owned::Continue)) => {
+                    guest_findings.extend(owned_copy(on, o, false, false))
+                }
+                Some(o) if dataless.agrees(o, keyword, false) => {
+                    guest_findings.push(on.finding(Effect::Note, Cause::WriterOwned, GUEST_AGREES))
+                }
+                Some(_) => guest_findings.push(on.finding(
+                    Effect::NotWritten,
+                    Cause::WriterOwned,
+                    GUEST_DISAGREES,
+                )),
+                None => {
+                    let verdict = judge(on, hdu, lenient, pad, open);
+                    if verdict.records > 0 {
+                        records += verdict.records;
+                        open = verdict.open;
+                        // The primary's header holds the guests: a `ROWORDER` among them
+                        // reaches an extension as the first image's own would.
+                        roworder |= keyword.name() == "ROWORDER";
+                    }
+                    chain_bytes = chain_bytes.max(verdict.chain_bytes);
+                    guest_findings.extend(verdict.findings);
+                }
+            }
+        }
+        // Header step 2: the cards the writer formats because no copy agrees.
+        for o in [Owned::Extend, Owned::Bscale, Owned::Bzero] {
+            if hdu.writer_formats(o) && !cards.contains(&o) {
+                records += 1;
+            }
+        }
+        let bscale_card = cards.contains(&Owned::Bscale) || hdu.writer_formats(Owned::Bscale);
+        let bzero_card = cards.contains(&Owned::Bzero) || hdu.writer_formats(Owned::Bzero);
+        let mut laid = Laid {
+            size: HduSize {
+                records,
+                chain_bytes,
+            },
+            bscale_card,
+            bzero_card,
+            roworder,
+        };
+        let carry = decide(&laid);
+        let mut first = true;
+        for (at, keyword) in own.iter().enumerate() {
+            if owned(keyword) != Some(Owned::Inherit) {
+                continue;
+            }
+            let on = On { scope, at, keyword };
+            judged[at] = Some(match carry {
+                Carry::Yes if first => {
+                    // Directly after the mandatory cards.
+                    laid.size.records += 1;
+                    owned_card(on, Owned::Inherit, hdu, lenient, pad)
+                }
+                Carry::Yes => owned_copy(on, Owned::Inherit, inherit_t(keyword), true),
+                Carry::Strict if inherit_t(keyword) => on.lost(Cause::Conformance, INHERIT_STRICT),
+                Carry::No(reason) if inherit_t(keyword) => on.lost(Cause::WriterOwned, reason),
+                Carry::Strict | Carry::No(_) => owned_copy(
+                    on,
+                    Owned::Inherit,
+                    hdu.agrees(Owned::Inherit, keyword, false),
+                    false,
+                ),
+            });
+            first = false;
+        }
+        laid.size.records += if checksum { 2 } else { 0 } + 1;
+        let own_findings = judged.into_iter().flatten().flatten().collect();
+        (laid, own_findings, guest_findings)
+    }
+
+    /// A copy of an owned name that is not the card, by the per-copy table.
+    fn owned_copy(on: On<'_>, owned: Owned, agrees: bool, has_card: bool) -> Vec<Finding> {
+        let (effect, detail) = match owned {
+            Owned::Sum => (Effect::Note, SUMS),
+            Owned::End => (Effect::NotWritten, END),
+            Owned::Continue => (Effect::NotWritten, CONTINUE),
+            _ if agrees => (Effect::Note, OWNED_ONCE),
+            _ if has_card => (Effect::Altered, OWNED_ALTERED),
+            _ => (Effect::NotWritten, OWNED_LOST),
+        };
+        vec![on.finding(effect, Cause::WriterOwned, detail)]
+    }
+
+    /// The first agreeing copy, which is the card: its value as given, or in the writer's
+    /// spelling where the copy's is not the fixed-format value the card takes; its comment
+    /// judged as any comment is.
+    fn owned_card(on: On<'_>, owned: Owned, hdu: &Hdu, lenient: bool, pad: bool) -> Vec<Finding> {
+        let keyword = on.keyword;
+        let mandatory = Hdu::mandatory(owned);
+        let given = keyword.value();
+        let respelled = if owned == Owned::Xtension {
+            given != "IMAGE"
+        } else {
+            (mandatory && given.len() > 20) || given.len() > 70 || !is_value(given)
+        };
+        let rendering = if respelled {
+            hdu.rendering(owned, keyword)
+        } else {
+            given.to_owned()
+        };
+        let value = if owned == Owned::Xtension {
+            Value::String("IMAGE")
+        } else {
+            Value::Bare(&rendering)
+        };
+        let (comment, nonconforming) = judge_comment(
+            keyword.comment(),
+            Card {
+                name: Name::Field(keyword.name()),
+                value,
+                comment: None,
+                mandatory,
+                pad,
+                spans: false,
+            },
+            lenient,
+        );
+        let difference =
+            comment.or(respelled.then_some((Effect::Note, Cause::WriterOwned, OWNED_RESPELLED)));
+        on.outcome(difference, nonconforming)
+    }
+
+    /// The comment of a single-record card at tiers 4, 5 and 6: whether a record holds it,
+    /// whether it conforms, and whether the reader trims it.
+    fn judge_comment(
+        comment: Option<&str>,
+        card: Card<'_>,
+        lenient: bool,
+    ) -> (Option<(Effect, Cause, &'static str)>, Option<&'static str>) {
+        let Some(comment) = comment else {
+            return (None, None);
+        };
+        let held = lay_out(&Card {
+            comment: Some(comment),
+            ..card
+        })
+        .is_ok_and(|l| l.comment);
+        if !held {
+            return (
+                Some((Effect::NotWritten, Cause::TargetFormat, COMMENT_NO_ROOM)),
+                None,
+            );
+        }
+        let mut nonconforming = None;
+        if !printable(comment) {
+            if !lenient {
+                return (
+                    Some((
+                        Effect::NotWritten,
+                        Cause::Conformance,
+                        COMMENT_CHARSET.strict,
+                    )),
+                    None,
+                );
+            }
+            nonconforming = Some(COMMENT_CHARSET.lenient);
+        }
+        let difference = (comment != comment.trim()).then_some((
+            Effect::Altered,
+            Cause::TargetFormat,
+            COMMENT_BLANKS,
+        ));
+        (difference, nonconforming)
+    }
+
+    /// The reader's split of a laid-out record gives back `value` and, when one was laid
+    /// out, `comment`: a `Lenient` bare value must survive it whole (§ Hardening).
+    fn survives_split(layout: &Layout, value: &str, comment: Option<&str>) -> bool {
+        let Some(first) = layout.records.first() else {
+            return false;
+        };
+        let body = first.get(layout.value_at..).unwrap_or_default();
+        let (value_part, comment_part) = split_value_comment(body);
+        let as_value = value_part.trim_ascii_start().first() != Some(&b'\'')
+            && value_part.trim_ascii() == value.trim_ascii().as_bytes();
+        let as_comment = match comment.filter(|_| layout.comment) {
+            Some(comment) => comment_text(comment_part).as_deref() == Some(comment.trim()),
+            None => comment_part.is_none(),
+        };
+        as_value && as_comment
+    }
+
+    /// What the reader assembles from a string laid out in `layout`: the largest value it
+    /// measures against `keyword_value_bytes` on the way, and whether the value leaves the chain
+    /// open for a `CONTINUE` after it (`continuable`). Each piece's trailing blanks are trimmed
+    /// on reread, and only the last piece can have any.
+    fn reread(layout: &Layout, value: &str) -> (u64, bool) {
+        let (length, before, open) = if layout.comment_record {
+            (value.len(), value.len(), value.ends_with('&'))
+        } else {
+            let tail = layout.tail.min(value.len());
+            let head = value.get(..tail).unwrap_or_default();
+            let last = value.get(tail..).unwrap_or_default().trim_ascii_end();
+            let open = if last.is_empty() {
+                head.ends_with('&')
+            } else {
+                last.ends_with('&')
+            };
+            (tail + last.len(), tail, open)
+        };
+        // The reader measures a value only as a continuation arrives; with a record between the
+        // first and the last, it has held every piece but the last with its `&`.
+        let measured = match layout.records.len() {
+            0 | 1 => 0,
+            2 => length as u64,
+            _ => (length as u64).max(before as u64 + 1),
+        };
+        (measured, open)
+    }
+
+    /// The rule tiers of a keyword the writer does not own, going to FITS.
+    fn judge(on: On<'_>, hdu: &Hdu, lenient: bool, pad: bool, open: bool) -> Judged {
+        let keyword = on.keyword;
+        let name = keyword.name();
+        let kind = keyword.value_kind();
+        let value = keyword.value();
+        let comment = keyword.comment();
+
+        // Tier 2, both values: what the reader refuses or reads as another keyword.
+        if !printable(name) {
+            return Judged::lost(on.lost(Cause::TargetFormat, NAME_CHARSET));
+        }
+        if !printable(value) {
+            return Judged::lost(on.lost(Cause::TargetFormat, VALUE_CHARSET));
+        }
+        if name == "GROUPS" && lexed(keyword).and_then(lex_logical) == Some(true) {
+            return Judged::lost(on.lost(Cause::TargetFormat, GROUPS_T));
+        }
+        if name == "BLANK" && lexed(keyword).is_some_and(|v| lex_integer(v).is_none()) {
+            return Judged::lost(on.lost(Cause::TargetFormat, BLANK_UNREAD));
+        }
+        if is_commentary_name(name) {
+            return by_commentary_name(on, lenient, pad);
+        }
+        // Tier 3, by name, whatever the kind.
+        let by_name = reserved(name, keyword, hdu);
+        if kind == ValueKind::Commentary {
+            return commentary(on, lenient, open, by_name);
+        }
+
+        // The name's form: the field, a `HIERARCH` record, or the name-field fallback.
+        let field = is_name(name);
+        let hierarch = !field && holds_hierarch(name);
+        let fallback = !field && !hierarch;
+        if fallback && !name_field_holds(name) {
+            return Judged::lost(on.lost(Cause::TargetFormat, NO_NAME_FORM));
+        }
+        let standard = field && is_standard(name);
+        let string = kind == ValueKind::CharacterString;
+        // `Lenient` continues any string; `Strict` only one the standard does not define, and
+        // never after a `HIERARCH` record.
+        let strict_spans = field && !standard;
+        let card = |spans: bool| Card {
+            name: if hierarch {
+                Name::Hierarch(name)
+            } else {
+                Name::Field(name)
+            },
+            value: if string {
+                Value::String(value)
+            } else {
+                Value::Bare(value)
+            },
+            comment: None,
+            mandatory: false,
+            pad,
+            spans,
+        };
+        let with_comment = |spans: bool, text| {
+            lay_out(&Card {
+                comment: Some(text),
+                ..card(spans)
+            })
+            .ok()
+            .filter(|l| l.comment)
+        };
+
+        // Tier 2: the value alone has no record, or the reader's split does not give it back.
+        let Ok(alone) = lay_out(&card(true)) else {
+            return Judged::lost(on.lost(Cause::TargetFormat, NO_RECORD));
+        };
+        if !string && !survives_split(&alone, value, None) {
+            return Judged::lost(on.lost(Cause::TargetFormat, SPLIT_CUTS));
+        }
+
+        // Tier 3, the whole item, in rule order.
+        let strict_alone = lay_out(&card(strict_spans)).ok();
+        let whole: Option<Rule> = by_name
+            .or(fallback.then_some(NAME_FIELD))
+            .or((!string && !is_value(value.trim_ascii())).then_some(NOT_A_VALUE));
+        if !lenient {
+            let chain =
+                strict_alone
+                    .is_none()
+                    .then_some(if hierarch { HIERARCH_CHAIN } else { CHAIN });
+            if let Some(rule) = whole.or(chain) {
+                return Judged::lost(on.lost(Cause::Conformance, rule.strict));
+            }
+        }
+        let mut layout = if lenient {
+            alone
+        } else {
+            strict_alone.unwrap_or(alone)
+        };
+
+        // Tiers 4 and 5: the comment.
+        let mut difference = None;
+        let mut comment_rule = None;
+        if let Some(text) = comment {
+            match with_comment(true, text) {
+                None => {
+                    difference = Some((Effect::NotWritten, Cause::TargetFormat, COMMENT_NO_ROOM));
+                }
+                Some(with) if !string && !survives_split(&with, value, Some(text)) => {
+                    difference = Some((Effect::NotWritten, Cause::TargetFormat, COMMENT_SPLIT));
+                }
+                Some(with) if lenient => {
+                    comment_rule = (!printable(text)).then_some(COMMENT_CHARSET);
+                    layout = with;
+                }
+                Some(_) if !printable(text) => {
+                    difference = Some((
+                        Effect::NotWritten,
+                        Cause::Conformance,
+                        COMMENT_CHARSET.strict,
+                    ));
+                }
+                Some(_) => match with_comment(strict_spans, text) {
+                    Some(strict) => layout = strict,
+                    None => {
+                        difference =
+                            Some((Effect::NotWritten, Cause::Conformance, CHAIN_COMMENT.strict));
+                    }
+                },
+            }
+        }
+
+        // `Lenient`'s rules on a chain, judged on the layout written.
+        let chain_rule = (lenient && layout.chained)
+            .then(|| {
+                if hierarch {
+                    Some(HIERARCH_CHAIN)
+                } else if standard {
+                    // The string alone needed no chain: its comment did.
+                    Some(if lay_out(&card(false)).is_ok() {
+                        CHAIN_COMMENT
+                    } else {
+                        CHAIN
+                    })
+                } else {
+                    None
+                }
+            })
+            .flatten();
+
+        // Tier 6, then tier 7.
+        let blanks = if string {
+            value.bytes().last().is_some_and(is_trimmed) && !layout.comment_record
+        } else {
+            value.trim_ascii() != value
+        };
+        let comment_blanks = layout.comment && comment.is_some_and(|c| c != c.trim());
+        let difference = difference.or(if blanks {
+            Some((
+                Effect::Altered,
+                Cause::TargetFormat,
+                if string { STRING_BLANKS } else { VALUE_BLANKS },
+            ))
+        } else if comment_blanks {
+            Some((Effect::Altered, Cause::TargetFormat, COMMENT_BLANKS))
+        } else if layout.chained {
+            Some((Effect::Note, Cause::TargetFormat, CHAINED))
+        } else if hierarch {
+            Some((Effect::Note, Cause::TargetFormat, HIERARCH))
+        } else {
+            None
+        });
+        let nonconforming = lenient
+            .then(|| whole.or(comment_rule).or(chain_rule).map(|r| r.lenient))
+            .flatten();
+        let (chain_bytes, open) = if string {
+            reread(&layout, value)
+        } else {
+            (0, false)
+        };
+        Judged {
+            findings: on.outcome(difference, nonconforming),
+            records: layout.records.len() as u64,
+            chain_bytes,
+            open,
+        }
+    }
+
+    /// The rule of § Keywords never written, or of a reserved keyword's type, that a name
+    /// breaks in this HDU, in rule order.
+    fn reserved(name: &str, keyword: &Keyword, hdu: &Hdu) -> Option<Rule> {
+        if zero_led(name) {
+            return Some(ZERO_LED);
+        }
+        match name {
+            "BLOCKED" if !hdu.primary => return Some(BLOCKED),
+            "GROUPS" => return Some(GROUPS),
+            "BLANK" if hdu.bitpix < 0 && lexed(keyword).and_then(lex_integer).is_some() => {
+                return Some(BLANK_FLOAT);
+            }
+            _ => {}
+        }
+        if let Some(family) = never_written(name) {
+            return Some(match family {
+                Family::RandomGroups => RANDOM_GROUPS,
+                Family::Table => TABLE,
+                Family::TileCompression => TILE,
+                Family::TimeInImages => TIME,
+            });
+        }
+        let declared = declared_type(name)?;
+        let text = keyword.value().trim_ascii();
+        let fits = match keyword.value_kind() {
+            ValueKind::Commentary => false,
+            ValueKind::CharacterString => declared == Declared::String,
+            ValueKind::Other => {
+                // The undefined value has every type.
+                text.is_empty()
+                    || match declared {
+                        Declared::String => false,
+                        Declared::Logical => text == "T" || text == "F",
+                        Declared::Integer => lex_integer(text).is_some(),
+                        Declared::Real => lex_integer(text).is_some() || lex_number(text).is_some(),
+                    }
+            }
+        };
+        (!fits).then_some(TYPE)
+    }
+
+    /// A keyword named `COMMENT`, `HISTORY` or blank: commentary whatever follows the name.
+    fn by_commentary_name(on: On<'_>, lenient: bool, pad: bool) -> Judged {
+        let keyword = on.keyword;
+        let name = keyword.name();
+        let value = keyword.value();
+        let text = keyword.comment().unwrap_or("");
+        if keyword.value_kind() != ValueKind::Commentary && !value.is_empty() {
+            // The valued layout, one record, never continued or split.
+            let card = Card {
+                name: Name::Field(name),
+                value: if keyword.value_kind() == ValueKind::CharacterString {
+                    Value::String(value)
+                } else {
+                    Value::Bare(value)
+                },
+                comment: None,
+                mandatory: false,
+                pad,
+                spans: false,
+            };
+            if lay_out(&card).is_err() {
+                return Judged::lost(on.lost(Cause::TargetFormat, NO_RECORD));
+            }
+            let (comment, nonconforming) = judge_comment(keyword.comment(), card, lenient);
+            let difference = match comment {
+                Some(lost @ (Effect::NotWritten, ..)) => lost,
+                _ => (Effect::Altered, Cause::TargetFormat, VALUED_COMMENTARY),
+            };
+            return Judged {
+                findings: on.outcome(Some(difference), nonconforming),
+                records: 1,
+                ..Judged::default()
+            };
+        }
+        let mut nonconforming = None;
+        if !printable(text) {
+            if !lenient {
+                return Judged::lost(on.lost(Cause::Conformance, COMMENTARY_CHARSET.strict));
+            }
+            nonconforming = Some(COMMENTARY_CHARSET.lenient);
+        }
+        let Ok(layout) = lay_out(&Card {
+            name: Name::Field(name),
+            value: Value::Commentary(text),
+            comment: None,
+            mandatory: false,
+            pad,
+            spans: true,
+        }) else {
+            return Judged::lost(on.lost(Cause::TargetFormat, NO_RECORD));
+        };
+        let difference = if keyword.value_kind() != ValueKind::Commentary {
+            Some(COMMENTARY_KIND)
+        } else if name.is_empty() && text.is_empty() {
+            Some(BLANK_RECORD)
+        } else if layout.records.len() > 1 {
+            Some(if layout.recoverable {
+                SPLIT
+            } else {
+                SPLIT_LOST
+            })
+        } else if text.bytes().last().is_some_and(is_trimmed) {
+            Some(COMMENTARY_BLANKS)
+        } else {
+            None
+        };
+        Judged {
+            findings: on.outcome(
+                difference.map(|d| (Effect::Altered, Cause::TargetFormat, d)),
+                nonconforming,
+            ),
+            records: layout.records.len() as u64,
+            ..Judged::default()
+        }
+    }
+
+    /// A commentary keyword under a name that is not commentary by name.
+    fn commentary(on: On<'_>, lenient: bool, open: bool, by_name: Option<Rule>) -> Judged {
+        let name = on.keyword.name();
+        let text = on.keyword.comment().unwrap_or("");
+        let field = is_name(name);
+        if !field && !name_field_holds(name) {
+            return Judged::lost(on.lost(Cause::TargetFormat, NO_NAME_FORM));
+        }
+        if name == "HIERARCH"
+            && text
+                .split_once('=')
+                .is_some_and(|(before, _)| before.bytes().any(|b| b != b' '))
+        {
+            return Judged::lost(on.lost(Cause::TargetFormat, HIERARCH_EQUALS));
+        }
+        if text.len() > COMMENTARY {
+            return Judged::lost(on.lost(Cause::TargetFormat, COMMENTARY_LONG));
+        }
+        // Bytes 9 and 10 `= `: the text opens with it, or is a lone `=` the blank fill follows.
+        if text.starts_with("= ") || text == "=" {
+            return Judged::lost(on.lost(Cause::TargetFormat, COMMENTARY_INDICATOR));
+        }
+        let orphan = name == "CONTINUE";
+        if orphan && open && quoted_content(text).is_some() {
+            return Judged::lost(on.lost(Cause::TargetFormat, ORPHAN_CONTINUES));
+        }
+        let mut broken: Vec<Rule> = by_name.into_iter().collect();
+        if !field {
+            broken.push(NAME_FIELD);
+        }
+        if !printable(text) {
+            broken.push(COMMENTARY_CHARSET);
+        }
+        if orphan {
+            broken.push(ORPHAN);
+        }
+        if !lenient && let Some(rule) = broken.first() {
+            return Judged::lost(on.lost(Cause::Conformance, rule.strict));
+        }
+        let difference = text.bytes().last().is_some_and(is_trimmed).then_some((
+            Effect::Altered,
+            Cause::TargetFormat,
+            COMMENTARY_BLANKS,
+        ));
+        Judged {
+            findings: on.outcome(difference, broken.first().map(|r| r.lenient)),
+            records: 1,
+            ..Judged::default()
+        }
     }
 }
 
@@ -2541,6 +4276,8 @@ mod tests {
     // ---------------------------------------------------------------- residency
 
     const R: u64 = RUN_BUFFER;
+    /// A FITS header of these documents: under 36 records, one block, held while it is laid out.
+    const H: u64 = FITS_BLOCK;
     const SINKS: [SinkKind; 2] = [SinkKind::Seekable, SinkKind::Sequential];
     const SUPPLIES: [Supply; 2] = [Supply::Whole, Supply::Runs];
 
@@ -2584,16 +4321,18 @@ mod tests {
     fn fits_streams_except_a_summed_unit_on_a_pipe() {
         let document = two_images();
         let fits = WriteOptions::new(Format::Fits);
-        every(&fits, &document, Residency::Streaming { bytes: R });
+        every(&fits, &document, Residency::Streaming { bytes: R + H });
         let summed = fits.clone().with_fits_checksum(true);
         for supply in SUPPLIES {
             assert_eq!(
                 residency(&summed, &document, SinkKind::Seekable, supply),
-                Residency::Streaming { bytes: R }
+                Residency::Streaming { bytes: R + H }
             );
             assert_eq!(
                 residency(&summed, &document, SinkKind::Sequential, supply),
-                Residency::Image { bytes: R + 2880 },
+                Residency::Image {
+                    bytes: R + 2880 + H
+                },
                 "the largest data unit is held while it is summed"
             );
         }
@@ -2767,12 +4506,12 @@ mod tests {
         let interleaved = Document::from(rgb.clone().with_feed_order(FeedOrder::RowInterleaved));
         assert_eq!(
             residency(&fits, &interleaved, SinkKind::Seekable, Supply::Runs),
-            Residency::Image { bytes: R + s },
+            Residency::Image { bytes: R + s + H },
             "a planar target fed rows"
         );
         assert_eq!(
             residency(&fits, &interleaved, SinkKind::Seekable, Supply::Whole),
-            Residency::Streaming { bytes: R }
+            Residency::Streaming { bytes: R + H }
         );
         let xisf = WriteOptions::new(Format::Xisf);
         let mut normal = rgb.clone();
@@ -2797,7 +4536,7 @@ mod tests {
         let gray = Document::from(spec(4, 4, 1).with_feed_order(FeedOrder::RowInterleaved));
         assert_eq!(
             residency(&fits, &gray, SinkKind::Seekable, Supply::Runs),
-            Residency::Streaming { bytes: R }
+            Residency::Streaming { bytes: R + H }
         );
     }
 

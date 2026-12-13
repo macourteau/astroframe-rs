@@ -232,7 +232,8 @@ mod fits_target {
     }
 
     /// The FITS settings, the conformance setting and the three `creat*` statements are not
-    /// misplaced on a FITS target, at any value, however ill formed for XISF.
+    /// misplaced on a FITS target, at any value, however ill formed for XISF. The two FITS
+    /// settings that add to the output are noted at step 4a, and nothing refuses.
     #[test]
     fn a_fits_plan_admits_its_own_settings_and_ignores_the_statements() {
         let options = fits()
@@ -244,7 +245,23 @@ mod fits_target {
             .with_creator_os("\u{1}")
             .with_creation_time(SystemTime::UNIX_EPOCH + Duration::from_secs(400_000_000_000));
         let plan = options.plan(&one_image());
-        assert!(plan.report().findings().is_empty(), "{}", plan.report());
+        assert_eq!(
+            shape(&plan),
+            [
+                (
+                    Effect::Note,
+                    Some(Cause::WriterOwned),
+                    format!("{:?}", Subject::Document)
+                ),
+                (
+                    Effect::Note,
+                    Some(Cause::WriterOwned),
+                    setting("fits_checksum")
+                ),
+            ],
+            "{}",
+            plan.report()
+        );
         assert!(plan.is_verbatim());
         assert!(plan.require_lossless().is_ok());
     }
@@ -776,11 +793,18 @@ mod left_out_primary {
         targets
     }
 
+    /// The notes of this record's shape. A FITS plan has others on the document, whose cause
+    /// is the target format, and on the keywords of the HDU an image pushed from an extension
+    /// becomes.
     fn notes(plan: &WritePlan) -> Vec<&Finding> {
         plan.report()
             .findings()
             .iter()
-            .filter(|f| f.effect() == Effect::Note)
+            .filter(|f| {
+                f.effect() == Effect::Note
+                    && f.subject() == Subject::Document
+                    && f.cause() == Some(Cause::WriterOwned)
+            })
             .collect()
     }
 

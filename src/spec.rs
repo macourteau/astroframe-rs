@@ -213,8 +213,8 @@ pub struct ImageSpec {
     properties: List<Property>,
     /// The source declared a range, or omitted a required one, that the reader could not use
     /// (`Bounds::Unavailable(InvalidDeclared)`). Written with no `bounds`, such an image could
-    /// reread with a default range the source never had, so the plan says so. No accessor: the
-    /// statement a caller makes about it is assigning `bounds`.
+    /// reread with a default range the source never had, so the plan says so. No public accessor:
+    /// the statement a caller makes about it is assigning `bounds`.
     unusable_source_bounds: bool,
 }
 
@@ -451,6 +451,12 @@ impl ImageSpec {
     /// [`keywords_mut`](Self::keywords_mut) describes.
     pub fn properties_mut(&mut self) -> &mut Vec<Property> {
         self.properties.make_mut()
+    }
+
+    /// Whether the source declared a range the reader could not use. The plan reports it while
+    /// [`bounds`](Self::bounds) states none.
+    pub(crate) fn unusable_source_bounds(&self) -> bool {
+        self.unusable_source_bounds
     }
 
     /// A description of a geometry already sized, stating nothing else.
