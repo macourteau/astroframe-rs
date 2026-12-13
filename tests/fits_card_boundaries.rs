@@ -50,8 +50,9 @@ fn c(n: usize) -> String {
     "c".repeat(n)
 }
 
-/// What a case rereads as.
+/// What a case rereads as. Without `read` nothing rereads it.
 #[derive(Clone)]
+#[cfg_attr(not(feature = "read"), allow(dead_code))]
 enum Reread {
     /// The keywords it was given, as given.
     Input,
