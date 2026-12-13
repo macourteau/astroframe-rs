@@ -441,6 +441,28 @@ whole, the text would have been refused there. The length a text decodes to is c
 of the text, so a character outside ASCII counts by its UTF-8 length; such a character is outside
 the alphabet and the decode refuses it in any case.
 
+### The skipped-block cap is judged with the source, at step 5
+
+On a sequential source, an attachment further ahead of the cursor than `skipped_block_bytes`
+allows discarding is `LimitExceeded` at step 5, beside the refusal of one behind the cursor, and
+not when the read moves the cursor at step 7. Both are what this source can reach, decided
+without reading, and both come after everything the file alone decides. Judged at step 7, the
+refusal would come after the total is charged, so a block the source could never deliver would
+spend the total of every fetch after it. The check is the one the sequential source's `seek_to`
+makes before it reads, called without moving the cursor, so the pixel path and the fetch refuse
+the same positions with the same messages.
+
+### `read_property_blocks` shares a description by identity
+
+Within one call, values are fetched once when they carry the same description: the one
+reference-counted description every occurrence of a referenced element shares, compared by
+address. Two elements that describe the same block the same way are two descriptions and two
+fetches, as they are through `read_property_block`. Equality would merge them, and since
+equality ignores which reader reported a description, it would also let another reader's
+description be served from this reader's bytes instead of refused as `InvalidRequest`. The
+order, blocks held in the header and then attachments by ascending position, is a stable sort,
+so held blocks keep list order and attachments at one position keep theirs.
+
 ## Dependency policy: one reviewed exception
 
 § Dependencies of the design assumes the runtime graph is clean of the banned numeric helpers.

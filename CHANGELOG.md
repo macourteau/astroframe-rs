@@ -54,6 +54,16 @@ after the change, `tests/normalization.rs` included, under `--all-features` and 
 `read,write,fits,xisf`. The two property-block caps are new fields of `Limits` and govern
 nothing but the fetch.
 
+**The bytes of an attached property block can be fetched, and a list of them in one call,**
+listed under Added. The fetch reads an attachment through the cursor the pixel blocks use, so on
+a sequential source the order of pixel reads and fetches is the caller's, and a pixel block a
+fetch has passed is `Unsupported` as any block behind the cursor is. The pixel path itself reads
+as it did: the sequential source's check of a target position (behind the cursor, or further
+ahead than `skipped_block_bytes`) is one function that `seek_to` and the fetch both call, with
+the refusals, their classes and their messages unchanged. Compared: the suite before and after
+the change, `tests/normalization.rs` included, under `--all-features` and under
+`read,write,fits,xisf`.
+
 ### Changed
 
 - **A block-valued XISF property reports its description.** `PropertyValue::Unavailable` was a
@@ -99,9 +109,17 @@ nothing but the fetch.
   reader's headers reported, as `BlockBytes`. They are the uncompressed block of XISF §10.4,
   verified, decompressed and unshuffled as the file declares, with no byte swapped and no
   number decoded. A block held in the header (`inline` or `embedded`) fetches from any source at
-  any time; an attached block is refused as `Unsupported`. A description from another reader is
-  `InvalidRequest`. The fetch validates in a fixed order: the request, the stored-form
-  attributes, the sizes, the per-block cap, the total, then the bytes.
+  any time. An attached block is read at its `position()`: a seekable source reaches it at any
+  time, and a sequential one reaches it ahead of the cursor by read-and-discard, under
+  `skipped_block_bytes`, and refuses it behind the cursor as `Unsupported`. A description from
+  another reader is `InvalidRequest`. The fetch validates in a fixed order: the request, the
+  stored-form attributes, the sizes, the per-block cap, the source, the total, then the bytes.
+- `Reader::read_property_blocks`, under `read`: every `Block` value of a list the caller owns
+  replaced by the `Bytes` `read_property_block` returns for it, every other value and field left
+  as it was. Blocks held in the header are fetched first, in list order, then attachments in
+  ascending `position()`, so a sequential source serves a list whose attachments are out of
+  order. Values sharing one description are fetched once, one read and one charge. The first
+  failing fetch ends the call with that fetch's error, the values before it replaced.
 - `Limits::property_block_bytes` (64 MiB) and `Limits::property_blocks_total_bytes` (256 MiB),
   with `with_property_block_bytes` and `with_property_blocks_total_bytes`. The first bounds one
   block's stored and decoded sizes, each; the second bounds the sum of every fetch a reader
