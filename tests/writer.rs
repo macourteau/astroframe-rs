@@ -891,6 +891,91 @@ fn supply_does_not_change_bytes() {
     }
 }
 
+/// The ranges, in destination coordinates, that this crate's reader yields chunk by chunk for
+/// the first image of `bytes`.
+#[cfg(feature = "read")]
+fn chunk_ranges(bytes: Vec<u8>) -> Vec<std::ops::Range<usize>> {
+    let mut reader = astroframe::Reader::sequential(Cursor::new(bytes)).expect("reads");
+    assert!(reader.next_image().expect("an image"));
+    let mut chunks = reader.chunks();
+    let mut ranges = Vec::new();
+    while let Some(chunk) = chunks.next_chunk().expect("a chunk") {
+        ranges.push(chunk.range());
+    }
+    ranges
+}
+
+/// *Supply does not change bytes* in runs of the reader's chunks, in `order`: `write_at` at
+/// each range `ranges` names, on both sinks, gives the bytes of the image written whole.
+#[cfg(feature = "read")]
+fn supplied_in_ranges_is_the_whole_write(order: FeedOrder, ranges: &[std::ops::Range<usize>]) {
+    let (width, height, channels) = (300u32, 200u32, 3u32);
+    let samples = ramp((width * height * channels) as usize);
+    assert!(
+        ranges.len() > channels as usize,
+        "{order:?}: {} chunks",
+        ranges.len()
+    );
+    let covered: usize = ranges.iter().map(ExactSizeIterator::len).sum();
+    assert_eq!(
+        covered,
+        samples.len(),
+        "{order:?}: the chunks cover the image"
+    );
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let options = fits().with_creation_time(time);
+    let document = Document::from(u16_spec(width, height, channels).with_feed_order(order));
+    let reference = options
+        .write(Vec::new(), &document, SampleSlice::U16(&samples))
+        .expect("writes")
+        .0;
+    for seekable in [false, true] {
+        let plan = options.plan(&document);
+        let sink = Cursor::new(Vec::new());
+        let mut writer = if seekable {
+            plan.seekable(sink).expect("opens")
+        } else {
+            plan.sequential(sink).expect("opens")
+        };
+        for range in ranges {
+            writer
+                .write_at(range.start, SampleSlice::U16(&samples[range.clone()]))
+                .expect("the next chunk");
+        }
+        let bytes = writer.finish().expect("finishes").0.into_inner();
+        assert!(
+            bytes == reference,
+            "{order:?}, the reader's chunks, seekable = {seekable}: the bytes differ"
+        );
+    }
+}
+
+/// In `Planar` order, the chunks the reader yields for the FITS file written whole.
+#[cfg(feature = "read")]
+#[test]
+fn supply_in_the_readers_fits_chunks_does_not_change_bytes() {
+    let (width, height, channels) = (300u32, 200u32, 3u32);
+    let samples = ramp((width * height * channels) as usize);
+    let document = Document::from(u16_spec(width, height, channels));
+    let bytes = fits()
+        .write(Vec::new(), &document, SampleSlice::U16(&samples))
+        .expect("writes")
+        .0;
+    supplied_in_ranges_is_the_whole_write(FeedOrder::Planar, &chunk_ranges(bytes));
+}
+
+/// In `RowInterleaved` order, the chunks the reader yields for an XISF image of the same
+/// geometry in `Normal` pixel storage, which it delivers one row of each channel in turn.
+#[cfg(all(feature = "read", feature = "xisf"))]
+#[test]
+fn supply_in_the_readers_row_interleaved_chunks_does_not_change_bytes() {
+    let stored = vec![0u8; 300 * 200 * 3 * 2];
+    let attrs =
+        r#"geometry="300:200:3" sampleFormat="UInt16" colorSpace="RGB" pixelStorage="Normal""#;
+    let xisf = common::xisf::attached_image(attrs, stored);
+    supplied_in_ranges_is_the_whole_write(FeedOrder::RowInterleaved, &chunk_ranges(xisf));
+}
+
 /// The samples of a channel-planar `samples` in runs of at most `run`, in `order`.
 fn feed<W: Write>(
     writer: &mut Writer<W>,
