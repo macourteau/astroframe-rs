@@ -5,8 +5,10 @@
 //! graded under both values.
 //!
 //! Every input is built through the public constructors, or, where the decision is about what
-//! a reader reported, read from a unit built byte by byte with `tests/common/xisf.rs`. A plan
-//! reads no sample, so none of these writes a file: what is graded is what the plan decides.
+//! a reader reported, read from a unit built byte by byte with `tests/common/xisf.rs`. Most
+//! tests grade what the plan decides, which reads no sample; the `written` module and the
+//! copies of `same_format` write the unit and grade the decision on its header, each header
+//! also parsed by `roxmltree` (`tests/common/xml.rs`).
 
 #![cfg(all(feature = "write", feature = "xisf"))]
 
@@ -2080,6 +2082,164 @@ mod same_format {
         }
     }
 
+    /// Every position of `bytes`, described and read: the document and its samples.
+    fn copy_of(bytes: Vec<u8>) -> (Document, Vec<astroframe::Samples>) {
+        let mut reader = Reader::seekable(Cursor::new(bytes)).expect("constructs");
+        let mut document = Document::new();
+        let mut samples = Vec::new();
+        while reader.next_image().expect("advances") {
+            document
+                .push_header(&reader.current_header().expect("advanced"))
+                .expect("describes");
+            samples.push(reader.read_samples().expect("samples"));
+        }
+        (document, samples)
+    }
+
+    /// The copy of `bytes` under `conformance`: its header text.
+    fn copied(bytes: Vec<u8>, conformance: Conformance) -> String {
+        let (document, samples) = copy_of(bytes);
+        let plan = plan(&super::written::stated(conformance), &document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let planned = plan.document().clone();
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for image in &samples {
+            writer.write_image(image.as_slice()).expect("writes");
+        }
+        let bytes = writer.finish().expect("finishes").0;
+        common::xml::assert_xisf_header_parses(&bytes, &planned, "a copy");
+        super::written::header(&bytes)
+    }
+
+    /// A copy writes what was parsed in the writer's spelling: a `String` from a `value`
+    /// attribute as character data, a type's alternate name as the canonical one, a `bounds`
+    /// text as the writer formats the two numbers; and an attribute the source omitted at its
+    /// default is omitted again.
+    #[test]
+    fn a_copy_writes_the_parsed_value_in_the_writers_spelling() {
+        let bytes = Unit::new()
+            .attached(
+                r#"<Image geometry="2:2:1" sampleFormat="UInt16" bounds="0.0:1.000E3" {loc}><Property id="S" type="String" value="abc"/><Property id="V" type="Byte" value="5"/></Image>"#,
+                vec![0; 8],
+            )
+            .build();
+        for conformance in BOTH {
+            let text = copied(bytes.clone(), conformance);
+            let image = super::written::images(&text)[0];
+            assert!(image.contains(r#"bounds="0:1000""#), "{image}");
+            for absent in [
+                "colorSpace",
+                "pixelStorage",
+                "offset",
+                "orientation",
+                "byteOrder",
+            ] {
+                assert!(!image.contains(absent), "{absent}: {image}");
+            }
+            assert!(
+                image.ends_with(concat!(
+                    r#"<Property id="S" type="String">abc</Property>"#,
+                    r#"<Property id="V" type="UInt8" value="5"/></Image>"#
+                )),
+                "{image}"
+            );
+        }
+    }
+
+    /// A source whose images share a keyword through `Reference`, and one whose second image
+    /// is a root-level `Reference` to the first: written as independent images, each with its
+    /// own pixel block and every shared element under each, with no `Reference` or `uid`.
+    #[test]
+    fn a_shared_element_is_written_once_per_image_and_references_are_flattened() {
+        let shared = Unit::new()
+            .xml(r#"<FITSKeyword uid="k" name="SHARED" value="1" comment="c"/>"#)
+            .attached_blocks(
+                concat!(
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt16" {loc}><Reference ref="k"/></Image>"#,
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt16" {loc1}><Reference ref="k"/></Image>"#
+                ),
+                vec![vec![1, 0, 2, 0], vec![3, 0, 4, 0]],
+            )
+            .build();
+        let referenced = Unit::new()
+            .attached(
+                r#"<Image uid="im" geometry="2:1:1" sampleFormat="UInt16" {loc}><FITSKeyword name="OWN" value="2" comment=""/></Image>"#,
+                vec![5, 0, 6, 0],
+            )
+            .xml(r#"<Reference ref="im"/>"#)
+            .build();
+        for (bytes, keyword) in [(shared, "SHARED"), (referenced, "OWN")] {
+            for conformance in BOTH {
+                let text = copied(bytes.clone(), conformance);
+                assert!(
+                    !text.contains("Reference") && !text.contains("uid="),
+                    "{text}"
+                );
+                let images = super::written::images(&text);
+                assert_eq!(images.len(), 2, "{text}");
+                for image in &images {
+                    let named = format!(r#"<FITSKeyword name="{keyword}""#);
+                    assert_eq!(image.matches(&named).count(), 1, "{text}");
+                }
+                let locations: Vec<&str> = images
+                    .iter()
+                    .map(|i| i.split("location=\"").nth(1).expect("a location"))
+                    .map(|l| &l[..l.find('"').expect("a quote")])
+                    .collect();
+                assert_ne!(locations[0], locations[1], "{text}");
+            }
+        }
+    }
+
+    /// A source with `Metadata` after an `Image`: the copy writes `Metadata` first, and each
+    /// property scope rereads equal and in order.
+    #[test]
+    fn metadata_after_an_image_is_written_first() {
+        let bytes = Unit::new()
+            .attached(
+                r#"<Image geometry="2:1:1" sampleFormat="UInt16" {loc}><Property id="I:P" type="String">image</Property></Image><Metadata><Property id="XISF:Title" type="String">doc</Property></Metadata>"#,
+                vec![1, 0, 2, 0],
+            )
+            .build();
+        let (source, _) = copy_of(bytes.clone());
+        for conformance in BOTH {
+            let text = copied(bytes.clone(), conformance);
+            let metadata = text.find("<Metadata>").expect("Metadata");
+            assert!(metadata < text.find("<Image ").expect("an image"), "{text}");
+            assert!(text[metadata..].starts_with("<Metadata><Property id=\"XISF:CreationTime\""));
+            assert!(
+                text.contains(
+                    r#"<Property id="XISF:Title" type="String">doc</Property></Metadata>"#
+                )
+            );
+            let mut reader =
+                Reader::seekable(Cursor::new(unit_of(&source, conformance))).expect("rereads");
+            assert!(reader.next_image().expect("an image"));
+            let reread =
+                Document::from_header(&reader.current_header().expect("a header")).expect("ok");
+            let ids = |d: &Document| -> Vec<String> {
+                d.properties()
+                    .iter()
+                    .map(|p| p.id().to_owned())
+                    .filter(|id| id == "XISF:Title")
+                    .collect()
+            };
+            assert_eq!(ids(&reread), ids(&source));
+            let image = |d: &Document| -> Vec<String> {
+                d.images()[0]
+                    .properties()
+                    .iter()
+                    .map(|p| p.id().to_owned())
+                    .collect()
+            };
+            assert_eq!(image(&reread), image(&source));
+        }
+    }
+
+    fn unit_of(document: &Document, conformance: Conformance) -> Vec<u8> {
+        super::written::unit(&super::written::stated(conformance), document)
+    }
+
     /// A unit ill formed for the target refuses as a skip class, `Unsupported`.
     #[test]
     fn an_ill_formed_source_refuses_as_a_skip() {
@@ -2094,5 +2254,546 @@ mod same_format {
         let plan = plan(&xisf(Strict), &document);
         assert_eq!(attribute(&plan, "color_space"), [REFUSED_CONF]);
         assert_eq!(class(plan), "Unsupported");
+    }
+}
+
+// ------------------------------------------------------------------ written units
+
+mod written {
+    use super::*;
+    use astroframe::{SampleSlice, Samples};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    pub(super) const TIME: u64 = 1_700_000_000;
+
+    pub(super) fn stated(conformance: Conformance) -> WriteOptions {
+        xisf(conformance).with_creation_time(UNIX_EPOCH + Duration::from_secs(TIME))
+    }
+
+    /// Zero samples for `spec`, in its format.
+    pub(super) fn zeros(spec: &ImageSpec) -> Samples {
+        let n = (spec.width() * spec.height() * spec.channels()) as usize;
+        match spec.sample_format() {
+            SampleFormat::U8 => Samples::U8(vec![0; n]),
+            SampleFormat::U16 => Samples::U16(vec![0; n]),
+            SampleFormat::U32 => Samples::U32(vec![0; n]),
+            SampleFormat::U64 => Samples::U64(vec![0; n]),
+            SampleFormat::I16 => Samples::I16(vec![0; n]),
+            SampleFormat::I32 => Samples::I32(vec![0; n]),
+            SampleFormat::I64 => Samples::I64(vec![0; n]),
+            SampleFormat::F32 => Samples::F32(vec![0.0; n]),
+            SampleFormat::F64 => Samples::F64(vec![0.0; n]),
+            other => panic!("no XISF image of {other:?}"),
+        }
+    }
+
+    /// The unit `document` writes under `options`, zero samples supplied, its header parsed by
+    /// `roxmltree` against the planned document.
+    pub(super) fn unit(options: &WriteOptions, document: &Document) -> Vec<u8> {
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let planned = plan.document().clone();
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for spec in planned.images() {
+            writer.write_image(zeros(spec).as_slice()).expect("writes");
+        }
+        let bytes = writer.finish().expect("finishes").0;
+        common::xml::assert_xisf_header_parses(&bytes, &planned, "a written decision");
+        bytes
+    }
+
+    pub(super) fn header(bytes: &[u8]) -> String {
+        let length = u32::from_le_bytes(bytes[8..12].try_into().expect("a length")) as usize;
+        String::from_utf8(bytes[16..16 + length].to_vec()).expect("UTF-8")
+    }
+
+    /// The `Metadata` element, whole.
+    fn metadata(text: &str) -> &str {
+        let start = text.find("<Metadata>").expect("a Metadata element");
+        let end = text.find("</Metadata>").expect("its end") + "</Metadata>".len();
+        &text[start..end]
+    }
+
+    /// The `Image` elements, each whole, in order.
+    pub(super) fn images(text: &str) -> Vec<&str> {
+        text.match_indices("<Image ")
+            .map(|(at, _)| {
+                let rest = &text[at..];
+                let open = &rest[..rest.find('>').expect("a start tag") + 1];
+                if open.ends_with("/>") {
+                    open
+                } else {
+                    &rest[..rest.find("</Image>").expect("an end tag") + "</Image>".len()]
+                }
+            })
+            .collect()
+    }
+
+    /// The start tag of an `Image` element, with its `location` read off.
+    fn start_tag(image: &str) -> (&str, (u64, u64)) {
+        let tag = &image[..image.find('>').expect("a start tag") + 1];
+        let location = tag
+            .split("location=\"attachment:")
+            .nth(1)
+            .expect("a location");
+        let mut parts = location[..location.find('"').expect("a quote")].split(':');
+        let mut next = || {
+            parts
+                .next()
+                .expect("a part")
+                .parse::<u64>()
+                .expect("decimal")
+        };
+        (tag, (next(), next()))
+    }
+
+    const VERSION: &str = concat!("astroframe ", env!("CARGO_PKG_VERSION"));
+
+    /// § The Metadata element: one, first, the generated properties in the table's order,
+    /// then the document's; `XISF:CreatorOS` only when stated; no `XISF:OutputHints`, and no
+    /// `FITSKeyword` under it or at the root.
+    #[test]
+    fn metadata_comes_first_with_the_generated_properties_in_order() {
+        let mut document = Document::from(u8_image());
+        document
+            .properties_mut()
+            .push(text("XISF:Title", PropertyType::String, "T"));
+        document.keywords_mut().push(lit("SHARED", "1"));
+        for conformance in BOTH {
+            let text = header(&unit(
+                &stated(conformance).with_creator_os("os 1"),
+                &document,
+            ));
+            assert_eq!(
+                metadata(&text),
+                format!(
+                    concat!(
+                        r#"<Metadata><Property id="XISF:CreationTime" type="TimePoint" value="2023-11-14T22:13:20Z"/>"#,
+                        r#"<Property id="XISF:CreatorApplication" type="String">{v}</Property>"#,
+                        r#"<Property id="XISF:CreatorModule" type="String">{v}</Property>"#,
+                        r#"<Property id="XISF:CreatorOS" type="String">os 1</Property>"#,
+                        r#"<Property id="XISF:Title" type="String">T</Property></Metadata>"#,
+                    ),
+                    v = VERSION
+                )
+            );
+            assert_eq!(text.matches("<Metadata>").count(), 1);
+            let first_image = text.find("<Image ").expect("an image");
+            assert!(text.find("<Metadata>").expect("Metadata") < first_image);
+            assert!(!text[..first_image].contains("<FITSKeyword"), "{text}");
+            assert!(!text.contains("OutputHints"), "{text}");
+            let unstated = header(&unit(&stated(conformance), &document));
+            assert!(!unstated.contains("XISF:CreatorOS"), "{unstated}");
+        }
+    }
+
+    /// The creation time: stated, it is written as given, truncated to the second, and two
+    /// writes are byte-identical; unstated, it is the clock, read once by the opener, and never
+    /// a fixed epoch. (A clock reading outside years 0000 to 9999 is clamped by the formatter,
+    /// graded in `src/xisf/encode.rs`; a stated one outside them is refused by the plan.)
+    #[test]
+    fn the_creation_time_is_the_stated_one_or_the_clock() {
+        let document = Document::from(u8_image());
+        let at = |t: SystemTime| {
+            let text = header(&unit(&xisf(Strict).with_creation_time(t), &document));
+            let value = text
+                .split(r#"type="TimePoint" value=""#)
+                .nth(1)
+                .expect("a time");
+            value[..value.find('"').expect("a quote")].to_owned()
+        };
+        let time = UNIX_EPOCH + Duration::from_millis(TIME * 1000 + 999);
+        assert_eq!(at(time), "2023-11-14T22:13:20Z");
+        assert_eq!(at(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            unit(&stated(Strict), &document),
+            unit(&stated(Strict), &document)
+        );
+        let before = SystemTime::now();
+        let text = header(&unit(&xisf(Strict), &document));
+        let after = SystemTime::now();
+        let second = |t: SystemTime| t.duration_since(UNIX_EPOCH).expect("1970").as_secs();
+        let candidates: Vec<String> = (second(before)..=second(after))
+            .map(|s| at(UNIX_EPOCH + Duration::from_secs(s)))
+            .collect();
+        let value = text
+            .split(r#"type="TimePoint" value=""#)
+            .nth(1)
+            .expect("a time");
+        let value = &value[..value.find('"').expect("a quote")];
+        assert!(
+            candidates.iter().any(|c| c == value),
+            "{value} not in {candidates:?}"
+        );
+    }
+
+    /// Every attribute an image states off its default, in the fixed order, and its children in
+    /// theirs; an image at every default writes `geometry`, `sampleFormat` and `location` only.
+    #[test]
+    fn image_attributes_and_children_in_their_order_and_only_off_default() {
+        let mut every = image(SampleFormat::F32, 3, 2, 3);
+        every.bounds = SampleRange::new(-0.0, 0.5);
+        every.color_space = Some(ColorSpace::Rgb);
+        every.image_type = Some(ImageType::Flat);
+        every.offset = Some(-0.0);
+        every.orientation = Some(Orientation::Rotate90Flip);
+        every.id = Some(Arc::from("frame_1"));
+        every.uuid = Some(Arc::from("0f8fad5b-d9cb-469f-a165-70867728950e"));
+        every.cfa = Some(Cfa::new("RGGB", 2, 2).with_name("Bayer"));
+        every.resolution = Some(Resolution::new(
+            300.5,
+            1.0 / 3.0,
+            ResolutionUnit::Centimetre,
+        ));
+        let channels = DisplayChannels {
+            red_gray: 0.25,
+            green: 0.5,
+            blue: 0.125,
+            lightness: 1.0,
+        };
+        every.display_function = Some(DisplayFunction::default().with_midtones(channels));
+        every.keywords_mut().push(lit("EXPTIME", "3.000E2"));
+        every
+            .properties_mut()
+            .push(text("Instrument:Camera:Name", PropertyType::String, "cam"));
+        let mut defaults = u8_image();
+        defaults.color_space = Some(ColorSpace::Gray);
+        defaults.pixel_storage = Some(PixelStorage::Planar);
+        defaults.offset = Some(0.0);
+        defaults.orientation = Some(Orientation::Identity);
+        defaults.resolution = Some(Resolution::new(72.0, 72.0, ResolutionUnit::Inch));
+        defaults.display_function = Some(DisplayFunction::default());
+        let mut inch = u8_image();
+        inch.resolution = Some(Resolution::new(96.0, 72.0, ResolutionUnit::Inch));
+        let mut document = Document::from(every);
+        document.push(defaults);
+        document.push(inch);
+        for conformance in BOTH {
+            let text = header(&unit(&stated(conformance), &document));
+            let images = images(&text);
+            assert_eq!(images.len(), 3, "{text}");
+            let (tag, (position, size)) = start_tag(images[0]);
+            assert_eq!(size, 3 * 2 * 3 * 4);
+            assert_eq!(
+                tag,
+                format!(
+                    concat!(
+                        r#"<Image geometry="3:2:3" sampleFormat="Float32" bounds="-0:0.5" colorSpace="RGB" "#,
+                        r#"imageType="Flat" offset="-0" orientation="90;flip" id="frame_1" "#,
+                        r#"uuid="0f8fad5b-d9cb-469f-a165-70867728950e" location="attachment:{}:72">"#
+                    ),
+                    position
+                )
+            );
+            let children = &images[0][tag.len()..];
+            assert_eq!(
+                children,
+                concat!(
+                    r#"<FITSKeyword name="EXPTIME" value="3.000E2" comment=""/>"#,
+                    r#"<Property id="Instrument:Camera:Name" type="String">cam</Property>"#,
+                    r#"<ColorFilterArray pattern="RGGB" width="2" height="2" name="Bayer"/>"#,
+                    r#"<Resolution horizontal="300.5" vertical="0.3333333333333333" unit="cm"/>"#,
+                    r#"<DisplayFunction m="0.25:0.5:0.125:1" s="0:0:0:0" h="1:1:1:1" l="0:0:0:0" r="1:1:1:1"/>"#,
+                    "</Image>"
+                )
+            );
+            let (tag, (position, _)) = start_tag(images[1]);
+            assert_eq!(
+                images[1],
+                format!(
+                    r#"<Image geometry="4:3:1" sampleFormat="UInt8" location="attachment:{position}:12">"#
+                ) + "</Image>",
+                "{tag}"
+            );
+            assert!(
+                images[2].contains(r#"<Resolution horizontal="96" vertical="72"/>"#),
+                "{}",
+                images[2]
+            );
+        }
+    }
+
+    /// The emitted layout: one line feed after the declaration and between root children,
+    /// nothing else between tags, no comment, no processing instruction past the declaration,
+    /// no `DOCTYPE`, and every attribute double-quoted.
+    #[test]
+    fn the_header_is_not_indented_and_holds_no_comment_or_doctype() {
+        let mut spec = u8_image();
+        spec.keywords_mut().push(lit("A", "1"));
+        spec.properties_mut()
+            .push(text("P:S", PropertyType::String, " spaced  text "));
+        let mut document = Document::from(spec);
+        document.push(u8_image());
+        let text = header(&unit(&stated(Strict), &document));
+        // A line feed after the declaration and between the root's children, and nowhere else.
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(lines[0].starts_with("<?xml ") && lines[0].ends_with("?>"));
+        assert!(lines[1].starts_with("<xisf ") && lines[1].contains("><Metadata>"));
+        assert!(lines[1].ends_with("</Metadata>"));
+        assert!(lines[2].starts_with("<Image ") && lines[2].ends_with("</Image>"));
+        assert!(lines[3].starts_with("<Image ") && lines[3].ends_with("</Image></xisf>"));
+        assert!(!text.contains("<!--") && !text.contains("<!DOCTYPE"));
+        assert_eq!(text.matches("<?").count(), 1);
+        assert!(!text.contains("> <") && !text.contains(">\t<") && !text.contains("\r"));
+        assert!(!text.contains("='"), "{text}");
+        assert!(text.contains(r#"<Property id="P:S" type="String"> spaced  text </Property>"#));
+    }
+
+    /// § Keywords: every keyword one `FITSKeyword` of its image, the image's then the
+    /// document's, under every image; `name`, `value`, `comment` always, in that order, the
+    /// name unpadded, a string value in FITS form through the quoting routine the FITS writer
+    /// uses, never padded, any other value as stated, commentary with an empty value, an
+    /// absent comment empty. Structural copies and `END` are carried, at both scopes.
+    #[test]
+    fn keywords_are_fitskeyword_elements_in_fits_form() {
+        let long = "abcdefghij".repeat(30);
+        let mut spec = u8_image();
+        let list = spec.keywords_mut();
+        list.push(Keyword::string("OBJECT", "O'Brien").with_comment("who"));
+        list.push(Keyword::string("SHORT", "ab"));
+        list.push(lit("EXPTIME", "3.000E2"));
+        list.push(Keyword::commentary("HISTORY", "calibrated"));
+        list.push(Keyword::string("COMMENT", ""));
+        list.push(Keyword::string("LONG", &long));
+        list.push(lit("GAIN", "2").with_comment(&long));
+        list.push(Keyword::commentary("COMMENT", &long));
+        list.push(lit("BITPIX", "16"));
+        list.push(lit("NAXIS1", "4"));
+        list.push(Keyword::string("XTENSION", "IMAGE"));
+        list.push(lit("END", ""));
+        let mut document = Document::from(spec);
+        document.push(u8_image());
+        document
+            .keywords_mut()
+            .push(Keyword::string("ORIGIN", "doc").with_comment("c"));
+        document.keywords_mut().push(lit("END", ""));
+        for conformance in BOTH {
+            let text = header(&unit(&stated(conformance), &document));
+            let images = images(&text);
+            let shared = concat!(
+                r#"<FITSKeyword name="ORIGIN" value="'doc'" comment="c"/>"#,
+                r#"<FITSKeyword name="END" value="" comment=""/>"#
+            );
+            let own = format!(
+                concat!(
+                    r#"<FITSKeyword name="OBJECT" value="'O''Brien'" comment="who"/>"#,
+                    r#"<FITSKeyword name="SHORT" value="'ab'" comment=""/>"#,
+                    r#"<FITSKeyword name="EXPTIME" value="3.000E2" comment=""/>"#,
+                    r#"<FITSKeyword name="HISTORY" value="" comment="calibrated"/>"#,
+                    "{null}",
+                    r#"<FITSKeyword name="LONG" value="'{l}'" comment=""/>"#,
+                    r#"<FITSKeyword name="GAIN" value="2" comment="{l}"/>"#,
+                    r#"<FITSKeyword name="COMMENT" value="" comment="{l}"/>"#,
+                    r#"<FITSKeyword name="BITPIX" value="16" comment=""/>"#,
+                    r#"<FITSKeyword name="NAXIS1" value="4" comment=""/>"#,
+                    r#"<FITSKeyword name="XTENSION" value="'IMAGE'" comment=""/>"#,
+                    r#"<FITSKeyword name="END" value="" comment=""/>"#,
+                ),
+                l = long,
+                // `COMMENT` with a value is a `Strict` rule; the null string is a value.
+                null = if conformance == Lenient {
+                    r#"<FITSKeyword name="COMMENT" value="''" comment=""/>"#
+                } else {
+                    ""
+                }
+            );
+            let (tag, _) = start_tag(images[0]);
+            assert!(
+                images[0][tag.len()..].starts_with(&(own + shared)),
+                "{conformance:?}: {}",
+                images[0]
+            );
+            let (tag, _) = start_tag(images[1]);
+            assert_eq!(&images[1][tag.len()..], format!("{shared}</Image>"));
+            assert!(!text.contains("CONTINUE"));
+        }
+    }
+
+    /// The string value of a `FITSKeyword` is the text the FITS writer puts between the quotes
+    /// of a card, for a string the card does not pad.
+    #[cfg(feature = "fits")]
+    #[test]
+    fn a_string_value_is_quoted_by_the_fits_writers_routine() {
+        let quotes = "'".repeat(9);
+        for value in ["O'Brien & co", &quotes, "a ' b '' c", "trailing    "] {
+            let mut spec = u8_image();
+            spec.keywords_mut().push(Keyword::string("KEY", value));
+            let document = Document::from(spec);
+            let text = header(&unit(&stated(Lenient), &document));
+            let got = text
+                .split(r#"name="KEY" value=""#)
+                .nth(1)
+                .expect("the keyword");
+            let got = got[..got.find('"').expect("a quote")].replace("&amp;", "&");
+            let fits = WriteOptions::new(Format::Fits)
+                .with_creation_time(UNIX_EPOCH)
+                .write(Vec::new(), &document, SampleSlice::U8(&[0; 12]))
+                .expect("writes")
+                .0;
+            let card = fits
+                .chunks(80)
+                .find(|c| c.starts_with(b"KEY     = "))
+                .expect("the card");
+            let card = std::str::from_utf8(&card[10..]).expect("ASCII");
+            assert!(card.starts_with(&got), "{value:?}: {got} against {card}");
+        }
+    }
+
+    /// `BSCALE`, `BZERO` and `BLANK` beside flipped samples are not written; beside samples
+    /// stored as given, they are text like any keyword.
+    #[test]
+    fn scaling_cards_beside_flipped_samples_are_not_written() {
+        let cards = [lit("BSCALE", "1"), lit("BZERO", "32768"), lit("BLANK", "0")];
+        let mut flipped = image(SampleFormat::I16, 2, 2, 1)
+            .with_fits_scaling(1.0, 32768.0)
+            .expect("a pair");
+        flipped.keywords_mut().extend(cards.clone());
+        let mut plain = image(SampleFormat::U16, 2, 2, 1);
+        plain.keywords_mut().extend(cards);
+        for conformance in BOTH {
+            let text = header(&unit(
+                &stated(conformance),
+                &Document::from(flipped.clone()),
+            ));
+            for name in ["BSCALE", "BZERO", "BLANK"] {
+                assert!(!text.contains(&format!(r#"name="{name}""#)), "{text}");
+            }
+            assert!(text.contains(r#"sampleFormat="UInt16""#), "{text}");
+            let text = header(&unit(&stated(conformance), &Document::from(plain.clone())));
+            for name in ["BSCALE", "BZERO", "BLANK"] {
+                assert!(text.contains(&format!(r#"name="{name}""#)), "{text}");
+            }
+        }
+    }
+
+    /// § Properties: at the scope of its list; a `String` as character data in a start and an
+    /// end tag, empty included; any other type's text in `value` as stated, never re-rendered;
+    /// the canonical type name; `format` and `comment` when stated; `Processing:History` as
+    /// stated.
+    #[test]
+    fn properties_are_written_at_their_scope_as_stated() {
+        let mut spec = u8_image();
+        let list = spec.properties_mut();
+        list.push(text("P:Empty", PropertyType::String, ""));
+        list.push(text("P:Float", PropertyType::Float64, "1.50"));
+        list.push(text("P:Hex", PropertyType::Int32, "0x1A"));
+        list.push(text("P:Alias", PropertyType::classify("Byte"), "7"));
+        list.push(text("P:Complex", PropertyType::Complex64, "( 1 , -2.50 )"));
+        list.push(
+            text(
+                "P:Time",
+                PropertyType::TimePoint,
+                "2026-01-01T00:00:00.5+01:00",
+            )
+            .with_format("ISO")
+            .with_comment("start"),
+        );
+        list.push(text("Processing:History", PropertyType::String, "step 1"));
+        let mut document = Document::from(spec);
+        document
+            .properties_mut()
+            .push(text("XISF:Title", PropertyType::String, "doc").with_comment("c"));
+        for conformance in BOTH {
+            let text = header(&unit(&stated(conformance), &document));
+            assert!(
+                metadata(&text).ends_with(
+                    r#"<Property id="XISF:Title" type="String" comment="c">doc</Property></Metadata>"#
+                ),
+                "{text}"
+            );
+            let image = images(&text)[0];
+            let (tag, _) = start_tag(image);
+            assert_eq!(
+                &image[tag.len()..],
+                concat!(
+                    r#"<Property id="P:Empty" type="String"></Property>"#,
+                    r#"<Property id="P:Float" type="Float64" value="1.50"/>"#,
+                    r#"<Property id="P:Hex" type="Int32" value="0x1A"/>"#,
+                    r#"<Property id="P:Alias" type="UInt8" value="7"/>"#,
+                    r#"<Property id="P:Complex" type="Complex64" value="( 1 , -2.50 )"/>"#,
+                    r#"<Property id="P:Time" type="TimePoint" value="2026-01-01T00:00:00.5+01:00" format="ISO" comment="start"/>"#,
+                    r#"<Property id="Processing:History" type="String">step 1</Property>"#,
+                    "</Image>"
+                ),
+                "{conformance:?}"
+            );
+        }
+    }
+
+    /// One `Image` per image in document order, and the pixel blocks after the header in the
+    /// same order, contiguous, none shared.
+    #[test]
+    fn one_image_per_image_and_the_blocks_in_order() {
+        let mut document = Document::from(image(SampleFormat::U8, 3, 1, 1));
+        document.push(image(SampleFormat::U16, 2, 2, 1));
+        document.push(image(SampleFormat::F64, 1, 1, 2));
+        document.images_mut()[2].bounds = SampleRange::new(0.0, 1.0);
+        let bytes = unit(&stated(Strict), &document);
+        let text = header(&bytes);
+        let blocks: Vec<(u64, u64)> = images(&text).iter().map(|i| start_tag(i).1).collect();
+        assert_eq!(blocks.iter().map(|b| b.1).collect::<Vec<_>>(), [3, 8, 16]);
+        assert!(blocks[0].0 >= 16 + text.len() as u64);
+        assert_eq!(blocks[1].0, blocks[0].0 + 3);
+        assert_eq!(blocks[2].0, blocks[1].0 + 8);
+        assert_eq!(bytes.len() as u64, blocks[2].0 + 16);
+        let formats: Vec<&str> = images(&text)
+            .iter()
+            .map(|i| {
+                i.split(r#"sampleFormat=""#)
+                    .nth(1)
+                    .expect("a format")
+                    .split('"')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(formats, ["UInt8", "UInt16", "Float64"]);
+    }
+
+    /// A float image with no range under `Lenient` is written with no `bounds`: the writer
+    /// never picks one, whatever the samples.
+    #[test]
+    fn a_float_image_with_no_range_has_no_bounds_under_lenient() {
+        let document = Document::from(image(SampleFormat::F32, 2, 1, 1));
+        let plan = stated(Lenient).plan(&document);
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        writer
+            .write_image(SampleSlice::F32(&[-3.0, 7.5]))
+            .expect("writes");
+        let text = header(&writer.finish().expect("finishes").0);
+        assert!(!text.contains("bounds="), "{text}");
+    }
+
+    /// An integer image: a stated range at the format default is written; none stated, none.
+    #[test]
+    fn a_stated_integer_range_at_the_default_is_written() {
+        let mut spec = u8_image();
+        spec.bounds = SampleRange::new(0.0, 255.0);
+        for conformance in BOTH {
+            let text = header(&unit(&stated(conformance), &Document::from(spec.clone())));
+            assert!(text.contains(r#"bounds="0:255""#), "{text}");
+            let text = header(&unit(&stated(conformance), &Document::from(u8_image())));
+            assert!(!text.contains("bounds="), "{text}");
+        }
+    }
+
+    /// No `uuid`, `imageType` or `id` is generated: an image that states none writes none.
+    #[test]
+    fn nothing_is_generated_for_an_image() {
+        let mut spec = u8_image();
+        spec.keywords_mut()
+            .push(Keyword::string("IMAGETYP", "Light Frame"));
+        let text = header(&unit(&stated(Strict), &Document::from(spec)));
+        for name in [
+            "uuid=",
+            "imageType=",
+            " id=",
+            "ColorFilterArray",
+            "Reference",
+            "uid=",
+        ] {
+            assert!(!images(&text)[0].contains(name), "{name}: {text}");
+        }
     }
 }
