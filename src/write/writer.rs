@@ -1548,4 +1548,35 @@ mod tests {
         assert!(text.contains("2x2x1 U8>U8 planar planar 0kw 0pr; and 2 more. Do not"));
         assert!(text.contains("sink seekable, supply runs;"), "{text}");
     }
+
+    /// A buffer the allocator refuses is `Io` with `OutOfMemory`, naming its size and what it
+    /// was for, and poisons the writer: here the image-sized buffer of a row-interleaved image,
+    /// made too large to reserve.
+    #[test]
+    fn a_refused_allocation_is_out_of_memory() {
+        use crate::spec::FeedOrder;
+        let spec = ImageSpec::new(5, 3, 2, SampleFormat::U16)
+            .expect("sizes")
+            .with_feed_order(FeedOrder::RowInterleaved);
+        let plan = WriteOptions::new(Format::Fits).plan(&Document::from(spec));
+        let mut writer = Writer::from_plan(plan, Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.hdus[0].samples = u64::MAX;
+        let error = writer
+            .write_at(0, SampleSlice::U16(&[1; 5]))
+            .expect_err("refused");
+        match &error {
+            Error::Io(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+            other => panic!("expected Io, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            "i/o error: 18446744073709551615 bytes for the accumulated samples of image 0 could \
+             not be allocated"
+        );
+        match writer.write_at(0, SampleSlice::U16(&[1; 5])) {
+            Err(Error::InvalidRequest(reason)) => assert_eq!(reason, POISONED),
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
 }
