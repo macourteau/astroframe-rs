@@ -165,6 +165,23 @@ release that ships the writer, and the version stays 0.4.1 until then.
   subblock sizes and the creator statements out of range) and each image's sample format and
   scaling against the target. No function the reader calls changed, so no decoded output
   moves: the suite under `--all-features` and under `fits,xisf` passes as it did.
+- The FITS half of the write plan, under `write` and `fits`. The plan lays out every header
+  before it lists a finding: the HDU layout of each `FitsLayout`, with a `Note` where a reread
+  reports keywords where the document does not state them; the keywords the writer owns,
+  compared with the facts they state through the reader's own lexers, the first agreeing copy
+  being the card; `INHERIT = T`, carried under `Conformance::Lenient` only where nothing of the
+  primary reaches the extension through it that the document does not state; and every other
+  keyword through the rule tiers, the records it becomes computed by `fits/encode.rs`, the one
+  keyword layout function the plan and the writer share. Under `Strict` an item FITS 4.0 does
+  not allow is left out, `Conformance`; under `Lenient` it is written and reported
+  `NonConforming` when this crate's reader reads it back. The attributes and properties FITS
+  has no home for are `NotWritten` unless they state the default a reread reports. Every size
+  is computed in checked `u64`, and the output is measured against `WriteOptions::limits` as the
+  reader measures it, one `Note`, `ReaderLimits`, per cap it exceeds. The reader's split of a
+  card into value and comment (`split_value_comment` with `field`), and `comment_text` and
+  `trim_end_lossy`, moved to `src/keyword_text.rs` with their bodies unchanged, so the plan asks that split of the records it lays out. No
+  decoded output moves: no function the reader calls changed body, and the suite under
+  `--all-features` and under `fits,xisf` passes as it did.
 - Constructors on the shared metadata types, under `write`: `Keyword::string`,
   `Keyword::literal`, `Keyword::commentary` and `Keyword::with_comment`; `Property::new`,
   `Property::block`, `Property::with_bytes`, `Property::with_comment` and
