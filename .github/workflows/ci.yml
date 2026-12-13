@@ -425,6 +425,20 @@ jobs:
               || fail "$f, which the reader calls, imports the quoting routine"
           done
 
+          # The writer holds no second parser of keyword value text: whether a keyword states
+          # a logical goes through the reader's `lex_logical`. A hand comparison of value
+          # text with `"T"` or `"F"` (`==`, `!=`, or a match pattern) is that second parser.
+          # The `"T"` and `"F"` literals the writer builds a card from are not compared and
+          # are not matched; only a literal beside a comparison operator, or in a pattern
+          # arm, fails. Comments are stripped, and the scan reads the whole file so a
+          # rustfmt-wrapped expression is one unit.
+          sed 's|//.*||' src/write/plan.rs | perl -0777 -ne '
+              exit(/(?:[=!]=\s*"[TF]"|"[TF]"\s*[=!]=|"[TF]"\s*(?:\||=>))/ ? 1 : 0)' \
+            || fail "src/write/plan.rs compares value text with a \"T\" or \"F\" literal"
+          sed 's|//.*||' src/write/plan.rs | perl -0777 -ne '
+              exit(/Declared::Logical\s*=>[^,\n]*\blex_logical\(/ ? 0 : 1)' \
+            || fail "the Declared::Logical arm of src/write/plan.rs does not call lex_logical"
+
           echo "all grep-shaped criteria pass"
 
   deps-greps:
