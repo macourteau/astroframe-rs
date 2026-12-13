@@ -7,8 +7,11 @@
 //! these to report a keyword; anything that has to know what a decoder will report calls the
 //! same functions, which is the only way the two answers stay one answer.
 //!
-//! Nothing here formats. A function that renders a value and the function that reads one back
-//! never share a file with each other's callers.
+//! Nothing here lays out a record. A function that renders a value and the function that reads
+//! one back never share a file with each other's callers. The writer's half is the inverse of
+//! the reader's, and is kept beside it so the two cannot drift: the quoting rule beside
+//! [`quoted_content`], the §4.2 value predicate beside the lexers it is built from, and the
+//! table of the keywords FITS 4.0 defines, with the type of each.
 
 use std::borrow::Cow;
 
@@ -261,6 +264,480 @@ pub(crate) fn unquote(text: &str) -> Option<Cow<'_, str>> {
     Some(Cow::Owned(content))
 }
 
+/// `bytes[from..to]`, clamped — this module never indexes hostile input.
+pub(crate) fn field(bytes: &[u8], from: usize, to: usize) -> &[u8] {
+    let to = to.min(bytes.len());
+    let from = from.min(to);
+    &bytes[from..to]
+}
+
+/// Split a card body at the comment separator: the first `/` outside a quoted string.
+///
+/// Here rather than beside the card fold because the writer asks the same question of a
+/// record it lays out: whether the reader's split of it returns the value and the comment it
+/// was given.
+pub(crate) fn split_value_comment(body: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut quoted = false;
+    let mut i = 0;
+    while let Some(&b) = body.get(i) {
+        if quoted {
+            if b == b'\'' {
+                if body.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                quoted = false;
+            }
+        } else if b == b'\'' {
+            quoted = true;
+        } else if b == b'/' {
+            return (field(body, 0, i), Some(field(body, i + 1, body.len())));
+        }
+        i += 1;
+    }
+    (body, None)
+}
+
+/// The comment a card carries, if it carries one at all.
+pub(crate) fn comment_text(comment_part: Option<&[u8]>) -> Option<String> {
+    comment_part.map(|text| String::from_utf8_lossy(text).trim().to_owned())
+}
+
+/// Decode text that the character-set rule tolerates: lossily, right-trimmed only.
+pub(crate) fn trim_end_lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes.trim_ascii_end()).into_owned()
+}
+
+// ------------------------------------------------------------------ what only the writer uses
+
+/// Whether `name` is a FITS 4.0 §4.1.2.1 keyword name: one to eight of `A`–`Z`, `0`–`9`, `-`
+/// and `_`. The blank name of commentary is not one; [`is_commentary_name`] has it.
+#[cfg(feature = "write")]
+pub(crate) fn is_name(name: &str) -> bool {
+    (1..=8).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Whether a `HIERARCH` record gives the reader `name` back: [`hierarch`]'s fold collapses
+/// every run of whitespace and stops the name at the first `=`, so the name is exactly the
+/// words it would rebuild. Every character in 0x21 to 0x7E or a single space between two of
+/// them, no `=`.
+#[cfg(feature = "write")]
+pub(crate) fn holds_hierarch(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+        && !name.contains("  ")
+        && name
+            .bytes()
+            .all(|b| b == b' ' || (0x21..=0x7e).contains(&b) && b != b'=')
+}
+
+/// The quoting rule of §4.2.1.1: every quote in a character string doubled.
+#[cfg(feature = "write")]
+pub(crate) fn escape(text: &str) -> Cow<'_, str> {
+    match text.contains('\'') {
+        true => Cow::Owned(text.replace('\'', "''")),
+        false => Cow::Borrowed(text),
+    }
+}
+
+/// Whether trimmed value text is a §4.2 value of a kind other than a character string: a
+/// logical, an integer, a real with an upper-case `E` or `D` exponent, a complex pair, or
+/// empty (the undefined value). The reader lexes each kind with the functions above, which
+/// accept a lower-case exponent; §4.2.4 does not.
+#[cfg(feature = "write")]
+pub(crate) fn is_value(text: &str) -> bool {
+    text.is_empty()
+        || lex_logical(text).is_some() && text.len() == 1
+        || lex_integer(text).is_some()
+        || is_real(text)
+        || is_complex_pair(text)
+}
+
+/// A §4.2.4 real, an integer spelling included: what [`lex_number`] reads, with the exponent
+/// in upper case.
+#[cfg(feature = "write")]
+fn is_real(text: &str) -> bool {
+    lex_number(text).is_some() && !text.contains(['e', 'd'])
+}
+
+/// A §4.2.5 or §4.2.6 complex value, `(real, imaginary)`, with blanks allowed around each
+/// part. The reader has no lexer for a pair, so this is built from the two it has.
+#[cfg(feature = "write")]
+pub(crate) fn is_complex_pair(text: &str) -> bool {
+    let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return false;
+    };
+    let mut parts = inner.split(',');
+    let (Some(real), Some(imaginary), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let part = |p: &str| {
+        let p = p.trim_matches(' ');
+        lex_integer(p).is_some() || is_real(p)
+    };
+    part(real) && part(imaginary)
+}
+
+/// The type a FITS 4.0 definition gives a reserved keyword's value.
+#[cfg(feature = "write")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Declared {
+    String,
+    Logical,
+    Integer,
+    Real,
+}
+
+/// Why a reserved name has no meaning in an image HDU.
+#[cfg(feature = "write")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Family {
+    /// `PTYPEn`, `PSCALn`, `PZEROn` (§6).
+    RandomGroups,
+    /// The keywords that define the structure of a table (§7.2, §7.3).
+    Table,
+    /// The tile-compression set of §10.
+    TileCompression,
+    /// "Must not be used in images" (§9.4.1, §9.4.2).
+    TimeInImages,
+}
+
+/// The standard keywords FITS 4.0 defines in §4.4, §6, §8 (Table 22) and §9, with the type each
+/// definition gives its value, and checked against Appendix C. The commentary names, `END`
+/// and `CONTINUE` carry no type and are not here; the names of [`NEVER_WRITTEN`] are §7's
+/// and §10's.
+///
+/// A lower-case letter is a placeholder: `n`, `i`, `j` and `k` a positive counter, `m` a
+/// parameter index from 0 (§8.2), and a final `a` an optional version letter `A` to `Z`.
+/// Every other character stands for itself. The table and pixel-list forms of Table 22 are in
+/// it, since §8.2 reserves them without forbidding them in an image HDU.
+#[cfg(feature = "write")]
+const STANDARD: &[(&str, Declared)] = {
+    use Declared::{Integer as I, Logical as L, Real as R, String as S};
+    &[
+        // §4.4.1, §4.4.2: the mandatory and the general reserved keywords.
+        ("SIMPLE", L),
+        ("BITPIX", I),
+        ("NAXIS", I),
+        ("NAXISn", I),
+        ("XTENSION", S),
+        ("PCOUNT", I),
+        ("GCOUNT", I),
+        ("EXTEND", L),
+        ("BSCALE", R),
+        ("BZERO", R),
+        ("BUNIT", S),
+        ("BLANK", I),
+        ("DATAMAX", R),
+        ("DATAMIN", R),
+        ("DATE", S),
+        ("ORIGIN", S),
+        ("BLOCKED", L),
+        ("AUTHOR", S),
+        ("REFERENC", S),
+        ("DATE-OBS", S),
+        ("TELESCOP", S),
+        ("INSTRUME", S),
+        ("OBSERVER", S),
+        ("OBJECT", S),
+        ("EPOCH", R),
+        ("EXTNAME", S),
+        ("EXTVER", I),
+        ("EXTLEVEL", I),
+        ("INHERIT", L),
+        ("CHECKSUM", S),
+        ("DATASUM", S),
+        // §6: random groups. `GROUPS` alone has a reading in an image HDU's primary.
+        ("GROUPS", L),
+        ("PTYPEn", S),
+        ("PSCALn", R),
+        ("PZEROn", R),
+        // §8, Table 22: the image forms.
+        ("WCSAXESa", I),
+        ("CTYPEia", S),
+        ("CUNITia", S),
+        ("CRVALia", R),
+        ("CDELTia", R),
+        ("CRPIXja", R),
+        ("CROTAi", R),
+        ("PCi_ja", R),
+        ("CDi_ja", R),
+        ("PVi_ma", R),
+        ("PSi_ma", S),
+        ("WCSNAMEa", S),
+        ("CNAMEia", S),
+        ("CRDERia", R),
+        ("CSYERia", R),
+        ("LONPOLEa", R),
+        ("LATPOLEa", R),
+        ("EQUINOXa", R),
+        ("RADECSYS", S),
+        ("RADESYSa", S),
+        ("RESTFREQ", R),
+        ("RESTFRQa", R),
+        ("RESTWAVa", R),
+        ("SPECSYSa", S),
+        ("SSYSOBSa", S),
+        ("SSYSSRCa", S),
+        ("OBSGEO-X", R),
+        ("OBSGEO-Y", R),
+        ("OBSGEO-Z", R),
+        ("VELOSYSa", R),
+        ("ZSOURCEa", R),
+        ("VELANGLa", R),
+        ("CZPHSia", R),
+        ("CPERIia", R),
+        // Table 22: the binary-table vector and pixel-list forms.
+        ("WCAXna", I),
+        ("iCTYPn", S),
+        ("iCTYna", S),
+        ("TCTYPn", S),
+        ("TCTYna", S),
+        ("iCUNIn", S),
+        ("iCUNna", S),
+        ("TCUNIn", S),
+        ("TCUNna", S),
+        ("iCRVLn", R),
+        ("iCRVna", R),
+        ("TCRVLn", R),
+        ("TCRVna", R),
+        ("iCDLTn", R),
+        ("iCDEna", R),
+        ("TCDLTn", R),
+        ("TCDEna", R),
+        ("jCRPXn", R),
+        ("jCRPna", R),
+        ("TCRPXn", R),
+        ("TCRPna", R),
+        ("iCROTn", R),
+        ("TCROTn", R),
+        ("ijPCna", R),
+        ("TPCn_ka", R),
+        ("TPn_ka", R),
+        ("ijCDna", R),
+        ("TCDn_ka", R),
+        ("TCn_ka", R),
+        ("iPVn_ma", R),
+        ("iVn_ma", R),
+        ("TPVn_ma", R),
+        ("TVn_ma", R),
+        ("iVn_Xa", R),
+        ("iPSn_ma", S),
+        ("iSn_ma", S),
+        ("TPSn_ma", S),
+        ("TSn_ma", S),
+        ("WCSNna", S),
+        ("WCSna", S),
+        ("TWCSna", S),
+        ("iCNAna", S),
+        ("TCNAna", S),
+        ("iCRDna", R),
+        ("TCRDna", R),
+        ("iCSYna", R),
+        ("TCSYna", R),
+        ("WCSTna", S),
+        ("WCSXna", S),
+        ("LONPna", R),
+        ("LATPna", R),
+        ("EQUIna", R),
+        ("RADEna", S),
+        ("RFRQna", R),
+        ("RWAVna", R),
+        ("SPECna", S),
+        ("SOBSna", S),
+        ("SSRCna", S),
+        ("OBSGXn", R),
+        ("OBSGYn", R),
+        ("OBSGZn", R),
+        ("VSYSna", R),
+        ("ZSOUna", R),
+        ("VANGna", R),
+        ("iCZPHn", R),
+        ("iCZPna", R),
+        ("TCZPHn", R),
+        ("TCZPna", R),
+        ("iCPERn", R),
+        ("iCPRna", R),
+        ("TCPERn", R),
+        ("TCPRna", R),
+        // §9 and Table 22: the date-time keywords. Of the `DATE` names, the ones the standard
+        // names, and not the prefix.
+        ("DATE-AVG", S),
+        ("DATE-BEG", S),
+        ("DATE-END", S),
+        ("DATEREF", S),
+        ("DOBSn", S),
+        ("DAVGn", S),
+        ("MJD-OBS", R),
+        ("MJD-AVG", R),
+        ("MJD-BEG", R),
+        ("MJD-END", R),
+        ("MJDOBn", R),
+        ("MJDAn", R),
+        ("MJDREF", R),
+        ("MJDREFI", I),
+        ("MJDREFF", R),
+        ("JDREF", R),
+        ("JDREFI", I),
+        ("JDREFF", R),
+        ("BEPOCH", R),
+        ("JEPOCH", R),
+        ("TSTART", R),
+        ("TSTOP", R),
+        ("XPOSURE", R),
+        ("TELAPSE", R),
+        ("TIMESYS", S),
+        ("TREFPOS", S),
+        ("TREFDIR", S),
+        ("TRPOSn", S),
+        ("TRDIRn", S),
+        ("PLEPHEM", S),
+        ("TIMEUNIT", S),
+        ("TIMSYER", R),
+        ("TIMRDER", R),
+        ("iCSYEn", R),
+        ("TCSYn", R),
+        ("iCRDEn", R),
+        ("TCRDn", R),
+        ("OBSGEO-B", R),
+        ("OBSGEO-L", R),
+        ("OBSGEO-H", R),
+        ("OBSORBIT", S),
+    ]
+};
+
+/// The reserved names the standard allows outside an image HDU and not in one, by family.
+/// `GROUPS`, `BLOCKED` and `BLANK` depend on their value or their HDU, and the plan judges them.
+#[cfg(feature = "write")]
+const NEVER_WRITTEN: &[(&str, Family)] = {
+    use Family::{RandomGroups, Table, TileCompression, TimeInImages};
+    &[
+        ("PTYPEn", RandomGroups),
+        ("PSCALn", RandomGroups),
+        ("PZEROn", RandomGroups),
+        ("TFIELDS", Table),
+        ("TFORMn", Table),
+        ("TBCOLn", Table),
+        ("TTYPEn", Table),
+        ("TUNITn", Table),
+        ("TSCALn", Table),
+        ("TZEROn", Table),
+        ("TNULLn", Table),
+        ("TDISPn", Table),
+        ("TDIMn", Table),
+        ("THEAP", Table),
+        ("TDMAXn", Table),
+        ("TDMINn", Table),
+        ("TLMAXn", Table),
+        ("TLMINn", Table),
+        // Appendix C's list, and `ZBLANK`, which §10.1.3 defines as a header keyword and the
+        // appendix omits.
+        ("ZIMAGE", TileCompression),
+        ("ZTABLE", TileCompression),
+        ("ZBITPIX", TileCompression),
+        ("ZNAXIS", TileCompression),
+        ("ZNAXISn", TileCompression),
+        ("ZCMPTYPE", TileCompression),
+        ("ZTILEn", TileCompression),
+        ("ZNAMEi", TileCompression),
+        ("ZVALi", TileCompression),
+        ("ZMASKCMP", TileCompression),
+        ("ZQUANTIZ", TileCompression),
+        ("ZDITHER0", TileCompression),
+        ("ZBLANK", TileCompression),
+        ("ZSIMPLE", TileCompression),
+        ("ZEXTEND", TileCompression),
+        ("ZBLOCKED", TileCompression),
+        ("ZTENSION", TileCompression),
+        ("ZPCOUNT", TileCompression),
+        ("ZGCOUNT", TileCompression),
+        ("ZHECKSUM", TileCompression),
+        ("ZDATASUM", TileCompression),
+        ("ZFORMn", TileCompression),
+        ("ZCTYPn", TileCompression),
+        ("ZTILELEN", TileCompression),
+        ("ZTHEAP", TileCompression),
+        ("FZTILELN", TileCompression),
+        ("FZALGOR", TileCompression),
+        ("FZALGn", TileCompression),
+        ("TIMEOFFS", TimeInImages),
+        ("TIMEDEL", TimeInImages),
+        ("TIMEPIXR", TimeInImages),
+    ]
+};
+
+/// Whether `name` matches a pattern of [`STANDARD`] or [`NEVER_WRITTEN`]. `loose` admits any
+/// digit run as a counter, which is how a zero or zero-led counter is told from a name of no
+/// reserved family.
+#[cfg(feature = "write")]
+fn matches(pattern: &[u8], name: &[u8], loose: bool) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'a', [])) => name.is_empty() || matches!(name, [b'A'..=b'Z']),
+        Some((&p @ (b'n' | b'i' | b'j' | b'k' | b'm'), rest)) => {
+            let digits = name.iter().take_while(|b| b.is_ascii_digit()).count();
+            (1..=digits).any(|len| {
+                let counter = &name[..len];
+                let single = counter[0] != b'0' || (p == b'm' && len == 1);
+                (loose || single) && matches(rest, &name[len..], loose)
+            })
+        }
+        Some((&c, rest)) => name.first() == Some(&c) && matches(rest, &name[1..], loose),
+    }
+}
+
+/// The type the standard gives the value of the keyword named `name`, if it defines one.
+#[cfg(feature = "write")]
+pub(crate) fn declared_type(name: &str) -> Option<Declared> {
+    STANDARD
+        .iter()
+        .find(|(pattern, _)| matches(pattern.as_bytes(), name.as_bytes(), false))
+        .map(|&(_, declared)| declared)
+}
+
+/// The family of a reserved name an image HDU may not carry (§ Keywords never written).
+#[cfg(feature = "write")]
+pub(crate) fn never_written(name: &str) -> Option<Family> {
+    NEVER_WRITTEN
+        .iter()
+        .find(|(pattern, _)| matches(pattern.as_bytes(), name.as_bytes(), false))
+        .map(|&(_, family)| family)
+}
+
+/// Whether `name` is a reserved indexed root with a zero or zero-led counter: `NAXIS01`,
+/// `NAXIS0`, `PTYPE01`, `PV1_00`. §4.1.2.1's rule is for a single positive counter, and §8.2's
+/// parameter index `m` runs from 0, so `PV1_0` is a standard keyword. A name of no reserved
+/// family, such as `TEMP01`, is not one.
+#[cfg(feature = "write")]
+pub(crate) fn zero_led(name: &str) -> bool {
+    let roots = STANDARD
+        .iter()
+        .map(|&(pattern, _)| pattern)
+        .chain(NEVER_WRITTEN.iter().map(|&(pattern, _)| pattern));
+    let mut loose = roots.filter(|pattern| {
+        pattern.bytes().any(|b| b"nijkm".contains(&b))
+            && matches(pattern.as_bytes(), name.as_bytes(), true)
+    });
+    loose.next().is_some() && declared_type(name).is_none() && never_written(name).is_none()
+}
+
+/// Whether the standard defines the keyword named `name` (§4.4, §7, §8 Table 22, §9): the
+/// commentary names, `CONTINUE`, `END`, the typed keywords of [`STANDARD`] and the reserved
+/// names of [`NEVER_WRITTEN`]. `CONTINUE` "must not be used with any of the mandatory or
+/// reserved keywords" (§4.2.1.2), so this is what decides whether a string may be continued
+/// under `Strict`.
+#[cfg(feature = "write")]
+pub(crate) fn is_standard(name: &str) -> bool {
+    is_commentary_name(name)
+        || matches!(name, "CONTINUE" | "END")
+        || declared_type(name).is_some()
+        || never_written(name).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +813,158 @@ mod tests {
         assert_eq!(lex_logical("  T "), Some(true));
         for reject in ["", "t", "f", "true", "TF", "1", "0"] {
             assert_eq!(lex_logical(reject), None, "{reject:?} should not lex");
+        }
+    }
+
+    /// The writer's half: what only the writer uses, graded against the standard's own lists.
+    #[cfg(feature = "write")]
+    mod writer {
+        use super::*;
+
+        #[test]
+        fn the_quoting_rule_doubles_every_quote() {
+            assert_eq!(escape("O'Brien"), "O''Brien");
+            assert_eq!(escape("''"), "''''");
+            assert!(matches!(escape("plain"), Cow::Borrowed("plain")));
+        }
+
+        #[test]
+        fn a_name_is_one_to_eight_of_the_name_alphabet() {
+            for name in ["A", "NAXIS1", "DATE-OBS", "A_B-9", "ABCDEFGH"] {
+                assert!(is_name(name), "{name}");
+            }
+            for name in ["", "ABCDEFGHI", "lower", "A B", "A.B", "É"] {
+                assert!(!is_name(name), "{name}");
+            }
+        }
+
+        #[test]
+        fn a_hierarch_name_is_what_the_fold_rebuilds() {
+            for name in ["ESO DET CHIP", "lower", "x.y", "NINECHARS"] {
+                assert!(holds_hierarch(name), "{name}");
+            }
+            for name in ["", " A", "A ", "A  B", "A=B", "A\tB", "É"] {
+                assert!(!holds_hierarch(name), "{name}");
+            }
+        }
+
+        #[test]
+        fn a_value_of_section_4_2_and_only_one() {
+            for text in [
+                "",
+                "T",
+                "F",
+                "42",
+                "-7",
+                "+3",
+                "1.5",
+                "1.5E3",
+                "1.5D-3",
+                "(1, 2)",
+                "( 1.0E2 ,-3 )",
+            ] {
+                assert!(is_value(text), "{text}");
+            }
+            for text in [
+                "1.0e-5",
+                "1.5d3",
+                "t",
+                "TT",
+                "2024-01-01",
+                "M31",
+                "(1,2,3)",
+                "(1)",
+                "1'2",
+                "1/2",
+            ] {
+                assert!(!is_value(text), "{text}");
+            }
+        }
+
+        #[test]
+        fn the_complex_pair_takes_blanks_around_each_part() {
+            assert!(is_complex_pair("(1,2)"));
+            assert!(is_complex_pair("(  -1.5E3 ,  2 )"));
+            assert!(!is_complex_pair("(1,)"));
+            assert!(!is_complex_pair("1,2"));
+            assert!(!is_complex_pair("(a,b)"));
+        }
+
+        #[test]
+        fn the_table_gives_each_reserved_keyword_its_type() {
+            use Declared::{Integer, Logical, Real, String};
+            for (name, declared) in [
+                ("OBJECT", String),
+                ("DATE-OBS", String),
+                ("EXTNAME", String),
+                ("EXTEND", Logical),
+                ("BLANK", Integer),
+                ("EXTVER", Integer),
+                ("DATAMAX", Real),
+                ("CRVAL1", Real),
+                ("CRVAL2A", Real),
+                ("CTYPE3", String),
+                ("PC1_2", Real),
+                ("PV1_0", Real),
+                ("PS2_1B", String),
+                ("WCSAXES", Integer),
+                ("1CTYP2", String),
+                ("TCRVL5", Real),
+                ("MJDREFI", Integer),
+                ("TSTART", Real),
+                ("DATEREF", String),
+                ("OBSGEO-B", Real),
+            ] {
+                assert_eq!(declared_type(name), Some(declared), "{name}");
+            }
+            for name in [
+                "DATEFLAG", "EXPTIME", "ROWORDER", "LONGSTRN", "TEMP01", "COMMENT",
+            ] {
+                assert_eq!(declared_type(name), None, "{name}");
+            }
+        }
+
+        #[test]
+        fn the_never_written_families() {
+            for (name, family) in [
+                ("PTYPE1", Family::RandomGroups),
+                ("TFIELDS", Family::Table),
+                ("TFORM12", Family::Table),
+                ("ZIMAGE", Family::TileCompression),
+                ("ZBLANK", Family::TileCompression),
+                ("ZNAME3", Family::TileCompression),
+                ("FZALG2", Family::TileCompression),
+                ("TIMEDEL", Family::TimeInImages),
+            ] {
+                assert_eq!(never_written(name), Some(family), "{name}");
+            }
+            for name in ["GROUPS", "BLOCKED", "BLANK", "OBJECT", "TFORM0"] {
+                assert_eq!(never_written(name), None, "{name}");
+            }
+        }
+
+        #[test]
+        fn a_zero_led_counter_on_a_reserved_root() {
+            for name in [
+                "NAXIS01", "NAXIS0", "PTYPE01", "PV1_01", "PV1_00", "PV01_1", "TFORM0",
+            ] {
+                assert!(zero_led(name), "{name}");
+            }
+            for name in ["PV1_0", "TEMP01", "NAXIS1", "CRVAL10", "OBJECT", "DATE-OBS"] {
+                assert!(!zero_led(name), "{name}");
+            }
+        }
+
+        #[test]
+        fn the_standard_set_is_the_table_and_the_commentary_names() {
+            for name in [
+                "OBJECT", "COMMENT", "", "CONTINUE", "END", "TFIELDS", "DATE",
+            ] {
+                assert!(is_standard(name), "{name}");
+            }
+            for name in ["DATEFLAG", "EXPTIME", "ROWORDER", "LONGSTRN", "TEMP01"] {
+                assert!(!is_standard(name), "{name}");
+            }
         }
     }
 }
