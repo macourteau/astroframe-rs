@@ -496,6 +496,29 @@ jobs:
               || fail "$f compares written bytes and states no creation_time"
           done
 
+          # What grows with arrived bytes is allocated plainly (§ Allocation): the header text
+          # and the buffers of fixed size, the run buffer and the conversion scratch, go
+          # through `plain_buffer` or `Vec::with_capacity` and never through a fallible
+          # reservation, which is kept for the buffers sized from the description before their
+          # samples exist. A line that reserves fallibly (`try_reserve`, or the writer's
+          # `zeroed`, `reserve` or a fallible `allocate`) and names a header, the run buffer or
+          # the scratch fails, except the zero-filled header reservation.
+          hits="$(git ls-files 'src/write/*.rs' | xargs grep -nE \
+                    'try_reserve|(^|[^:_[:alnum:]])(zeroed|reserve|allocate)\(' \
+                  | sed 's|//.*||' \
+                  | grep -iE 'header|run.?buffer|scratch' | grep -viE 'reservation' || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "the header text or a fixed-size buffer is allocated fallibly"; }
+          # The two plain allocators themselves, each read from its signature to the first
+          # closing brace in column 0, comments stripped, reserve nothing fallibly.
+          for fn in plain_buffer conversion_scratch; do
+            body="$(sed 's|//.*||' src/write/writer.rs \
+                    | perl -0777 -ne "print \$1 if /(\nfn $fn\b.*?\n\})/s")"
+            [ -n "$body" ] || fail "src/write/writer.rs has no $fn function"
+            hits="$(printf '%s' "$body" \
+                    | grep -nE 'try_reserve|(^|[^:_[:alnum:]])(zeroed|reserve|allocate)\(' || true)"
+            [ -z "$hits" ] || { echo "$hits"; fail "$fn in src/write/writer.rs allocates fallibly"; }
+          done
+
           echo "all grep-shaped criteria pass"
 
   deps-greps:

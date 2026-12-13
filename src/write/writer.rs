@@ -345,7 +345,7 @@ impl<W: Write> Writer<W> {
                 u64::MAX - bound
             )));
         }
-        let buffer = allocate(RUN_BUFFER, "the run buffer")?;
+        let buffer = plain_buffer(RUN_BUFFER, "the run buffer")?;
         Ok(Writer {
             out: Out {
                 sink,
@@ -674,7 +674,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     fn at_open(&mut self) -> Result<()> {
         if let Some(header) = &self.plan.xisf {
             let length = self.hdus.first().map_or(0, |unit| unit.end);
-            let mut bytes = allocate(length, "the XISF header")?;
+            let mut bytes = plain_buffer(length, "the XISF header")?;
             xisf_header(header, &self.hdus, &mut bytes).map_err(|o| self.failed(o))?;
             self.out.write(&bytes).map_err(|f| self.fault(f))?;
             // One header states every block, so no image's samples wait for one.
@@ -736,7 +736,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let (Some(planned), Some(hdu)) = (self.plan.fits.get(h), self.hdus.get(h)) else {
             return Ok(Vec::new());
         };
-        let mut buffer = allocate(hdu.header, "a FITS header")?;
+        let mut buffer = plain_buffer(hdu.header, "a FITS header")?;
         let records = render_fits(planned, step_4, &mut buffer);
         if records != planned.records {
             let observed = Observed::HeaderRecords {
@@ -874,7 +874,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                     // The scratch of another written format is released before this one is
                     // allocated, so that the writer holds one at a time.
                     *scratch = None;
-                    *scratch = Some(allocate_scratch(output, per_piece)?);
+                    *scratch = Some(conversion_scratch(output, per_piece));
                 }
                 per_piece
             }
@@ -1427,21 +1427,30 @@ fn xisf_header(
     match *header {}
 }
 
-/// A buffer of `bytes` bytes' capacity, allocated fallibly: a refusal is [`Error::Io`] with
-/// [`io::ErrorKind::OutOfMemory`], naming the size and what it was for.
-fn allocate(bytes: u64, what: &str) -> Result<Vec<u8>> {
-    reserve(bytes, what).map(|(buffer, _)| buffer)
+/// A buffer of `bytes` bytes' capacity, allocated plainly: what it holds is the header text,
+/// which grows only with the description the caller supplied, or a buffer of fixed size
+/// (§ Allocation). A size that does not narrow to a `usize` a `Vec` can hold is still refused
+/// as [`reserve`] refuses one, since `Vec::with_capacity` would panic on it.
+fn plain_buffer(bytes: u64, what: &str) -> Result<Vec<u8>> {
+    let narrowed = usize::try_from(bytes)
+        .ok()
+        .filter(|&n| isize::try_from(n).is_ok());
+    match narrowed {
+        Some(capacity) => Ok(Vec::with_capacity(capacity)),
+        None => Err(out_of_memory(bytes, what)),
+    }
 }
 
-/// A buffer of `bytes` zero bytes, allocated as [`allocate`] allocates one.
+/// A buffer of `bytes` zero bytes, allocated fallibly: a refusal is [`Error::Io`] with
+/// [`io::ErrorKind::OutOfMemory`], naming the size and what it was for.
 fn zeroed(bytes: u64, what: &str) -> Result<Vec<u8>> {
     let (mut buffer, length) = reserve(bytes, what)?;
     buffer.resize(length, 0);
     Ok(buffer)
 }
 
-/// An empty buffer with room for `bytes` bytes, and that size narrowed to `usize`: the one
-/// narrowing of a size the writer allocates.
+/// An empty buffer with room for `bytes` bytes, reserved fallibly, and that size narrowed to
+/// `usize`.
 fn reserve(bytes: u64, what: &str) -> Result<(Vec<u8>, usize)> {
     let mut buffer = Vec::new();
     let reserved = usize::try_from(bytes)
@@ -1453,21 +1462,19 @@ fn reserve(bytes: u64, what: &str) -> Result<(Vec<u8>, usize)> {
     }
 }
 
-/// The conversion scratch `K`: `samples` samples of `format`, allocated fallibly.
-fn allocate_scratch(format: SampleFormat, samples: usize) -> Result<Samples> {
+/// The conversion scratch `K`: `samples` samples of `format`, a buffer of fixed size and so
+/// allocated plainly (§ Allocation).
+fn conversion_scratch(format: SampleFormat, samples: usize) -> Samples {
     let mut buffer = Samples::zeroed(format, 0);
     macro_rules! reserve {
         ($($variant:ident),*) => {
             match &mut buffer {
-                $(Samples::$variant(v) => v.try_reserve_exact(samples).is_ok(),)*
+                $(Samples::$variant(v) => v.reserve_exact(samples),)*
             }
         };
     }
-    if reserve!(U8, U16, U32, U64, I16, I32, I64, F32, F64) {
-        Ok(buffer)
-    } else {
-        Err(out_of_memory(CONVERSION_SCRATCH, "the conversion scratch"))
-    }
+    reserve!(U8, U16, U32, U64, I16, I32, I64, F32, F64);
+    buffer
 }
 
 fn out_of_memory(bytes: u64, what: &str) -> Error {
@@ -2113,7 +2120,7 @@ struct WriterShape;
 mod tests {
     use std::io::{self, Write};
 
-    use super::{POISONED, Writer};
+    use super::{POISONED, RUN_BUFFER, Writer, plain_buffer};
     use crate::error::Error;
     use crate::header::Format;
     use crate::metadata::{
@@ -2593,6 +2600,23 @@ mod tests {
         assert!(text.contains("images 18: 2x2x1"), "{text}");
         assert!(text.contains("2x2x1 U8>U8 planar planar 0kw 0pr; and 2 more. Do not"));
         assert!(text.contains("sink seekable, supply runs;"), "{text}");
+    }
+
+    /// A plain buffer of a size no `Vec` can hold is refused as a fallible one is, rather than
+    /// panicking in `Vec::with_capacity`; one of any other size is simply allocated.
+    #[test]
+    fn a_plain_buffer_too_large_for_a_vec_is_out_of_memory() {
+        let error = plain_buffer(u64::MAX, "the XISF header").expect_err("refused");
+        match &error {
+            Error::Io(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+            other => panic!("expected Io, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            "i/o error: 18446744073709551615 bytes for the XISF header could not be allocated"
+        );
+        let buffer = plain_buffer(RUN_BUFFER, "the run buffer").expect("allocated");
+        assert!(buffer.capacity() >= 1);
     }
 
     /// A buffer the allocator refuses is `Io` with `OutOfMemory`, naming its size and what it
