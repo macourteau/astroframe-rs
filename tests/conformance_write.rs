@@ -193,6 +193,11 @@ fn each_rule_the_setting_moves_under_both_values() {
             vec![commentary("HISTORY", "é")],
             "§3.2",
         ),
+        moved(
+            "commentary outside 0x20 to 0x7E under another name",
+            vec![commentary("NOTE", "é")],
+            "§3.2",
+        ),
         Moved {
             lenient: Some(ALTERED_TF),
             ..moved(

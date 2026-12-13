@@ -552,6 +552,13 @@ fn an_owned_cards_comment_is_judged_like_any_comment() {
             assert_eq!(alone(conformance, keyword), want, "{length}");
         }
     }
+    // A blank the reader trims, at either end.
+    for comment in [" width", "width "] {
+        for conformance in BOTH {
+            let keyword = lit("NAXIS1", "4").with_comment(comment);
+            assert_eq!(alone(conformance, keyword), [ALTERED_TF], "{comment:?}");
+        }
+    }
     let accented = lit("BITPIX", "16").with_comment("é");
     assert_eq!(alone(Strict, accented.clone()), [LOST_CONF]);
     assert_eq!(alone(Lenient, accented), [NONCONF]);
