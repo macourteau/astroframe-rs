@@ -2607,6 +2607,64 @@ mod bytes {
         let bytes = write_zeros(&fits(Strict), &document);
         assert!(headers(&bytes)[1].iter().all(|r| !r.starts_with("INHERIT")));
     }
+
+    /// The writer's spelling of a stated pair: an integral value up to 2^64 as its exact
+    /// decimal, the sign of a zero kept; any other the shorter of `Display` and the upper-case
+    /// exponent form; at most 20 characters right-justified to byte 30, a longer one from
+    /// byte 11.
+    #[test]
+    fn a_stated_pair_is_spelled_by_the_writer() {
+        let cases = [
+            (
+                (1e-7, 1e300),
+                [
+                    "BSCALE  =                 1E-7",
+                    "BZERO   =                1E300",
+                ],
+            ),
+            (
+                (1.2345678901234567e-5, -0.0),
+                [
+                    "BSCALE  = 1.2345678901234568E-5",
+                    "BZERO   =                   -0",
+                ],
+            ),
+            (
+                (2.0, 18_446_744_073_709_551_616.0),
+                [
+                    "BSCALE  =                    2",
+                    "BZERO   = 18446744073709551616",
+                ],
+            ),
+            (
+                (-1.0, -9_223_372_036_854_775_808.0),
+                [
+                    "BSCALE  =                   -1",
+                    "BZERO   = -9223372036854775808",
+                ],
+            ),
+            (
+                (0.5, -3.0),
+                [
+                    "BSCALE  =                  0.5",
+                    "BZERO   =                   -3",
+                ],
+            ),
+        ];
+        for ((bscale, bzero), want) in cases {
+            let spec = ImageSpec::new(1, 1, 1, SampleFormat::I16)
+                .expect("sizes")
+                .with_fits_scaling(bscale, bzero)
+                .expect("a finite pair");
+            let bytes = written(
+                &fits(Strict),
+                &Document::from(spec),
+                &[SampleSlice::I16(&[0])],
+            );
+            let records = &headers(&bytes)[0];
+            assert_eq!(records[5..7], want, "({bscale}, {bzero})");
+        }
+    }
 }
 
 /// What the bytes read back as through this crate's reader: the same-format round trip for

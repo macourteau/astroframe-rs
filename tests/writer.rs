@@ -918,3 +918,44 @@ fn the_writer_runs_no_converter() {
         (1, 1)
     );
 }
+
+/// A header is one buffer handed over with one `write`, and samples go out through the
+/// 256 KiB run buffer: runs of one sample reach the sink as writes of 262 144 bytes, then the
+/// rest with the fill when the image completes.
+#[test]
+fn headers_go_out_whole_and_samples_through_the_run_buffer() {
+    let mut document = small();
+    document
+        .keywords_mut()
+        .push(Keyword::string("ORIGIN", "test"));
+    let (sink, log) = Recording::new();
+    let mut writer = fits().plan(&document).sequential(sink).expect("opens");
+    assert_eq!(log.borrow().calls, [Call::Write(2880), Call::Write(2880)]);
+    writer
+        .write_image(SampleSlice::U16(&ramp(15)))
+        .expect("writes");
+    writer.finish().expect("finishes");
+    assert_eq!(log.borrow().calls[2..], [Call::Write(2880), Call::Flush]);
+
+    let (width, height, channels) = (300u32, 300u32, 2u32);
+    let count = (width * height * channels) as usize;
+    let (sink, log) = Recording::new();
+    let document = Document::from(u16_spec(width, height, channels));
+    let mut writer = fits().plan(&document).sequential(sink).expect("opens");
+    let samples = ramp(count);
+    for (i, sample) in samples.iter().enumerate() {
+        writer
+            .write_at(i, SampleSlice::U16(std::slice::from_ref(sample)))
+            .expect("a run");
+    }
+    let data = 2 * count;
+    let unit = data.div_ceil(2880) * 2880;
+    assert_eq!(
+        log.borrow().calls,
+        [
+            Call::Write(2880),
+            Call::Write(262_144),
+            Call::Write(unit - 262_144),
+        ]
+    );
+}
