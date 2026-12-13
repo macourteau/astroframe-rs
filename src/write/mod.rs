@@ -13,7 +13,7 @@ mod samples;
 mod writer;
 
 pub use convert::ConvertContext;
-pub use observe::{NoObserver, SampleObserver};
+pub use observe::{NoObserver, SampleObserver, SampleRun};
 pub use plan::{
     Cause, Change, Effect, Finding, ImageReport, Residency, SinkKind, Subject, Supply, WritePlan,
     WriteReport,

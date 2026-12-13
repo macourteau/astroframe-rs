@@ -12,11 +12,12 @@ use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use super::observe::{NoObserver, SampleObserver};
+use super::observe::{NoObserver, SampleObserver, SampleRun};
 use super::plan::{
     CONVERSION_SCRATCH, FITS_BLOCK, FitsHeader, RUN_BUFFER, SinkKind, Supply, WritePlan,
     WriteReport,
 };
+use super::sample_convert::Function;
 use super::samples::{part, store};
 use super::{
     BlockLocation, Checksum, Compression, Conformance, FitsLayout, FitsStringPadding, WriteOptions,
@@ -206,10 +207,18 @@ const POISONED: &str = "this writer failed earlier and cannot continue";
 /// image's last sample arrives. [`finish`](Self::finish) is the only way a file is completed,
 /// and returns the sink.
 ///
+/// Each accepted run passes, in order, the observer's
+/// [`before_conversion`](SampleObserver::before_conversion), the conversion the plan resolved for
+/// its image if there is one, the observer's
+/// [`after_conversion`](SampleObserver::after_conversion), and then the stored-order bytes and
+/// the sink. A writer an opener returns has no observer; [`with_observer`](Writer::with_observer)
+/// attaches one.
+///
 /// Every misuse is an [`Error::InvalidRequest`] checked before a byte moves, after which the
 /// writer is as it was and the corrected call succeeds. An [`Error::Io`], a failed internal
-/// check, or a panic in a conversion function the plan runs leaves the writer poisoned: every
-/// later call, `finish` included, is [`Error::InvalidRequest`].
+/// check, or a panic in attached code (a conversion function the plan runs, or the observer)
+/// leaves the writer poisoned: every later call, `finish` included, is
+/// [`Error::InvalidRequest`].
 ///
 /// Dropping a writer writes nothing to the sink, so a file whose writer is dropped before
 /// `finish` holds what was written up to then.
@@ -217,8 +226,10 @@ const POISONED: &str = "this writer failed earlier and cannot continue";
 pub struct Writer<W: Write, O: SampleObserver = NoObserver> {
     out: Out<W>,
     plan: WritePlan,
-    #[allow(dead_code)]
     observer: O,
+    /// Whether `with_observer` attached the observer, for the message of a failed internal
+    /// check.
+    observed: bool,
     /// Each HDU of the file, in file order.
     hdus: Vec<Hdu>,
     /// The image the next samples belong to; the image count once every image is complete.
@@ -233,7 +244,8 @@ pub struct Writer<W: Write, O: SampleObserver = NoObserver> {
     supply: Option<Supply>,
     /// `S`: an image fed in an order its storage does not have, accumulated in stored bytes.
     held: Vec<u8>,
-    /// `K`: what one call of a conversion function returns.
+    /// `K`: what the conversion returns for one piece of a run, allocated when the first
+    /// converted samples arrive and reused for every later piece.
     scratch: Option<Samples>,
 }
 
@@ -327,6 +339,7 @@ impl<W: Write> Writer<W> {
             },
             plan,
             observer: NoObserver,
+            observed: false,
             hdus,
             image: 0,
             done: 0,
@@ -336,6 +349,45 @@ impl<W: Write> Writer<W> {
             held: Vec::new(),
             scratch: None,
         })
+    }
+
+    /// The same writer, lending its runs to `observer` (see [`SampleObserver`]). It cannot fail,
+    /// and it takes effect from the next run the writer accepts: samples accepted before it are
+    /// not shown to it, so an observer of a whole file is attached before the first sample.
+    ///
+    /// The writer owns `observer` and [`finish`](Writer::finish) drops it. A caller that wants
+    /// the results passes `&mut` its observer and reads it once `finish` has consumed the
+    /// writer, or once a failed writer is dropped. An observer changes nothing written: the
+    /// bytes and the report are those of the same write with none.
+    pub fn with_observer<O: SampleObserver>(self, observer: O) -> Writer<W, O> {
+        let Writer {
+            out,
+            plan,
+            observer: NoObserver,
+            observed: _,
+            hdus,
+            image,
+            done,
+            headers,
+            poisoned,
+            supply,
+            held,
+            scratch,
+        } = self;
+        Writer {
+            out,
+            plan,
+            observer,
+            observed: true,
+            hdus,
+            image,
+            done,
+            headers,
+            poisoned,
+            supply,
+            held,
+            scratch,
+        }
     }
 }
 
@@ -679,10 +731,13 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         Ok(buffer)
     }
 
-    /// Accepts samples of the current image at channel-planar `offset`, checked by station 3:
-    /// the header first when they are its first, then the samples through the conversion the
-    /// plan holds for the image, if any, into stored bytes, and the image completed when they
-    /// are its last.
+    /// Accepts samples of the current image at channel-planar `offset`, checked by station 3.
+    ///
+    /// The run is cut into pieces that each lie in one channel and, under a conversion, fit the
+    /// scratch. Each piece is shown to the observer as supplied, converted by the function the
+    /// plan holds for the image if any, shown again in the written format, and then stored: the
+    /// image's header first when the piece is its first, and the image completed when the run
+    /// holds its last sample.
     fn accept(&mut self, offset: usize, samples: SampleSlice<'_>, accumulate: bool) -> Result<()> {
         let image = self.image;
         let dataless = usize::from(self.plan.fits.first().is_some_and(|h| h.image.is_none()));
@@ -691,9 +746,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let held = self.holds_data_unit(image + dataless);
         let accumulate = accumulate || held;
         // A header goes out when its image's first samples arrive; the first went out at open.
-        if self.done == 0 && self.headers == image + dataless && !held {
-            self.write_header()?;
-        }
+        let header = self.done == 0 && self.headers == image + dataless && !held;
         let report = &self.plan.report.images()[image];
         let (flip, stored) = (report.unsigned_offset(), report.stored_format());
         if accumulate && self.held.is_empty() {
@@ -708,40 +761,102 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             width: stored.bytes() as usize,
             accumulate,
         };
-        match self.plan.conversions.get(image).and_then(Option::as_ref) {
-            None => {
-                place
-                    .samples(&mut self.out, &mut self.held, offset, samples)
-                    .map_err(|f| self.fault(f))?;
-            }
-            Some(function) => {
-                let output = function.output();
-                let per_call = (CONVERSION_SCRATCH / u64::from(output.bytes())) as usize;
-                if self.scratch.as_ref().is_none_or(|s| s.format() != output) {
-                    self.scratch = Some(scratch(output, per_call)?);
-                }
-                let mut at = 0;
-                while at < samples.len() {
-                    let to = samples.len().min(at + per_call);
-                    let Some(out) = self.scratch.as_mut() else {
-                        break;
-                    };
-                    // A panic in the caller's function unwinds with the writer poisoned.
-                    self.poisoned = true;
-                    let converted = function.convert(part(samples, at, to), out);
-                    self.poisoned = false;
-                    if converted {
-                        place
-                            .samples(&mut self.out, &mut self.held, offset + at, out.as_slice())
-                            .map_err(|f| fault(&self.plan, &self.out, self.supply, f))?;
-                    }
-                    at = to;
-                }
-            }
+        // The function and the scratch are taken out of the writer for the run, so that the
+        // header can be written between the taps and the placement of the first piece; both
+        // are put back whatever the outcome. A panic leaves them out, on a poisoned writer.
+        let function = self.plan.conversions.get_mut(image).and_then(Option::take);
+        let mut scratch = self.scratch.take();
+        let result = self.stream(
+            offset,
+            samples,
+            function.as_ref(),
+            &mut scratch,
+            place,
+            header,
+        );
+        if let Some(slot) = self.plan.conversions.get_mut(image) {
+            *slot = function;
         }
+        self.scratch = scratch;
+        result?;
         self.done += samples.len();
         if self.done == self.sample_count() {
             self.complete(image + dataless)?;
+        }
+        Ok(())
+    }
+
+    /// The pieces of an accepted run through the taps, the conversion and placement.
+    fn stream(
+        &mut self,
+        offset: usize,
+        samples: SampleSlice<'_>,
+        function: Option<&Function>,
+        scratch: &mut Option<Samples>,
+        place: Place,
+        mut header: bool,
+    ) -> Result<()> {
+        let image = self.image;
+        // Station 1 fitted the image's sample count in a `usize`, so a plane does too.
+        let plane = self
+            .plan
+            .document
+            .images()
+            .get(image)
+            .map_or(usize::MAX, |s| s.width() as usize * s.height() as usize);
+        let per_piece = match function {
+            None => usize::MAX,
+            Some(function) => {
+                let output = function.output();
+                let per_piece = (CONVERSION_SCRATCH / u64::from(output.bytes())) as usize;
+                if scratch.as_ref().is_none_or(|s| s.format() != output) {
+                    // The scratch of another written format is released before this one is
+                    // allocated, so that the writer holds one at a time.
+                    *scratch = None;
+                    *scratch = Some(allocate_scratch(output, per_piece)?);
+                }
+                per_piece
+            }
+        };
+        let mut at = 0;
+        while at < samples.len() {
+            let position = offset + at;
+            let channel = position / plane;
+            let channel_end = (channel + 1).saturating_mul(plane) - offset;
+            let to = samples
+                .len()
+                .min(channel_end)
+                .min(at.saturating_add(per_piece));
+            let piece = part(samples, at, to);
+            let channel = channel as u32;
+            // Attached code runs with the writer poisoned, so that a panic in it unwinds out of
+            // the call and leaves every later call `InvalidRequest`.
+            self.poisoned = true;
+            self.observer
+                .before_conversion(SampleRun::new(image, channel, position, piece));
+            let written = match (function, scratch.as_mut()) {
+                (None, _) => Some(piece),
+                (Some(function), Some(out)) => function.convert(piece, out).then(|| out.as_slice()),
+                (Some(_), None) => None,
+            };
+            self.poisoned = false;
+            // Station 3 checked the run's format and the scratch is of the function's output,
+            // so the function always runs. Were it not to, nothing is placed, and the check of
+            // the data unit's end reports the shortfall.
+            if let Some(written) = written {
+                self.poisoned = true;
+                self.observer
+                    .after_conversion(SampleRun::new(image, channel, position, written));
+                self.poisoned = false;
+                if header {
+                    self.write_header()?;
+                    header = false;
+                }
+                place
+                    .samples(&mut self.out, &mut self.held, position, written)
+                    .map_err(|f| fault(&self.plan, &self.out, self.supply, self.observed, f))?;
+            }
+            at = to;
         }
         Ok(())
     }
@@ -813,22 +928,35 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     }
 
     fn fault(&self, f: Fault) -> Error {
-        fault(&self.plan, &self.out, self.supply, f)
+        fault(&self.plan, &self.out, self.supply, self.observed, f)
     }
 
     /// A failed internal check, reported with the facts of this write.
     fn failed(&self, observed: Observed) -> Error {
-        Failure::new(&self.plan, self.out.kind(), self.supply, false, observed).into_error()
+        Failure::new(
+            &self.plan,
+            self.out.kind(),
+            self.supply,
+            self.observed,
+            observed,
+        )
+        .into_error()
     }
 }
 
 /// A fault in the sink, or of a check its writes made, as the error it is. A free function, so
 /// that a call holding a borrow of the writer's plan can make one.
-fn fault<W: Write>(plan: &WritePlan, out: &Out<W>, supply: Option<Supply>, fault: Fault) -> Error {
+fn fault<W: Write>(
+    plan: &WritePlan,
+    out: &Out<W>,
+    supply: Option<Supply>,
+    observer: bool,
+    fault: Fault,
+) -> Error {
     match fault {
         Fault::Io(error) => Error::Io(error),
         Fault::Check(observed) => {
-            Failure::new(plan, out.kind(), supply, false, observed).into_error()
+            Failure::new(plan, out.kind(), supply, observer, observed).into_error()
         }
     }
 }
@@ -1072,7 +1200,7 @@ fn allocate(bytes: u64, what: &str) -> Result<Vec<u8>> {
 }
 
 /// The conversion scratch `K`: `samples` samples of `format`, allocated fallibly.
-fn scratch(format: SampleFormat, samples: usize) -> Result<Samples> {
+fn allocate_scratch(format: SampleFormat, samples: usize) -> Result<Samples> {
     let mut buffer = Samples::zeroed(format, 0);
     macro_rules! reserve {
         ($($variant:ident),*) => {
@@ -1555,6 +1683,68 @@ impl fmt::Display for Failure {
 ///
 /// ```compile_fail
 /// fn f<S>(w: &mut astroframe::Writer<Vec<u8>>, r: &mut astroframe::Reader<S>) { let _ = w.copy_image(r); }
+/// ```
+///
+/// An observer is attached at most once: `with_observer` is on the unobserved writer only.
+///
+/// ```compile_fail
+/// struct Counts;
+/// impl astroframe::SampleObserver for Counts {}
+/// fn f(w: astroframe::Writer<Vec<u8>>) {
+///     let _ = w.with_observer(Counts).with_observer(Counts);
+/// }
+/// ```
+///
+/// The options and the plan know no observer, and `residency` does not ask about one.
+///
+/// ```compile_fail
+/// let _ = astroframe::WriteOptions::new(astroframe::Format::Fits)
+///     .with_observer(astroframe::NoObserver);
+/// ```
+///
+/// ```compile_fail
+/// fn f(p: astroframe::WritePlan) { let _ = p.with_observer(astroframe::NoObserver); }
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::{NoObserver, SinkKind, Supply, WritePlan};
+/// fn f(p: &WritePlan) { let _ = p.residency(SinkKind::Sequential, Supply::Whole, NoObserver); }
+/// ```
+///
+/// `finish` drops an owned observer and does not return it, and the writer has no accessor for
+/// one.
+///
+/// ```compile_fail
+/// fn f(w: astroframe::Writer<Vec<u8>>) -> astroframe::Result<()> {
+///     let (_sink, _report, _observer) = w.finish()?;
+///     Ok(())
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn f(w: astroframe::Writer<Vec<u8>>) { let _ = w.observer(); }
+/// ```
+///
+/// A tap returns nothing, a run's samples are a shared borrow, and its state is private.
+///
+/// ```compile_fail
+/// struct Stops;
+/// impl astroframe::SampleObserver for Stops {
+///     fn before_conversion(&mut self, _: astroframe::SampleRun<'_>) -> bool { true }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// struct Edits;
+/// impl astroframe::SampleObserver for Edits {
+///     fn before_conversion(&mut self, run: astroframe::SampleRun<'_>) {
+///         if let astroframe::SampleSlice::U16(v) = run.samples() { v[0] = 1; }
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn f(run: astroframe::SampleRun<'_>) -> usize { run.start }
 /// ```
 ///
 /// A failed `finish` returns neither the sink nor the report.

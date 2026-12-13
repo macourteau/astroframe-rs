@@ -324,6 +324,6 @@ pub use spec::{Document, FeedOrder, ImageSpec};
 pub use write::{
     BlockLocation, Cause, Change, Checksum, Codec, Compression, Conformance, Conversion,
     ConvertContext, Effect, Finding, FitsLayout, FitsStringPadding, ImageReport, NoObserver,
-    Residency, SampleConverter, SampleObserver, SinkKind, Subblocks, Subject, Supply, WriteOptions,
-    WritePlan, WriteReport, Writer,
+    Residency, SampleConverter, SampleObserver, SampleRun, SinkKind, Subblocks, Subject, Supply,
+    WriteOptions, WritePlan, WriteReport, Writer,
 };
