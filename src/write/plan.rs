@@ -6590,11 +6590,14 @@ mod tests {
 
     // ---------------------------------------------------------------- residency
 
+    #[cfg(any(feature = "fits", feature = "xisf"))]
     const R: u64 = RUN_BUFFER;
     /// A FITS header of these documents: under 36 records, one block, held while it is laid out.
     #[cfg(feature = "fits")]
     const H: u64 = FITS_BLOCK;
+    #[cfg(any(feature = "fits", feature = "xisf"))]
     const SINKS: [SinkKind; 2] = [SinkKind::Seekable, SinkKind::Sequential];
+    #[cfg(any(feature = "fits", feature = "xisf"))]
     const SUPPLIES: [Supply; 2] = [Supply::Whole, Supply::Runs];
 
     fn spec(width: u32, height: u32, channels: u32) -> ImageSpec {
@@ -6602,6 +6605,7 @@ mod tests {
     }
 
     /// Two images, of `S` 30 and 96 bytes: `ΣS` is 126.
+    #[cfg(any(feature = "fits", feature = "xisf"))]
     fn two_images() -> Document {
         let mut document = Document::from(spec(5, 3, 1));
         document.push(spec(4, 4, 3));
@@ -6619,12 +6623,14 @@ mod tests {
 
     /// `H` of an XISF plan: the header's upper bound, `F + 20n`, which § Streaming and memory
     /// counts whole.
+    #[cfg(feature = "xisf")]
     fn h(options: &WriteOptions, document: &Document) -> u64 {
         let plan = super::plan(options, document);
         assert!(plan.unit.header > 0);
         plan.unit.header
     }
 
+    #[cfg(any(feature = "fits", feature = "xisf"))]
     fn every(options: &WriteOptions, document: &Document, want: Residency) {
         for sink in SINKS {
             for supply in SUPPLIES {
@@ -6637,6 +6643,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "xisf")]
     fn e(codec: Codec) -> u64 {
         encoder_state(resolve(Compression::new(codec), SampleFormat::U16, 1))
     }
@@ -6663,6 +6670,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "xisf")]
     #[test]
     fn plain_and_checksummed_xisf() {
         let document = two_images();
@@ -6685,10 +6693,12 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "xisf")]
     fn compressed(compression: Compression) -> WriteOptions {
         WriteOptions::new(Format::Xisf).with_compression(compression)
     }
 
+    #[cfg(feature = "xisf")]
     #[test]
     fn shuffled_whole_holds_the_image_and_a_buffer_its_size() {
         let document = two_images();
@@ -6719,6 +6729,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "xisf")]
     #[test]
     fn shuffled_split_streams_a_whole_image_to_a_seekable_sink() {
         let document = two_images();
@@ -6751,6 +6762,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "xisf")]
     #[test]
     fn unshuffled_blocks() {
         let document = two_images();
@@ -6797,6 +6809,7 @@ mod tests {
 
     /// An embedded unit is held on every sink and costs the `Sequential` column, with every
     /// block also in the header as text: `4 ⌈S/3⌉` in Base64, `2 S` in Base16.
+    #[cfg(feature = "xisf")]
     #[test]
     fn embedded_blocks_are_header_text_in_a_held_unit() {
         let document = two_images();
@@ -6827,6 +6840,7 @@ mod tests {
         held(&base64_unit, &odd, 20, 0);
     }
 
+    #[cfg(any(feature = "fits", feature = "xisf"))]
     #[test]
     fn runs_in_an_order_the_storage_does_not_have_are_accumulated() {
         let rgb = spec(4, 4, 3);
@@ -6852,29 +6866,34 @@ mod tests {
                 Residency::Streaming { bytes: R + H }
             );
         }
-        let xisf = WriteOptions::new(Format::Xisf);
-        let mut normal = rgb.clone();
-        normal.pixel_storage = Some(PixelStorage::Normal);
-        let planar_feed = Document::from(normal.clone());
-        assert_eq!(
-            residency(&xisf, &planar_feed, SinkKind::Seekable, Supply::Runs),
-            Residency::Image {
-                bytes: R + s + h(&xisf, &planar_feed)
-            },
-            "Normal storage fed planes"
-        );
-        let row_feed = Document::from(normal.with_feed_order(FeedOrder::RowInterleaved));
-        for supply in SUPPLIES {
+        // XISF stores `Normal` channels interleaved.
+        #[cfg(feature = "xisf")]
+        {
+            let xisf = WriteOptions::new(Format::Xisf);
+            let mut normal = rgb.clone();
+            normal.pixel_storage = Some(PixelStorage::Normal);
+            let planar_feed = Document::from(normal.clone());
             assert_eq!(
-                residency(&xisf, &row_feed, SinkKind::Seekable, supply),
-                Residency::Streaming {
-                    bytes: R + 4 * 3 * 2 + h(&xisf, &row_feed)
+                residency(&xisf, &planar_feed, SinkKind::Seekable, Supply::Runs),
+                Residency::Image {
+                    bytes: R + s + h(&xisf, &planar_feed)
                 },
-                "Normal storage fed rows holds one row of every channel"
+                "Normal storage fed planes"
             );
+            let row_feed = Document::from(normal.with_feed_order(FeedOrder::RowInterleaved));
+            for supply in SUPPLIES {
+                assert_eq!(
+                    residency(&xisf, &row_feed, SinkKind::Seekable, supply),
+                    Residency::Streaming {
+                        bytes: R + 4 * 3 * 2 + h(&xisf, &row_feed)
+                    },
+                    "Normal storage fed rows holds one row of every channel"
+                );
+            }
         }
     }
 
+    #[cfg(feature = "xisf")]
     fn with_block(document: &mut Document, length: usize) {
         let block = BlockBytes::new(
             vec![0; length],
@@ -6895,6 +6914,7 @@ mod tests {
     /// Attached property blocks: held under a codec in a held unit, where their subblocks count
     /// toward `n`; the description's own bytes without one; and in a unit that is not held, the
     /// largest one while the opener stores it. An inline one is header text.
+    #[cfg(feature = "xisf")]
     #[test]
     fn property_blocks_in_the_residency() {
         let mut document = two_images();
