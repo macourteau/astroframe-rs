@@ -4,6 +4,12 @@
 //! worded with the reader behaviour that reads it back). One row per rule of § Conformance, in
 //! the order of its table, and the rules no setting moves beside them, which give the same
 //! finding under both values.
+//!
+//! The `xisf_written` module writes the XISF rows: each `Lenient` row is written as stated and
+//! reported `NonConforming` once, each named `Strict` case of the scalar-text table is written or
+//! left out as the table says, and each `Refused` image-attribute row makes every opener return
+//! `Unsupported` before the sink sees a call. Where `read` is on, every unit written there also
+//! passes the criterion 27 check, so it rereads as the plan says.
 
 #![cfg(all(feature = "write", feature = "fits"))]
 
@@ -548,5 +554,425 @@ mod xisf_target {
             detail.contains(&setting) && detail.contains(&value),
             "{detail}"
         );
+    }
+}
+
+#[cfg(feature = "xisf")]
+mod xisf_written {
+    use super::*;
+    use astroframe::{
+        Cfa, ColorSpace, DeclineClass, ImageType, Orientation, Property, PropertyType, Resolution,
+        ResolutionUnit, SampleRange,
+    };
+    use std::sync::Arc;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::common::sinks::Recording;
+    use super::common::xml::assert_xisf_header_parses;
+
+    fn options(conformance: Conformance) -> WriteOptions {
+        WriteOptions::new(Format::Xisf)
+            .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .with_conformance(conformance)
+    }
+
+    fn zeros(spec: &ImageSpec) -> astroframe::Samples {
+        let n = (spec.width() * spec.height() * spec.channels()) as usize;
+        match spec.sample_format() {
+            SampleFormat::F32 => astroframe::Samples::F32(vec![0.0; n]),
+            _ => astroframe::Samples::U8(vec![0; n]),
+        }
+    }
+
+    /// The unit `document` writes under `conformance`, its header text, after the criterion 27
+    /// check where the build reads.
+    fn written(document: &Document, conformance: Conformance) -> String {
+        let options = options(conformance);
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let planned = plan.document().clone();
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for spec in planned.images() {
+            writer.write_image(zeros(spec).as_slice()).expect("writes");
+        }
+        let bytes = writer.finish().expect("finishes").0;
+        assert_xisf_header_parses(&bytes, &planned, "a conformance row");
+        agree(&options, document, &planned);
+        let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        String::from_utf8(bytes[16..16 + length].to_vec()).expect("UTF-8")
+    }
+
+    #[cfg(feature = "read")]
+    fn agree(options: &WriteOptions, document: &Document, planned: &Document) {
+        use super::common::roundtrip::Native;
+        let samples: Vec<Native> = planned
+            .images()
+            .iter()
+            .map(|s| Native::from(zeros(s)))
+            .collect();
+        super::common::agree::assert_query_and_write_agree(options, document, &samples, "a row");
+    }
+
+    #[cfg(not(feature = "read"))]
+    fn agree(_: &WriteOptions, _: &Document, _: &Document) {}
+
+    fn u8_image() -> ImageSpec {
+        ImageSpec::new(2, 1, 1, SampleFormat::U8).expect("sizes")
+    }
+
+    fn with_keywords(keywords: Vec<Keyword>) -> Document {
+        let mut spec = u8_image();
+        spec.keywords_mut().extend(keywords);
+        Document::from(spec)
+    }
+
+    fn with_properties(properties: Vec<Property>) -> Document {
+        let mut spec = u8_image();
+        spec.properties_mut().extend(properties);
+        Document::from(spec)
+    }
+
+    fn with_image(set: impl FnOnce(&mut ImageSpec)) -> Document {
+        let mut spec = u8_image();
+        set(&mut spec);
+        Document::from(spec)
+    }
+
+    fn effects(plan: &WritePlan) -> Vec<Shape> {
+        plan.report()
+            .findings()
+            .iter()
+            .filter(|f| f.subject() != Subject::Document)
+            .map(|f| (f.effect(), f.cause()))
+            .collect()
+    }
+
+    /// Each `Lenient` row of § Conformance on an XISF target: written as stated, the snippet
+    /// the row names in the header, and one `NonConforming` finding; under `Strict` the item
+    /// is not written or the plan is refused, by a `Conformance` finding.
+    #[test]
+    fn each_lenient_row_is_written_as_stated() {
+        let p = Property::new;
+        let mut repeated_id = Document::from(with_image(|s| s.id = Some(Arc::from("same"))));
+        repeated_id.push(with_image(|s| s.id = Some(Arc::from("same"))).images()[0].clone());
+        let mut metadata = Document::from(u8_image());
+        metadata
+            .properties_mut()
+            .push(p("Observation:Object:Name", PropertyType::String, "M31"));
+        let mut defined = Document::from(u8_image());
+        defined
+            .properties_mut()
+            .push(p("XISF:Title", PropertyType::Int32, "5"));
+        let rows: Vec<(&str, Document, &str)> = vec![
+            (
+                "B-1614",
+                with_keywords(vec![lit("low.er", "1")]),
+                r#"name="low.er" value="1""#,
+            ),
+            (
+                "B-1617",
+                with_keywords(vec![lit("CTYPE01", "1")]),
+                r#"name="CTYPE01" value="1""#,
+            ),
+            (
+                "B-1620",
+                with_keywords(vec![commentary("", "text")]),
+                r#"<FITSKeyword name="" value="" comment="text"/>"#,
+            ),
+            (
+                "B-1623",
+                with_keywords(vec![string("KEY", "caf\u{e9}").with_comment("\u{e9}")]),
+                "name=\"KEY\" value=\"'caf\u{e9}'\" comment=\"\u{e9}\"",
+            ),
+            (
+                "B-1627",
+                with_keywords(vec![lit("KEY", "not a value")]),
+                r#"value="not a value""#,
+            ),
+            (
+                "B-1630",
+                with_keywords(vec![lit("COMMENT", "5").with_comment("c")]),
+                r#"<FITSKeyword name="COMMENT" value="5" comment="c"/>"#,
+            ),
+            (
+                "B-1633",
+                with_keywords(vec![commentary("CONTINUE", "text")]),
+                r#"<FITSKeyword name="CONTINUE" value="" comment="text"/>"#,
+            ),
+            (
+                "B-1636",
+                metadata,
+                r#"<Property id="Observation:Object:Name" type="String">M31</Property></Metadata>"#,
+            ),
+            (
+                "B-1638",
+                defined,
+                r#"<Property id="XISF:Title" type="Int32" value="5"/></Metadata>"#,
+            ),
+            (
+                "B-1640",
+                with_properties(vec![p("Instrument:Camera:Gain", PropertyType::Int32, "3")]),
+                r#"<Property id="Instrument:Camera:Gain" type="Int32" value="3"/>"#,
+            ),
+            (
+                "B-1642",
+                with_properties(vec![p("1 bad id", PropertyType::String, "x")]),
+                r#"<Property id="1 bad id" type="String">x</Property>"#,
+            ),
+            (
+                "B-1644",
+                with_properties(vec![
+                    p("P:X", PropertyType::String, "1"),
+                    p("P:X", PropertyType::String, "2"),
+                ]),
+                r#"<Property id="P:X" type="String">1</Property><Property id="P:X" type="String">2</Property>"#,
+            ),
+            (
+                "B-1646",
+                with_properties(vec![p("P:I", PropertyType::Int8, "300")]),
+                r#"<Property id="P:I" type="Int8" value="300"/>"#,
+            ),
+            (
+                "B-1648",
+                with_properties(vec![p("P:V", PropertyType::UI8Vector, "1 2 3")]),
+                r#"<Property id="P:V" type="UI8Vector" value="1 2 3"/>"#,
+            ),
+            (
+                "B-1653",
+                with_properties(vec![p("P:O", PropertyType::classify("Custom"), "x")]),
+                r#"<Property id="P:O" type="Custom" value="x"/>"#,
+            ),
+            (
+                "B-1657",
+                // The catalog's text holds a character no XML document holds, under both values.
+                with_properties(vec![
+                    p(
+                        "AstrometricSolution:ProjectionSystem",
+                        PropertyType::String,
+                        "Gnomonic",
+                    ),
+                    p(
+                        "AstrometricSolution:Catalog",
+                        PropertyType::String,
+                        "a\u{1}b",
+                    ),
+                ]),
+                r#"<Property id="AstrometricSolution:ProjectionSystem" type="String">Gnomonic</Property>"#,
+            ),
+            (
+                "B-1663",
+                with_image(|s| s.color_space = Some(ColorSpace::Rgb)),
+                r#"colorSpace="RGB""#,
+            ),
+            (
+                "B-1667 imageType",
+                with_image(|s| s.image_type = Some(ImageType::classify("Weird"))),
+                r#"imageType="Weird""#,
+            ),
+            (
+                "B-1667 orientation",
+                with_image(|s| s.orientation = Some(Orientation::classify("45"))),
+                r#"orientation="45""#,
+            ),
+            (
+                "B-1671 id",
+                with_image(|s| s.id = Some(Arc::from("1 bad"))),
+                r#"id="1 bad""#,
+            ),
+            (
+                "B-1671 uuid",
+                with_image(|s| s.uuid = Some(Arc::from("NOT-A-UUID"))),
+                r#"uuid="NOT-A-UUID""#,
+            ),
+            ("B-1673", repeated_id, r#"id="same""#),
+            (
+                "B-1675",
+                with_image(|s| s.cfa = Some(Cfa::new("RGBX", 3, 0))),
+                r#"<ColorFilterArray pattern="RGBX" width="3" height="0"/>"#,
+            ),
+            (
+                "B-1677 +Inf",
+                with_image(|s| s.offset = Some(f64::INFINITY)),
+                r#"offset="+Inf""#,
+            ),
+            (
+                "B-1677 DisplayFunction",
+                with_image(|s| {
+                    let odd = astroframe::DisplayChannels {
+                        red_gray: f64::NAN,
+                        green: -f64::NAN,
+                        blue: f64::NEG_INFINITY,
+                        lightness: f64::INFINITY,
+                    };
+                    s.display_function =
+                        Some(astroframe::DisplayFunction::default().with_midtones(odd));
+                }),
+                r#"m="NaN:-nan:-Inf:+Inf""#,
+            ),
+        ];
+        for (row, document, snippet) in &rows {
+            let lenient = options(Conformance::Lenient).plan(document);
+            let nonconforming = effects(&lenient).iter().filter(|e| **e == NONCONF).count();
+            assert!(nonconforming >= 1, "{row}: {}", lenient.report());
+            assert!(
+                effects(&lenient)
+                    .iter()
+                    .all(|e| e.1 != Some(Cause::Conformance)
+                        || !matches!(e.0, Effect::NotWritten | Effect::Refused | Effect::Altered)),
+                "{row}: {}",
+                lenient.report()
+            );
+            let text = written(document, Conformance::Lenient);
+            assert!(text.contains(snippet), "{row}: {snippet} not in {text}");
+            if *row == "B-1673" {
+                assert_eq!(text.matches(snippet).count(), 2, "{row}");
+            }
+            let strict = options(Conformance::Strict).plan(document);
+            assert!(
+                effects(&strict)
+                    .iter()
+                    .any(|e| matches!(e.0, Effect::NotWritten | Effect::Refused)
+                        && e.1 == Some(Cause::Conformance)),
+                "{row}: {}",
+                strict.report()
+            );
+        }
+        // B-1660: a float image with no range, written without one.
+        let float = Document::from(ImageSpec::new(2, 1, 1, SampleFormat::F32).expect("sizes"));
+        let text = written(&float, Conformance::Lenient);
+        assert!(!text.contains("bounds="), "{text}");
+    }
+
+    /// The named `Strict` cases of the scalar-text table.
+    #[test]
+    fn the_named_strict_cases_of_the_scalar_text_table() {
+        let i128_min = i128::MIN.to_string();
+        let u128_max = u128::MAX.to_string();
+        let hex128 = format!("0x8{}", "0".repeat(31));
+        let left_out: [(&str, PropertyType, &str); 4] = [
+            ("B-2872", PropertyType::Int64, "-0x10"),
+            ("B-2873", PropertyType::UInt32, "+0b1"),
+            ("B-2874", PropertyType::Int16, "0x80E950AB"),
+            ("B-2878", PropertyType::UInt8, "-1"),
+        ];
+        for (row, ty, text) in left_out {
+            for ty in [ty, PropertyType::Int8, PropertyType::UInt64] {
+                if row == "B-2874" && ty != PropertyType::Int16
+                    || row == "B-2878" && ty != PropertyType::UInt8
+                {
+                    continue;
+                }
+                let document = with_properties(vec![Property::new("P:N", ty.clone(), text)]);
+                let plan = options(Conformance::Strict).plan(&document);
+                assert_eq!(
+                    effects(&plan),
+                    [LOST_CONF],
+                    "{row} {ty:?}: {}",
+                    plan.report()
+                );
+                assert!(
+                    !written(&document, Conformance::Strict).contains("P:N"),
+                    "{row}"
+                );
+            }
+        }
+        let kept: [(&str, PropertyType, &str); 5] = [
+            ("B-2875", PropertyType::Int128, &i128_min),
+            ("B-2876", PropertyType::Int128, &hex128),
+            ("B-2877", PropertyType::UInt128, &u128_max),
+            ("B-2879", PropertyType::Int32, "0x80E950AB"),
+            ("B-2879", PropertyType::UInt8, "-0"),
+        ];
+        for (row, ty, text) in kept {
+            let document = with_properties(vec![Property::new("P:N", ty.clone(), text)]);
+            let plan = options(Conformance::Strict).plan(&document);
+            assert!(effects(&plan).is_empty(), "{row}: {}", plan.report());
+            let header = written(&document, Conformance::Strict);
+            let snippet = format!(
+                r#"<Property id="P:N" type="{}" value="{text}"/>"#,
+                ty.as_str()
+            );
+            assert!(header.contains(&snippet), "{row}: {header}");
+        }
+        // B-2880: an identifier §11.5.3 defines, stated with its own type: no finding.
+        let document = with_properties(vec![Property::new(
+            "Instrument:Camera:Gain",
+            PropertyType::Float32,
+            "1.5",
+        )]);
+        let plan = options(Conformance::Strict).plan(&document);
+        assert!(effects(&plan).is_empty(), "B-2880: {}", plan.report());
+        assert!(written(&document, Conformance::Strict).contains("Instrument:Camera:Gain"));
+    }
+
+    /// B-2888: each `Refused` row of the image-attribute table, under `Strict`, makes every
+    /// opener return `Unsupported`, whose `decline_class()` says so, before the sink sees a
+    /// call.
+    #[test]
+    fn each_refused_attribute_row_refuses_every_opener() {
+        let float = || ImageSpec::new(2, 1, 1, SampleFormat::F32).expect("sizes");
+        let rows: Vec<(&str, Document)> = vec![
+            ("float with no bounds", Document::from(float())),
+            (
+                "RGB on one channel",
+                with_image(|s| s.color_space = Some(ColorSpace::Rgb)),
+            ),
+            (
+                "imageType",
+                with_image(|s| s.image_type = Some(ImageType::classify("Weird"))),
+            ),
+            (
+                "orientation",
+                with_image(|s| s.orientation = Some(Orientation::classify("45"))),
+            ),
+            ("id", with_image(|s| s.id = Some(Arc::from("1 bad")))),
+            (
+                "uuid",
+                with_image(|s| s.uuid = Some(Arc::from("NOT-A-UUID"))),
+            ),
+            ("CFA", with_image(|s| s.cfa = Some(Cfa::new("RGBX", 3, 0)))),
+            (
+                "non-finite resolution",
+                with_image(|s| {
+                    s.resolution = Some(Resolution::new(f64::INFINITY, 72.0, ResolutionUnit::Inch));
+                }),
+            ),
+            ("repeated id", {
+                let mut d = with_image(|s| s.id = Some(Arc::from("same")));
+                d.push(d.images()[0].clone());
+                d
+            }),
+        ];
+        let mut bounded = float();
+        bounded.bounds = SampleRange::new(0.0, 1.0);
+        assert!(
+            !options(Conformance::Strict)
+                .plan(&Document::from(bounded))
+                .is_refused()
+        );
+        for (row, document) in rows {
+            let plan = || options(Conformance::Strict).plan(&document);
+            assert!(
+                effects(&plan()).contains(&(Effect::Refused, Some(Cause::Conformance))),
+                "{row}: {}",
+                plan().report()
+            );
+            let (sink, log) = Recording::new();
+            let errors = [
+                plan().sequential(sink.clone()).map(drop),
+                plan().seekable(sink).map(drop),
+            ];
+            for error in errors {
+                let error = error.expect_err(row);
+                assert_eq!(common::kind(&error), "Unsupported", "{row}: {error}");
+                assert_eq!(
+                    error.decline_class(),
+                    Some(DeclineClass::Unsupported),
+                    "{row}"
+                );
+            }
+            assert!(log.borrow().calls.is_empty(), "{row}: the sink saw a call");
+            assert!(log.borrow().bytes.is_empty(), "{row}");
+        }
     }
 }

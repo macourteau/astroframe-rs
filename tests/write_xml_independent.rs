@@ -197,3 +197,79 @@ fn a_minimal_unit_parses() {
         assert_xisf_header_parses(&bytes, &document, &format!("{conformance:?}"));
     }
 }
+
+/// *Text survives XML, or is reported*: under both settings, tab, line feed and carriage return
+/// in attribute text are written as character references, and `<`, `&`, both quotes and `]]>`
+/// as text, in attributes and in character data; each rereads as the same characters.
+/// Non-ASCII text in a `FITSKeyword` is left out under `Strict` and written under `Lenient`.
+#[cfg(feature = "read")]
+#[test]
+fn text_survives_xml_or_is_reported() {
+    use astroframe::{Effect, PropertyValue, Reader};
+    let white = "tab\there line\nfeed cr\rend";
+    let markup = "<a & 'b' \"c\"> ]]>";
+    for conformance in [Conformance::Strict, Conformance::Lenient] {
+        let mut spec = ImageSpec::new(1, 1, 1, SampleFormat::U8).expect("sizes");
+        spec.properties_mut().push(
+            Property::new("P:W", PropertyType::Int32, "1")
+                .with_format(white)
+                .with_comment(markup),
+        );
+        spec.properties_mut()
+            .push(Property::new("P:S", PropertyType::String, markup).with_comment(white));
+        spec.keywords_mut()
+            .push(Keyword::string("OBJECT", markup).with_comment(markup));
+        spec.keywords_mut()
+            .push(Keyword::string("CITY", "Montr\u{e9}al").with_comment("caf\u{e9}"));
+        let document = Document::from(spec);
+        let options = WriteOptions::new(Format::Xisf)
+            .with_conformance(conformance)
+            .with_creation_time(UNIX_EPOCH);
+        let plan = options.plan(&document);
+        let city = plan
+            .report()
+            .findings()
+            .iter()
+            .filter(|f| f.image() == Some(0) && f.position() == Some(1))
+            .filter(|f| matches!(f.subject(), astroframe::Subject::Keyword(_)))
+            .map(|f| f.effect())
+            .collect::<Vec<_>>();
+        let (bytes, _) = options
+            .write(Vec::new(), &document, SampleSlice::U8(&[1]))
+            .expect("writes");
+        assert_xisf_header_parses(&bytes, &document, &format!("{conformance:?}"));
+        let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let header = std::str::from_utf8(&bytes[16..16 + length]).expect("UTF-8");
+        assert!(
+            header.contains(r#"format="tab&#9;here line&#10;feed cr&#13;end""#),
+            "{header}"
+        );
+        assert!(header.contains(r#"comment="&lt;a &amp; 'b' &quot;c&quot;&gt; ]]&gt;""#));
+        assert!(header.contains(r#">&lt;a &amp; 'b' "c"&gt; ]]&gt;</Property>"#));
+        assert!(!header.contains("]]>") && !header.contains("CDATA"));
+        let mut reader = Reader::seekable(std::io::Cursor::new(&bytes)).expect("reads");
+        assert!(reader.next_image().expect("an image"));
+        let read = reader.current_header().expect("a header");
+        let w = read.property("P:W").expect("P:W");
+        assert_eq!((w.format(), w.comment()), (Some(white), Some(markup)));
+        let s = read.property("P:S").expect("P:S");
+        assert_eq!(s.comment(), Some(white));
+        assert!(matches!(s.value(), PropertyValue::Text(t) if &**t == markup));
+        let object = read.keyword("OBJECT").expect("OBJECT");
+        assert_eq!((object.value(), object.comment()), (markup, Some(markup)));
+        let city_read = read.keyword("CITY");
+        if conformance == Conformance::Strict {
+            assert_eq!(city, [Effect::NotWritten], "{}", plan.report());
+            assert!(city_read.is_none(), "{header}");
+        } else {
+            {
+                assert_eq!(city, [Effect::NonConforming], "{}", plan.report());
+                let city = city_read.expect("CITY");
+                assert_eq!(
+                    (city.value(), city.comment()),
+                    ("Montr\u{e9}al", Some("caf\u{e9}"))
+                );
+            }
+        }
+    }
+}

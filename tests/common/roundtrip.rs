@@ -261,7 +261,7 @@ mod diff {
     use astroframe::{
         Bounds, BoundsUnavailable, ColorSpace, DisplayFunction, Document, Format, Header,
         ImageReport, ImageSpec, Keyword, Orientation, PixelStorage, Property, PropertyValue,
-        Reader, Resolution, SampleRange, Scaling,
+        Reader, Resolution, SampleFormat, SampleRange, Scaling,
     };
 
     use super::{Native, Tuple, tuple, xisf_tuples};
@@ -633,6 +633,14 @@ mod diff {
             }
             (None, Bounds::FormatDefault(_))
             | (None, Bounds::Unavailable(BoundsUnavailable::NoFormatDefault)) => None,
+            // XISF requires a float image's range (§11.5.1), and the reader names one omitted
+            // as declared unusably: the absence the caller stated, under `Lenient`.
+            (None, Bounds::Unavailable(BoundsUnavailable::InvalidDeclared))
+                if target == Format::Xisf
+                    && matches!(spec.sample_format(), SampleFormat::F32 | SampleFormat::F64) =>
+            {
+                None
+            }
             _ => Some(Loss::Lost),
         };
         if let Some(loss) = bounds {
