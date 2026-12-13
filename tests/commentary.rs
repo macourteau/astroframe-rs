@@ -5,6 +5,7 @@
 //! name. A record under one of them has no value, whatever follows the name. The same keyword
 //! in an XISF `FITSKeyword` element has an empty `value` and its text in `comment`, and is
 //! reported the same way, so a commentary keyword is one thing read from either container.
+//! Where `write` is on, the XISF fixtures are also described, written back and reread.
 
 // The reading API exists under `read`, and each half below needs its format to build a
 // fixture a reader accepts; without `read`, or with neither format, this file compiles to
@@ -274,6 +275,76 @@ mod xisf {
             ("OBSERVER", "", Some("text"))
         );
         assert_ne!(got[0].3, ValueKind::Commentary);
+    }
+
+    /// The writer's half: a commentary keyword read from a hand-built unit, described and
+    /// written back to XISF under `conformance`, rereads as the same tuple.
+    #[cfg(feature = "write")]
+    fn written_back(keywords: &str, conformance: astroframe::Conformance) {
+        use astroframe::{Document, Format, SampleSlice, WriteOptions};
+        let header = header_with(keywords);
+        let read = added(&header, &[]);
+        let document = Document::from_header(&header).expect("describes");
+        let options = WriteOptions::new(Format::Xisf)
+            .with_conformance(conformance)
+            .with_creation_time(std::time::UNIX_EPOCH);
+        let plan = options.plan(&document);
+        assert!(plan.is_lossless(), "{keywords}: {}", plan.report());
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        writer
+            .write_image(SampleSlice::U16(&[1, 2]))
+            .expect("writes");
+        let bytes = writer.finish().expect("finishes").0;
+        assert_eq!(added(&first_header(bytes), &[]), read, "{keywords}");
+    }
+
+    /// `HISTORY` with an empty value and a `comment` attribute: read as commentary whose text
+    /// is the attribute, and written back to XISF as the same tuple.
+    #[cfg(feature = "write")]
+    #[test]
+    fn history_with_an_empty_value_and_a_comment_is_written_back_as_itself() {
+        let keyword = r#"<FITSKeyword name="HISTORY" value="" comment="stacked from 12 subs"/>"#;
+        assert_eq!(
+            added(&header_with(keyword), &[]),
+            vec![commentary("HISTORY", "stacked from 12 subs")]
+        );
+        for conformance in [
+            astroframe::Conformance::Strict,
+            astroframe::Conformance::Lenient,
+        ] {
+            written_back(keyword, conformance);
+        }
+    }
+
+    /// `HISTORY` with an empty value and no `comment` attribute: commentary of the empty text,
+    /// written back as the same tuple.
+    #[cfg(feature = "write")]
+    #[test]
+    fn history_with_an_empty_value_and_no_comment_is_written_back_as_itself() {
+        let keyword = r#"<FITSKeyword name="HISTORY" value=""/>"#;
+        assert_eq!(
+            added(&header_with(keyword), &[]),
+            vec![commentary("HISTORY", "")]
+        );
+        for conformance in [
+            astroframe::Conformance::Strict,
+            astroframe::Conformance::Lenient,
+        ] {
+            written_back(keyword, conformance);
+        }
+    }
+
+    /// An empty `name` and an empty `value`: commentary under the blank name, written back
+    /// under `Lenient` as the same tuple. `Strict` leaves a blank-named XISF keyword out.
+    #[cfg(feature = "write")]
+    #[test]
+    fn a_blank_named_keyword_is_written_back_as_itself_under_lenient() {
+        let keyword = r#"<FITSKeyword name="" value="" comment="under the blank name"/>"#;
+        assert_eq!(
+            added(&header_with(keyword), &[]),
+            vec![commentary("", "under the blank name")]
+        );
+        written_back(keyword, astroframe::Conformance::Lenient);
     }
 
     /// **An assembled `CONTINUE` string is not trimmed at the end of its chain**, here as in
