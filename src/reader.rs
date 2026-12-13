@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::header::{Bounds, BoundsUnavailable, DeclineReason, Format, Geometry, Header};
 use crate::image::Image;
 use crate::limits::{Limits, narrow};
+use crate::metadata::{BlockBytes, PropertyBlock};
 use crate::normalize::{Normalizer, SampleRange};
 use crate::options::DecodeOptions;
 use crate::samples::{SampleSlice, Samples};
@@ -798,6 +799,78 @@ impl<S: Source> Reader<S> {
             )));
         }
         Ok(())
+    }
+
+    // ---------------------------------------------------------- property blocks
+
+    /// The bytes of a block-valued property this reader reported.
+    ///
+    /// `block` is the [`PropertyBlock`] a [`PropertyValue::Block`](crate::PropertyValue::Block)
+    /// of one of this reader's headers carries. The bytes returned are the uncompressed block of
+    /// XISF §10.4, byte for byte: the stored bytes, verified against the block's checksum,
+    /// decompressed and unshuffled as the file declares. Nothing is swapped, whatever
+    /// [`PropertyBlock::byte_order`] says, no number is decoded, and a `String` block is
+    /// returned as stored, valid UTF-8 or not. The one thing checked about the bytes is that a
+    /// vector or matrix is as long as its dimensions say.
+    ///
+    /// Legal whenever the reader can be borrowed, before or after the current image's pixels
+    /// are read, and for a description from any image of this reader, a root `Metadata`
+    /// property's included, across [`Reader::next_image`]. It changes nothing about when
+    /// [`Reader::set_bounds`] and [`Reader::select_channel`] are legal. Each call reads the block
+    /// again: the reader keeps none of the bytes, and the [`BlockBytes`] returned are the
+    /// caller's, usable after the reader is dropped.
+    ///
+    /// A block held in the header (an `inline` or `embedded` location) is available from any
+    /// source at any time.
+    ///
+    /// Each fetch is bounded by [`Limits::property_block_bytes`] and charged against
+    /// [`Limits::property_blocks_total_bytes`] once it is admitted, whether or not it then
+    /// succeeds.
+    ///
+    /// A failed fetch concerns this one property: the reader, the header, the pixels and every
+    /// other block stay readable.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidRequest`] when `block` was reported by another reader, even one over
+    ///   the same bytes.
+    /// - [`Error::Malformed`] when a `compression`, `subblocks` or `checksum` attribute does not
+    ///   parse, when the block's text is not Base64 or Base16, when the subblock sums disagree
+    ///   with the block's sizes, when a vector or matrix decodes to a length other than its
+    ///   dimensions times its item size, and when decompression does not end at exactly the
+    ///   declared size.
+    /// - [`Error::Unsupported`] for an unknown codec or checksum algorithm, and for a block that
+    ///   declares a checksum in a build without the `checksum` feature.
+    /// - [`Error::ChecksumMismatch`] when the digest of the stored bytes differs from the
+    ///   declared one. No byte of such a block is returned, and a compressed one is never
+    ///   decompressed.
+    /// - [`Error::LimitExceeded`] when the block's stored or decoded size is over
+    ///   [`Limits::property_block_bytes`], when admitting it would take this reader past
+    ///   [`Limits::property_blocks_total_bytes`], or when its `subblocks` list or a zstd frame
+    ///   trips [`Limits::subblock_count`] or [`Limits::zstd_window_bytes`].
+    ///
+    /// The checks run in a fixed order, so a block with two faults reports the first: the
+    /// request, the stored-form attributes, the sizes, the per-block cap, the total, then the
+    /// bytes themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn f(reader: &mut astroframe::Reader<impl astroframe::Source>) -> astroframe::Result<()> {
+    /// while reader.next_image()? {
+    ///     let header = reader.current_header()?;
+    ///     for property in header.properties() {
+    ///         if let Some(block) = property.value().as_block() {
+    ///             let bytes = reader.read_property_block(block)?;
+    ///             println!("{}: {} bytes", property.id(), bytes.as_slice().len());
+    ///         }
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn read_property_block(&mut self, block: &PropertyBlock) -> Result<BlockBytes> {
+        let options = &self.options;
+        dispatch!(&mut self.inner, d => d.read_property_block(block, options), Result<BlockBytes>)
     }
 
     // -------------------------------------------------------------- pixel phase

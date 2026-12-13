@@ -15,6 +15,8 @@ pub(crate) mod codec;
 #[cfg(feature = "read")]
 pub(crate) mod decoder;
 #[cfg(feature = "read")]
+pub(crate) mod fetch;
+#[cfg(feature = "read")]
 pub(crate) mod image;
 #[cfg(feature = "read")]
 pub(crate) mod keywords;

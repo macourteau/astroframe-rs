@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::header::{DeclineClass, DeclineReason, Granularity, Header, PixelStorage};
 use crate::limits::{Limits, narrow};
-use crate::metadata::ReaderId;
+use crate::metadata::{BlockBytes, PropertyBlock, ReaderId};
 use crate::options::DecodeOptions;
 use crate::reader::{ChunkMeta, PixelPlan};
 use crate::samples::{SampleFormat, SampleSlice, Samples, slice_samples};
@@ -11,6 +11,7 @@ use crate::source::Source;
 use crate::xisf::block::{self, Codec, Location, PairKind, unshuffled_byte};
 use crate::xisf::cache::decline_from;
 use crate::xisf::codec::{self, Opening, Stream, refit};
+use crate::xisf::fetch::Fetches;
 use crate::xisf::image::{BlockPlan, Occurrence, walk_occurrences};
 use crate::xisf::xml;
 
@@ -229,6 +230,8 @@ pub(crate) struct Decoder {
     /// Set once the current image's samples have been read, which is what makes a re-read
     /// need a seekable source.
     pixels_read: bool,
+    /// This reader's identity and what its property-block fetches have been charged.
+    fetches: Fetches,
 }
 
 // Defined here, beside their one caller: only this decoder keeps a spare sample buffer between
@@ -453,12 +456,9 @@ impl Decoder {
             }
         }
 
-        let mut occurrences = walk_occurrences(
-            &doc,
-            limits,
-            options.equal_length_subblocks,
-            next_reader_id(),
-        )?;
+        let reader = next_reader_id();
+        let mut occurrences =
+            walk_occurrences(&doc, limits, options.equal_length_subblocks, reader)?;
         refuse_attachments_inside_the_header(&mut occurrences, PREAMBLE + declared);
         verify_materialized_blocks(&mut occurrences)?;
 
@@ -469,7 +469,21 @@ impl Decoder {
             pixels: None,
             spare: Spare::default(),
             pixels_read: false,
+            fetches: Fetches::new(reader),
         })
+    }
+
+    /// The bytes of a block-valued property this reader reported, by [`Fetches::fetch`].
+    ///
+    /// Touches nothing of the pixel state: a fetch changes nothing about which read comes
+    /// next, nor about what a pixel read reuses.
+    pub(crate) fn read_property_block(
+        &mut self,
+        block: &PropertyBlock,
+        options: &DecodeOptions,
+    ) -> Result<BlockBytes> {
+        self.fetches
+            .fetch(block, &options.limits, options.equal_length_subblocks)
     }
 
     /// End the current read, keeping its working set for the next.

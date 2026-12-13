@@ -757,6 +757,7 @@ impl std::fmt::Debug for PropertyBlock {
         let d = &*self.description;
         let mut out = f.debug_struct("PropertyBlock");
         out.field("dimensions", &d.dimensions)
+            .field("item_size", &d.item_size)
             .field("byte_order", &d.byte_order);
         match &d.stored {
             BlockStore::Attachment { position, size } => {
@@ -798,6 +799,11 @@ pub(crate) struct ReaderId(pub(crate) u64);
 pub(crate) struct BlockDescription {
     pub(crate) reader: ReaderId,
     pub(crate) dimensions: BlockDimensions,
+    /// The bytes one item of the declared type takes, for a vector or matrix type (§8.4.4.2,
+    /// §8.4.4.5, §8.4.4.6), and `None` for every other type: what the fetch multiplies the
+    /// dimensions by to learn how long the block must be. The type itself stays on the
+    /// `Property`.
+    pub(crate) item_size: Option<u8>,
     pub(crate) byte_order: ByteOrder,
     pub(crate) stored: BlockStore,
     /// Read from the child `Data` element for an `embedded` block and from the `Property`
@@ -815,6 +821,7 @@ pub(crate) struct BlockDescription {
 impl PartialEq for BlockDescription {
     fn eq(&self, other: &Self) -> bool {
         self.dimensions == other.dimensions
+            && self.item_size == other.item_size
             && self.byte_order == other.byte_order
             && self.stored == other.stored
             && self.compression == other.compression
@@ -971,6 +978,7 @@ mod property_blocks {
             description: Arc::new(BlockDescription {
                 reader: ReaderId(reader),
                 dimensions: BlockDimensions::Vector { length: 2 },
+                item_size: Some(1),
                 byte_order: ByteOrder::Big,
                 stored: BlockStore::Attachment { position, size: 2 },
                 compression: None,
@@ -1142,6 +1150,7 @@ mod property_blocks {
             description: Arc::new(BlockDescription {
                 reader: ReaderId(0),
                 dimensions: BlockDimensions::Unspecified,
+                item_size: None,
                 byte_order: ByteOrder::Little,
                 stored: BlockStore::Held {
                     form: HeldForm::Inline,
