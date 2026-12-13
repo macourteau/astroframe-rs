@@ -30,7 +30,7 @@
 // The reading API exists under `read`; without it this file compiles to nothing.
 #![cfg(feature = "read")]
 
-use astroframe::{Bounds, Error, Reader, Samples};
+use astroframe::{Bounds, Error, PropertyValue, Reader, Samples};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -796,4 +796,349 @@ fn xisf_variants_decode_to_the_same_bits_as_the_fits_they_came_from() {
         "no variants were found beside the root frames; this test asserted nothing"
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// ------------------------------------------------------------------ property blocks
+
+/// What the corpus holds in block-valued properties, measured over the XISF frames under the
+/// root: counts and byte sizes, and nothing a property says.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BlockCensus {
+    /// XISF frames swept.
+    frames: usize,
+    /// Frames reporting at least one block-valued property.
+    frames_with_blocks: usize,
+    /// Block-valued properties, each element once.
+    properties: usize,
+    /// The most block-valued properties one frame carries.
+    most_in_one_frame: usize,
+    /// Declared type, by its §8.4.4 name.
+    types: std::collections::BTreeMap<String, usize>,
+    /// Location form: `inline:<encoding>`, `attachment`, `embedded`, or `external`.
+    locations: std::collections::BTreeMap<String, usize>,
+    /// Frames carrying at least one attached property block.
+    frames_with_attachments: usize,
+    /// Elements declaring `compression`.
+    compressed: usize,
+    /// Elements declaring `byteOrder`, whichever value.
+    declaring_byte_order: usize,
+    /// Elements declaring `checksum`.
+    checksummed: usize,
+}
+
+/// The figures the property-blocks design states in § Problem, measured over this corpus.
+///
+/// They are the corpus's, not the crate's, so a corpus that gains a frame carrying a block
+/// changes them; the failure message prints both tables so the figure that moved is the one
+/// to update there.
+fn the_documented_census() -> BlockCensus {
+    let counts = |pairs: &[(&str, usize)]| {
+        pairs
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    BlockCensus {
+        frames: 1391,
+        frames_with_blocks: 419,
+        properties: 2052,
+        most_in_one_frame: 37,
+        types: counts(&[
+            ("F64Matrix", 414),
+            ("F64Vector", 1606),
+            ("String", 30),
+            ("UI32Vector", 2),
+        ]),
+        locations: counts(&[("attachment", 42), ("inline:base64", 2010)]),
+        frames_with_attachments: 3,
+        compressed: 0,
+        declaring_byte_order: 0,
+        checksummed: 1410,
+    }
+}
+
+/// The largest block and the largest per-frame total § Problem states, as written there:
+/// "6.85 MB" and "21 MB". The unit is not named, so a measurement agrees when it rounds to the
+/// figure in either decimal megabytes or mebibytes.
+fn sizes_match(largest_block: usize, largest_frame: usize) -> bool {
+    let rounds_to = |bytes: usize, figure: f64, places: i32| {
+        let scale = 10f64.powi(places);
+        [1e6, 1048576.0]
+            .iter()
+            .any(|unit| ((bytes as f64 / unit) * scale).round() == figure * scale)
+    };
+    rounds_to(largest_block, 6.85, 2) && rounds_to(largest_frame, 21.0, 0)
+}
+
+/// The block-valued `<Property>` elements of one XISF header, read from the header text itself
+/// rather than through the reader: the stored-form attributes this counts (`location`,
+/// `compression`, `byteOrder`, `checksum`) are the fetch's to parse and are not reported, and
+/// an independent count is what shows that the reader reports every element.
+///
+/// A deliberately small scanner over XISF §9's header: each `<Property` start tag, its
+/// attributes read with their quoting, and the element counted as block-valued when it carries
+/// `location` and no `value` (§11.1, where `value` wins). A `<Property` inside a comment or a
+/// CDATA section would be miscounted, and the cross-check against the reader's count is what
+/// would say so.
+fn block_elements(path: &std::path::Path) -> std::io::Result<Vec<Vec<(String, String)>>> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut preamble = [0u8; 16];
+    file.read_exact(&mut preamble)?;
+    if &preamble[..8] != b"XISF0100" {
+        return Ok(Vec::new());
+    }
+    let length = u32::from_le_bytes([preamble[8], preamble[9], preamble[10], preamble[11]]);
+    let mut header = vec![0u8; length as usize];
+    file.read_exact(&mut header)?;
+    let text = String::from_utf8_lossy(&header);
+
+    let mut elements = Vec::new();
+    let mut rest: &str = &text;
+    while let Some(at) = rest.find("<Property") {
+        rest = &rest[at + "<Property".len()..];
+        if !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>') {
+            continue;
+        }
+        let mut attrs = Vec::new();
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() || rest.starts_with('>') || rest.starts_with("/>") {
+                break;
+            }
+            let Some(eq) = rest.find('=') else { break };
+            let name = rest[..eq].trim().to_owned();
+            rest = rest[eq + 1..].trim_start();
+            let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+                break;
+            };
+            rest = &rest[1..];
+            let Some(end) = rest.find(quote) else { break };
+            attrs.push((name, rest[..end].to_owned()));
+            rest = &rest[end + 1..];
+        }
+        let has = |name: &str| attrs.iter().any(|(n, _)| n == name);
+        if has("location") && !has("value") {
+            elements.push(attrs);
+        }
+    }
+    Ok(elements)
+}
+
+/// The class of an error, and never its message: a message may quote the header.
+fn class(e: &Error) -> &'static str {
+    match e {
+        Error::Io(_) => "Io",
+        Error::Malformed(_) => "Malformed",
+        Error::Unsupported(_) => "Unsupported",
+        Error::ChecksumMismatch(_) => "ChecksumMismatch",
+        Error::LimitExceeded(_) => "LimitExceeded",
+        Error::InvalidRequest(_) => "InvalidRequest",
+        _ => "another class",
+    }
+}
+
+/// Criterion 15 of the property-blocks design, *Corpus tier*.
+///
+/// Over a seekable source, every block-valued property in the corpus fetches without error,
+/// and the counts of that design's § Problem are reproduced: the frames, the properties, their
+/// declared types, their location forms, their stored forms and the sizes of the largest block
+/// and of the largest total one frame holds.
+///
+/// **It prints counts and byte sizes, and nothing a property holds**: no value, no identifier,
+/// no attribute text, and for a failure the error's class and not its message, which can quote
+/// the header. The corpus carries observatory coordinates, and some of them are properties.
+///
+/// The reader's report is checked against an independent count of the header's elements, frame
+/// by frame, because "every block-valued property fetches" is only as good as the reader's
+/// reporting every one of them. A `Metadata`-scope property belongs to every image (§11.4), so
+/// it is counted and fetched once per frame, at the first image.
+#[test]
+#[ignore = "needs ASTROFRAME_CORPUS"]
+fn every_property_block_fetches_and_the_counts_hold() {
+    let Some(root) = corpus() else {
+        eprintln!("skipping: ASTROFRAME_CORPUS is unset");
+        return;
+    };
+    if !cfg!(feature = "xisf") {
+        eprintln!("skipping: this build reads no XISF");
+        return;
+    }
+    let files: Vec<std::path::PathBuf> = frames_under(&root)
+        .into_iter()
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xisf"))
+        })
+        .collect();
+
+    let mut census = BlockCensus::default();
+    let mut largest_block = 0usize;
+    let mut largest_frame = 0usize;
+    let mut fetched = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    for path in &files {
+        census.frames += 1;
+        let elements = match block_elements(path) {
+            Ok(elements) => elements,
+            Err(e) => {
+                failures.push(format!("{}: header unreadable ({e})", path.display()));
+                continue;
+            }
+        };
+        let mut reader = match Reader::open(path) {
+            Ok(reader) => reader,
+            Err(e) => {
+                failures.push(format!(
+                    "{}: did not construct ({})",
+                    path.display(),
+                    class(&e)
+                ));
+                continue;
+            }
+        };
+        let mut reported = 0usize;
+        let mut frame_bytes = 0usize;
+        let mut first_image = true;
+        loop {
+            match reader.next_image() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    failures.push(format!(
+                        "{}: did not advance ({})",
+                        path.display(),
+                        class(&e)
+                    ));
+                    break;
+                }
+            }
+            let header = match reader.current_header() {
+                Ok(header) => header,
+                Err(e) => {
+                    failures.push(format!("{}: no header ({})", path.display(), class(&e)));
+                    break;
+                }
+            };
+            for (index, property) in header.properties().iter().enumerate() {
+                if property.scope() == astroframe::PropertyScope::Metadata && !first_image {
+                    continue;
+                }
+                let block = match property.value() {
+                    PropertyValue::Block(block) => block,
+                    PropertyValue::Unavailable(_) => {
+                        reported += 1;
+                        failures.push(format!(
+                            "{}: property {index} is block-valued and reported Unavailable",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                reported += 1;
+                *census
+                    .types
+                    .entry(property.property_type().as_str().to_owned())
+                    .or_default() += 1;
+                match reader.read_property_block(block) {
+                    Ok(bytes) => {
+                        let len = bytes.as_slice().len();
+                        fetched += 1;
+                        largest_block = largest_block.max(len);
+                        frame_bytes += len;
+                    }
+                    Err(e) => failures.push(format!(
+                        "{}: property {index} did not fetch ({})",
+                        path.display(),
+                        class(&e)
+                    )),
+                }
+            }
+            first_image = false;
+        }
+        if reported != elements.len() {
+            failures.push(format!(
+                "{}: the header holds {} block-valued elements and the reader reported {reported}",
+                path.display(),
+                elements.len()
+            ));
+        }
+
+        largest_frame = largest_frame.max(frame_bytes);
+        census.properties += reported;
+        census.most_in_one_frame = census.most_in_one_frame.max(reported);
+        if reported > 0 {
+            census.frames_with_blocks += 1;
+        }
+        let mut attached = false;
+        for attrs in &elements {
+            let attr = |name: &str| {
+                attrs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.as_str())
+            };
+            let location = attr("location").unwrap_or_default();
+            let form = if location.starts_with("inline:") {
+                location.to_owned()
+            } else if location.starts_with("attachment:") || location.starts_with("attached:") {
+                attached = true;
+                "attachment".to_owned()
+            } else if location == "embedded" {
+                "embedded".to_owned()
+            } else {
+                "external".to_owned()
+            };
+            *census.locations.entry(form).or_default() += 1;
+            // An `embedded` block's `compression` sits on its `Data` child (§10.6), which this
+            // scanner does not read. The corpus holds none, and the location count says so.
+            census.compressed += usize::from(attr("compression").is_some());
+            census.declaring_byte_order += usize::from(attr("byteOrder").is_some());
+            census.checksummed += usize::from(attr("checksum").is_some());
+        }
+        census.frames_with_attachments += usize::from(attached);
+    }
+
+    println!(
+        "property blocks: {} XISF frames, {} carrying blocks, {} properties, at most {} in one frame",
+        census.frames, census.frames_with_blocks, census.properties, census.most_in_one_frame
+    );
+    for (name, count) in &census.types {
+        println!("  type      {count:>5} x {name}");
+    }
+    for (form, count) in &census.locations {
+        println!("  location  {count:>5} x {form}");
+    }
+    println!(
+        "  {} frame(s) with attachments; {} compressed, {} declaring byteOrder, {} checksummed",
+        census.frames_with_attachments,
+        census.compressed,
+        census.declaring_byte_order,
+        census.checksummed
+    );
+    println!(
+        "  {fetched} fetched; largest block {largest_block} bytes, largest frame total \
+         {largest_frame} bytes"
+    );
+
+    assert!(
+        failures.is_empty(),
+        "{} property-block failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    let documented = the_documented_census();
+    assert_eq!(
+        census, documented,
+        "the corpus's property blocks differ from the property-blocks design's § Problem \
+         (left: measured, right: documented)"
+    );
+    assert!(
+        sizes_match(largest_block, largest_frame),
+        "largest block {largest_block} bytes and largest frame total {largest_frame} bytes \
+         do not round to the documented 6.85 MB and 21 MB"
+    );
 }
