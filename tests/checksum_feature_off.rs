@@ -278,3 +278,46 @@ fn a_refused_checksummed_property_block_charges_nothing() {
         );
     }
 }
+
+/// Criterion *Every fetch error has its class, in the stated order*, within step 2: a
+/// `compression` that does not parse is judged ahead of a checksum this build cannot verify,
+/// so the block is `Malformed` and not `Unsupported`, in every location form. An embedded
+/// block's `compression` is the `Data` element's, so that form is written out here.
+#[test]
+fn a_malformed_compression_is_judged_ahead_of_an_unverifiable_checksum() {
+    let checksum = checksum_attr("sha-1", STORED);
+    for stored in Stored::ALL {
+        let bytes = match stored {
+            Stored::EmbeddedBase64 | Stored::EmbeddedHex => {
+                let (encoding, text) = if stored == Stored::EmbeddedHex {
+                    ("hex", STORED.iter().map(|b| format!("{b:02x}")).collect())
+                } else {
+                    ("base64", base64(STORED))
+                };
+                Unit::new()
+                    .xml(&format!(
+                        concat!(
+                            r#"<Image geometry="4:3:1" sampleFormat="UInt16" location="embedded">"#,
+                            r#"<Data encoding="base64">{}</Data>"#,
+                            r#"<Property id="P" type="String" {} location="embedded">"#,
+                            r#"<Data encoding="{}" compression="zlib:many">{}</Data>"#,
+                            r#"</Property></Image>"#,
+                        ),
+                        base64(&le_u16(&samples())),
+                        checksum,
+                        encoding,
+                        text,
+                    ))
+                    .build()
+            }
+            _ => unit_with_property(stored, &format!(r#"compression="zlib:many" {checksum}"#)),
+        };
+        let mut reader = Reader::seekable(Cursor::new(bytes)).expect("the unit opens");
+        assert!(reader.next_image().expect("the walk advances"));
+        let header = reader.current_header().expect("the image");
+        let err = reader
+            .read_property_block(block(&header, "P"))
+            .expect_err("refused");
+        assert_eq!(kind(&err), "Malformed", "{stored:?}: {err}");
+    }
+}
