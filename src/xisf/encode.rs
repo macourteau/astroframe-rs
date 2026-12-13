@@ -352,6 +352,14 @@ pub(crate) struct ImageText {
     pub(crate) big_endian: bool,
 }
 
+/// The 16 bytes before the header (§9.2), appended to `out`: the signature, the header's length
+/// in `length` as a little-endian `u32`, and the four reserved bytes, zero.
+pub(crate) fn preamble(length: u32, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"XISF0100");
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+}
+
 impl Header {
     /// What rendering the header takes, counted.
     pub(crate) fn length(&self) -> Length {
@@ -1269,6 +1277,14 @@ mod tests {
             images,
             counted: 0,
         }
+    }
+
+    /// §9.2: the signature, the length little-endian, four zero bytes.
+    #[test]
+    fn the_preamble_is_signature_length_and_reserved() {
+        let mut out = vec![9];
+        preamble(0x0102_0304, &mut out);
+        assert_eq!(out, b"\x09XISF0100\x04\x03\x02\x01\0\0\0\0");
     }
 
     #[test]

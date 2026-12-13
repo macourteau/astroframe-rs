@@ -178,6 +178,7 @@ fn no_silent_loss_for_a_fits_target() {
 /// attribute at its default, beside copies of `BSCALE` and `BZERO`; a float image with a range
 /// and `Gray`; an 8-bit image whose range is the format default. The document states keywords,
 /// an agreeing `EXTEND` and an `END` among them, and two properties.
+#[cfg(feature = "xisf")]
 fn xisf_fixture() -> (Document, Vec<Native>) {
     let mut first = ImageSpec::new(2, 2, 3, SampleFormat::U16).expect("sizes");
     first.bounds = SampleRange::new(0.0, 1000.0);

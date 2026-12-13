@@ -1405,9 +1405,7 @@ fn xisf_header(
     };
     let laid_out = unit.header - 16;
     let field = u32::try_from(laid_out).map_err(|_| Observed::HeaderField { length: laid_out })?;
-    out.extend_from_slice(b"XISF0100");
-    out.extend_from_slice(&field.to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
+    crate::xisf::encode::preamble(field, out);
     let positions: Vec<u64> = blocks.iter().map(|block| block.begin).collect();
     let time = header.time.unwrap_or_else(SystemTime::now);
     header.render(time, &positions, out);
