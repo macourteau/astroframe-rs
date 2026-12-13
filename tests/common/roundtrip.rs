@@ -207,6 +207,19 @@ pub fn tuples<'a>(keywords: impl IntoIterator<Item = &'a Keyword>) -> Vec<Tuple>
     keywords.into_iter().map(tuple).collect()
 }
 
+/// The tuples a keyword sequence rereads as from XISF, which states a comment on every keyword
+/// (§11.6.1): one with none rereads with an empty one, the equivalence the losslessness table
+/// adopts for the target.
+pub fn xisf_tuples<'a>(keywords: impl IntoIterator<Item = &'a Keyword>) -> Vec<Tuple> {
+    keywords
+        .into_iter()
+        .map(|k| {
+            let (name, value, kind, comment) = tuple(k);
+            (name, value, kind, Some(comment.unwrap_or_default()))
+        })
+        .collect()
+}
+
 #[track_caller]
 pub fn assert_same_keywords<'a, 'b>(
     got: impl IntoIterator<Item = &'a Keyword>,

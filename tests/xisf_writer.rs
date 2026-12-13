@@ -46,14 +46,18 @@ fn ramp(n: usize) -> Vec<u16> {
     (0..n).map(|i| (i * 7 + 3) as u16).collect()
 }
 
+/// The unit `document` writes, its header graded by `roxmltree`.
 fn write(options: &WriteOptions, document: &Document, images: &[SampleSlice<'_>]) -> Vec<u8> {
     let plan = options.plan(document);
     assert!(!plan.is_refused(), "{}", plan.report());
+    let planned = plan.document().clone();
     let mut writer = plan.sequential(Vec::new()).expect("opens");
     for samples in images {
         writer.write_image(*samples).expect("writes");
     }
-    writer.finish().expect("finishes").0
+    let bytes = writer.finish().expect("finishes").0;
+    common::xml::assert_xisf_header_parses(&bytes, &planned, "a unit of this suite");
+    bytes
 }
 
 // ------------------------------------------------------------------ a scanner of the unit

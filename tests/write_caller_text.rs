@@ -11,6 +11,14 @@
 //! the data unit where the geometry puts it. `fitsrs` reads every file as one image of the
 //! stated sample, and where `read` is on, this crate's reader rereads the sentinels around the
 //! keyword and nothing else: the keyword as stated, or a finding on it.
+//!
+//! For an XISF header the fields are every text the emitter writes: a keyword's name, value and
+//! comment; a property's identifier, value, format and comment; and the text attributes of an
+//! image, its `ColorFilterArray` and the creator properties. The payloads add a `DOCTYPE`, a
+//! processing instruction and a comment. Each unit is parsed by `roxmltree`, which must find the
+//! stated elements, attributes and text only, and no `DOCTYPE`, processing instruction or
+//! comment; where `read` is on, this crate's reader rereads the item as stated or a finding
+//! names it.
 
 #![cfg(feature = "write")]
 
@@ -219,4 +227,296 @@ mod fits {
 
     #[cfg(not(feature = "read"))]
     fn reread(_: &[u8], _: &Keyword, _: bool, _: &str) {}
+}
+
+#[cfg(feature = "xisf")]
+mod xisf {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use astroframe::{
+        Cfa, Conformance, Document, Effect, Format, ImageSpec, ImageType, Keyword, Orientation,
+        Property, PropertyType, SampleFormat, SampleSlice, Subject, WriteOptions, WritePlan,
+    };
+
+    use super::common::xml::assert_xisf_header_parses;
+
+    /// Text that could alter the structure of an XML document, field by field: markup, the three
+    /// constructs no caller text may introduce, references, the white space attribute-value
+    /// normalization would fold, `]]>`, and characters outside `Char` and outside ASCII.
+    const ANYWHERE: [&str; 18] = [
+        "'",
+        "\"",
+        "a\"b",
+        "/",
+        "END",
+        "<a href='x'>&amp;</a>",
+        "</Image></xisf>",
+        "<!DOCTYPE xisf [<!ENTITY e 'x'>]>",
+        "<?xml-stylesheet href='x'?>",
+        "<!-- c -->",
+        "&e;&#0;&#x41;",
+        "]]>",
+        " lead",
+        "trail ",
+        "a\tb",
+        "a\nb",
+        "a\rb\r\n",
+        "\u{0}\u{1f}\u{7f}\u{e9}\u{fffd}\u{ffff}",
+    ];
+
+    /// One document with `text` in one field, named by the field.
+    fn cases() -> Vec<(String, Document, WriteOptions)> {
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let base = WriteOptions::new(Format::Xisf).with_creation_time(time);
+        let mut out = Vec::new();
+        for text in ANYWHERE {
+            let named = |field: &str| format!("{field} {text:?}");
+            let keyword = |k: Keyword| {
+                let mut spec = sentinels();
+                spec.keywords_mut().insert(1, k);
+                Document::from(spec)
+            };
+            let property = |p: Property| {
+                let mut spec = sentinels();
+                spec.properties_mut().insert(1, p);
+                Document::from(spec)
+            };
+            let attribute = |set: &dyn Fn(&mut ImageSpec)| {
+                let mut spec = sentinels();
+                set(&mut spec);
+                Document::from(spec)
+            };
+            let k = |name, kw| (named(name), keyword(kw), base.clone());
+            out.push(k("keyword name", Keyword::literal(text, "1")));
+            out.push(k("string value", Keyword::string("KEY", text)));
+            out.push(k("bare value", Keyword::literal("KEY", text)));
+            out.push(k("comment", Keyword::string("KEY", "v").with_comment(text)));
+            out.push(k("commentary text", Keyword::commentary("HISTORY", text)));
+            let p = |name, pr| (named(name), property(pr), base.clone());
+            out.push(p(
+                "property id",
+                Property::new(text, PropertyType::String, "v"),
+            ));
+            out.push(p(
+                "String property text",
+                Property::new("Observation:Object:Name", PropertyType::String, text),
+            ));
+            out.push(p(
+                "TimePoint property text",
+                Property::new("Observation:Time:Start", PropertyType::TimePoint, text),
+            ));
+            out.push(p(
+                "property format",
+                Property::new("P:F", PropertyType::String, "v").with_format(text),
+            ));
+            out.push(p(
+                "property comment",
+                Property::new("P:C", PropertyType::String, "v").with_comment(text),
+            ));
+            let a =
+                |name, set: &dyn Fn(&mut ImageSpec)| (named(name), attribute(set), base.clone());
+            out.push(a("id", &|s| s.id = Some(text.into())));
+            out.push(a("uuid", &|s| s.uuid = Some(text.into())));
+            out.push(a("imageType", &|s| {
+                s.image_type = Some(ImageType::classify(text))
+            }));
+            out.push(a("orientation", &|s| {
+                s.orientation = Some(Orientation::classify(text));
+            }));
+            out.push(a("CFA pattern", &|s| s.cfa = Some(Cfa::new(text, 1, 1))));
+            out.push(a("CFA name", &|s| {
+                s.cfa = Some(Cfa::new("RGGB", 2, 2).with_name(text));
+            }));
+            let document = Document::from(sentinels());
+            out.push((
+                named("creator_application"),
+                document.clone(),
+                base.clone().with_creator_application(text),
+            ));
+            out.push((
+                named("creator_os"),
+                document,
+                base.clone().with_creator_os(text),
+            ));
+        }
+        out
+    }
+
+    /// A one-sample image whose keyword and property lists hold a sentinel either side of the
+    /// item under test.
+    fn sentinels() -> ImageSpec {
+        let mut spec = ImageSpec::new(1, 1, 1, SampleFormat::U8).expect("sizes");
+        spec.keywords_mut().push(Keyword::literal("BEFORE", "1"));
+        spec.keywords_mut().push(Keyword::literal("AFTER", "2"));
+        spec.properties_mut()
+            .push(Property::new("P:Before", PropertyType::String, "1"));
+        spec.properties_mut()
+            .push(Property::new("P:After", PropertyType::String, "2"));
+        spec
+    }
+
+    fn write(plan: WritePlan) -> Vec<u8> {
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        writer.write_image(SampleSlice::U8(&[7])).expect("writes");
+        writer.finish().expect("finishes").0
+    }
+
+    /// Under both settings, every case: a refused plan opens nothing, and every unit written
+    /// parses to the stated items only, with no `DOCTYPE`, processing instruction or comment as
+    /// markup, the sentinels in place and the one sample where the header puts it.
+    #[test]
+    fn no_caller_text_changes_the_structure_of_an_xisf_header() {
+        let cases = cases();
+        let mut written = 0;
+        for conformance in [Conformance::Strict, Conformance::Lenient] {
+            for (case, document, options) in &cases {
+                let options = options.clone().with_conformance(conformance);
+                let plan = options.plan(document);
+                let what = format!("{conformance:?}, {case}\n{}", plan.report());
+                if plan.is_refused() {
+                    assert!(plan.sequential(Vec::new()).is_err(), "{what}");
+                    continue;
+                }
+                let planned = plan.document().clone();
+                let bytes = write(plan);
+                assert_xisf_header_parses(&bytes, &planned, &what);
+                let length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                let header = std::str::from_utf8(&bytes[16..16 + length]).expect("UTF-8");
+                // The structure: one root, one `Metadata`, one `Image`, the sentinels in order.
+                let tree = roxmltree::Document::parse(header).expect("parses");
+                let names: Vec<&str> = tree
+                    .descendants()
+                    .filter(|n| n.is_element())
+                    .map(|n| n.tag_name().name())
+                    .collect();
+                let allowed = [
+                    "xisf",
+                    "Metadata",
+                    "Image",
+                    "FITSKeyword",
+                    "Property",
+                    "ColorFilterArray",
+                ];
+                assert!(
+                    names.iter().all(|n| allowed.contains(n)),
+                    "{what}: {names:?}"
+                );
+                assert_eq!(names.iter().filter(|n| **n == "Image").count(), 1, "{what}");
+                assert_eq!(
+                    names.iter().filter(|n| **n == "Metadata").count(),
+                    1,
+                    "{what}"
+                );
+                let image = tree
+                    .descendants()
+                    .find(|n| n.has_tag_name("Image"))
+                    .expect("an image");
+                let keywords: Vec<_> = image
+                    .children()
+                    .filter(|n| n.has_tag_name("FITSKeyword"))
+                    .filter_map(|n| n.attribute("name"))
+                    .collect();
+                assert_eq!(keywords.first(), Some(&"BEFORE"), "{what}");
+                assert_eq!(keywords.last(), Some(&"AFTER"), "{what}");
+                assert!(keywords.len() <= 3, "{what}: {keywords:?}");
+                let properties: Vec<_> = image
+                    .children()
+                    .filter(|n| n.has_tag_name("Property"))
+                    .filter_map(|n| n.attribute("id"))
+                    .collect();
+                assert_eq!(properties.first(), Some(&"P:Before"), "{what}");
+                assert_eq!(properties.last(), Some(&"P:After"), "{what}");
+                assert!(properties.len() <= 3, "{what}: {properties:?}");
+                let position: usize = image
+                    .attribute("location")
+                    .and_then(|l| l.split(':').nth(1))
+                    .and_then(|p| p.parse().ok())
+                    .expect("a position");
+                assert_eq!(bytes.len(), position + 1, "{what}");
+                assert_eq!(bytes[position], 7, "{what}");
+                reread(&bytes, &planned, plan_findings(&options, document), &what);
+                written += 1;
+            }
+        }
+        assert!(
+            written > cases.len(),
+            "{written} units for {} cases",
+            cases.len()
+        );
+    }
+
+    /// The effect a finding states on the item under test, position 1 of the image's keywords
+    /// and of its properties, where it is not written or altered.
+    fn plan_findings(options: &WriteOptions, document: &Document) -> (Option<Effect>, bool) {
+        let plan = options.plan(document);
+        let lost = |keyword: bool| {
+            plan.report()
+                .findings()
+                .iter()
+                .find(|f| {
+                    f.position() == Some(1)
+                        && matches!(f.subject(), Subject::Keyword(_)) == keyword
+                        && matches!(f.effect(), Effect::NotWritten | Effect::Altered)
+                })
+                .map(|f| f.effect())
+        };
+        (lost(true), lost(false).is_some())
+    }
+
+    /// The reread holds the sentinels around the item, and the item as stated unless a finding
+    /// says it was not written.
+    #[cfg(feature = "read")]
+    fn reread(
+        bytes: &[u8],
+        planned: &Document,
+        (keyword, property): (Option<Effect>, bool),
+        what: &str,
+    ) {
+        use super::common::roundtrip::xisf_tuples;
+        let mut reader =
+            astroframe::Reader::sequential(std::io::Cursor::new(bytes)).expect("reads");
+        assert!(reader.next_image().expect("an image"), "{what}");
+        let header = reader.current_header().expect("a header");
+        let spec = &planned.images()[0];
+        let got = xisf_tuples(header.keywords());
+        let want = xisf_tuples(spec.keywords());
+        assert_eq!(got.first(), want.first(), "{what}");
+        assert_eq!(got.last(), want.last(), "{what}");
+        match keyword {
+            // The keyword is left out, or its comment alone is.
+            Some(Effect::NotWritten) if got.len() == want.len() => {
+                let (name, value, kind, _) = &want[1];
+                assert_eq!(
+                    got[1],
+                    (name.clone(), value.clone(), *kind, Some(String::new()))
+                );
+            }
+            Some(Effect::NotWritten) => assert_eq!(got.len(), want.len() - 1, "{what}"),
+            Some(_) => {
+                assert_eq!(got.len(), want.len(), "{what}");
+                assert_ne!(
+                    got[1], want[1],
+                    "{what}: an altered keyword rereads as stated"
+                );
+            }
+            None => assert_eq!(got, want, "{what}"),
+        }
+        assert_eq!(header.image_id(), spec.id.as_deref(), "{what}");
+        assert_eq!(header.image_uuid(), spec.uuid.as_deref(), "{what}");
+        let ids: Vec<&str> = header.properties().iter().map(|p| p.id()).collect();
+        let reread = spec
+            .properties()
+            .iter()
+            .filter(|p| ids.contains(&p.id()))
+            .count();
+        // A property left out is absent; one whose comment alone is left out rereads.
+        let all = spec.properties().len();
+        assert!(
+            reread == all || (property && reread == all - 1),
+            "{what}: {ids:?}"
+        );
+    }
+
+    #[cfg(not(feature = "read"))]
+    fn reread(_: &[u8], _: &Document, _: (Option<Effect>, bool), _: &str) {}
 }

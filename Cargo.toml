@@ -81,6 +81,9 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 sha1 = "0.11"
 sha2 = "0.11"
 sha3 = "0.12"
+# An independent XML parser for *Every written header parses under an independent XML parser*:
+# the writer's own emitter and the reader's `quick-xml` cannot grade each other.
+roxmltree = "0.21"
 
 # One table per file under `examples/`. `required-features` names a direction and never a
 # format: a format that is compiled out is a run-time answer an example reports.

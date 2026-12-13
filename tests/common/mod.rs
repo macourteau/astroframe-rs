@@ -29,6 +29,10 @@ pub mod roundtrip;
 pub mod appendix_a;
 pub mod independent;
 
+// `roxmltree` as an independent parser of a written XISF header; it calls no reader either.
+#[cfg(all(feature = "write", feature = "xisf"))]
+pub mod xml;
+
 // Documents and options for the property test of the write validation order.
 #[cfg(feature = "write")]
 pub mod generate;
