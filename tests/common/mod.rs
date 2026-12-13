@@ -17,6 +17,10 @@
 #[cfg(feature = "read")]
 pub mod xisf;
 
+// Documents and options for the property test of the write validation order.
+#[cfg(feature = "write")]
+pub mod generate;
+
 use astroframe::{Error, Granularity};
 
 // ------------------------------------------------------------------ grading

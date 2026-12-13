@@ -57,11 +57,8 @@ fn refused(cause: Cause, subject: String) -> (Effect, Option<Cause>, String) {
 
 /// Whether this build writes `format`: step 1b refuses every other target.
 fn built(format: Format) -> bool {
-    if format == Format::Fits {
-        cfg!(feature = "fits")
-    } else {
-        cfg!(feature = "xisf")
-    }
+    (format == Format::Fits && cfg!(feature = "fits"))
+        || (format == Format::Xisf && cfg!(feature = "xisf"))
 }
 
 /// Step 1a: no image refuses the plan, `Invalid`, on the document. Step 1 stops the walk once
@@ -925,6 +922,1498 @@ mod xisf_target {
             error.ends_with("; 1 more refusal and 0 losses are in the report"),
             "{error}"
         );
+    }
+}
+
+// ------------------------------------------------------------------ the rows a plan can raise
+
+/// The property test of § Testing mechanics: plans of documents and options from the seeded
+/// generator of `tests/common/generate.rs`, under both conformance values, against a table of
+/// every row a plan can raise in this build.
+///
+/// A row is what a finding's public fields tell apart: the target, whether it is about the
+/// unit or an image, its effect, its cause or change, and its subject, with the field name for
+/// an attribute or a setting. Texts are not an interface, so two rules that differ only in
+/// their wording are one row; the tests named for each step tell them apart. Each row names
+/// the steps of § Errors → Write validation order that raise it.
+mod rows {
+    use super::*;
+    use astroframe::Cause::{
+        Build, Conformance, Converter, Declined, Invalid, ReaderLimits, TargetFormat,
+        ValueUnavailable, WriterOwned,
+    };
+    use astroframe::Change::{Added, Removed, Reordered, Replaced};
+    use astroframe::Effect::{Altered, Converted, NonConforming, NotWritten, Note, Refused};
+    use astroframe::Format::{Fits, Xisf};
+    use astroframe::{Change, Finding, SinkKind, Supply};
+    use common::generate;
+
+    /// Whether a finding is about the unit (`image()` is `None`) or one image.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Scope {
+        Unit,
+        Image,
+    }
+    use Scope::{Image, Unit};
+
+    /// A finding's cause, or its change for a `Converted` one.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Why {
+        C(Cause),
+        D(Change),
+    }
+    use Why::{C, D};
+
+    /// What a finding is about.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum K {
+        Samples,
+        Attribute(&'static str),
+        Keyword,
+        Property,
+        Keywords,
+        Properties,
+        Setting(&'static str),
+        Document,
+    }
+
+    /// The builds and hosts a row is raised in. A row outside the build under test is graded
+    /// by its own test, in the lane whose build raises it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Needs {
+        /// Every build: step 1a looks at the document alone.
+        Any,
+        /// A build that writes the target.
+        Built,
+        /// A build that does not write the target: step 1b.
+        Unbuilt,
+        /// An XISF target in a build without `checksum`: step 2b's digest.
+        NoChecksum,
+        /// A value only the XISF reader reports, in a build that has it: an unusable declared
+        /// range, a property value the reader did not hand over.
+        ReadXisf,
+    }
+    use Needs::{Any, Built, NoChecksum, ReadXisf, Unbuilt};
+
+    #[derive(Debug)]
+    struct Row {
+        steps: &'static str,
+        target: Format,
+        scope: Scope,
+        effect: Effect,
+        why: Why,
+        about: K,
+        needs: Needs,
+    }
+
+    const fn row(
+        steps: &'static str,
+        target: Format,
+        scope: Scope,
+        effect: Effect,
+        why: Why,
+        about: K,
+        needs: Needs,
+    ) -> Row {
+        Row {
+            steps,
+            target,
+            scope,
+            effect,
+            why,
+            about,
+            needs,
+        }
+    }
+
+    impl Row {
+        fn in_this_build(&self) -> bool {
+            match self.needs {
+                Any => true,
+                Built => built(self.target),
+                Unbuilt => !built(self.target),
+                NoChecksum => built(self.target) && !cfg!(feature = "checksum"),
+                ReadXisf => built(self.target) && cfg!(all(feature = "read", feature = "xisf")),
+            }
+        }
+
+        fn is(&self, target: Format, f: &Finding) -> bool {
+            let scope = if f.image().is_some() { Image } else { Unit };
+            let why = match (f.cause(), f.change()) {
+                (Some(cause), None) => Some(C(cause)),
+                (None, Some(change)) => Some(D(change)),
+                _ => None,
+            };
+            let about = match (f.subject(), self.about) {
+                (Subject::Attribute(name), K::Attribute(want))
+                | (Subject::Setting(name), K::Setting(want)) => name == want,
+                (Subject::Samples, K::Samples)
+                | (Subject::Keyword(_), K::Keyword)
+                | (Subject::Property(_), K::Property)
+                | (Subject::Keywords, K::Keywords)
+                | (Subject::Properties, K::Properties)
+                | (Subject::Document, K::Document) => true,
+                _ => false,
+            };
+            self.target == target
+                && self.scope == scope
+                && self.effect == f.effect()
+                && Some(self.why) == why
+                && about
+        }
+    }
+
+    /// Every row a plan can raise, in the order of the target, the scope, the effect, the cause
+    /// or change and the subject.
+    const ROWS: &[Row] = &[
+        row(
+            "5.5",
+            Fits,
+            Image,
+            Altered,
+            C(TargetFormat),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "5.5",
+            Fits,
+            Image,
+            Altered,
+            C(WriterOwned),
+            K::Keyword,
+            Built,
+        ),
+        row("3a", Fits, Image, Converted, D(Added), K::Property, Built),
+        row(
+            "3a 3b",
+            Fits,
+            Image,
+            Converted,
+            D(Removed),
+            K::Keyword,
+            Built,
+        ),
+        row("3a", Fits, Image, Converted, D(Removed), K::Property, Built),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Reordered),
+            K::Keywords,
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Reordered),
+            K::Properties,
+            Built,
+        ),
+        row(
+            "3a 3b",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("bounds"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("cfa"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("color_space"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("display_function"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("id"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("image_type"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("offset"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("orientation"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("pixel_storage"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("resolution"),
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("uuid"),
+            Built,
+        ),
+        row(
+            "3a 3b",
+            Fits,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Keyword,
+            Built,
+        ),
+        row("3b", Fits, Image, Converted, D(Replaced), K::Samples, Built),
+        row(
+            "5.5",
+            Fits,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "5.2",
+            Fits,
+            Image,
+            Note,
+            C(TargetFormat),
+            K::Attribute("bounds"),
+            Built,
+        ),
+        row("5.5", Fits, Image, Note, C(TargetFormat), K::Keyword, Built),
+        row("5.5", Fits, Image, Note, C(WriterOwned), K::Keyword, Built),
+        row(
+            "5.5",
+            Fits,
+            Image,
+            NotWritten,
+            C(Conformance),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "5.2",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("bounds"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("cfa"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("color_space"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("display_function"),
+            Built,
+        ),
+        row(
+            "4c 5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("id"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("image_type"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("offset"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("orientation"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("pixel_storage"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("resolution"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Attribute("uuid"),
+            Built,
+        ),
+        row(
+            "5.5",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "5.6",
+            Fits,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Property,
+            Built,
+        ),
+        row(
+            "5.2",
+            Fits,
+            Image,
+            NotWritten,
+            C(ValueUnavailable),
+            K::Attribute("bounds"),
+            ReadXisf,
+        ),
+        row(
+            "5.5",
+            Fits,
+            Image,
+            NotWritten,
+            C(WriterOwned),
+            K::Keyword,
+            Built,
+        ),
+        row("3b", Fits, Image, Refused, C(Converter), K::Samples, Built),
+        row("3b", Fits, Image, Refused, C(Declined), K::Samples, Built),
+        row("5.1", Fits, Image, Refused, C(Invalid), K::Samples, Built),
+        row(
+            "5.1",
+            Fits,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Samples,
+            Built,
+        ),
+        row(
+            "4a",
+            Fits,
+            Unit,
+            Altered,
+            C(TargetFormat),
+            K::Keyword,
+            Built,
+        ),
+        row("4a", Fits, Unit, Altered, C(WriterOwned), K::Keyword, Built),
+        row("3a", Fits, Unit, Converted, D(Added), K::Keyword, Built),
+        row("3a", Fits, Unit, Converted, D(Added), K::Property, Built),
+        row("3a", Fits, Unit, Converted, D(Removed), K::Keyword, Built),
+        row("3a", Fits, Unit, Converted, D(Removed), K::Property, Built),
+        row(
+            "3a",
+            Fits,
+            Unit,
+            Converted,
+            D(Reordered),
+            K::Keywords,
+            Built,
+        ),
+        row(
+            "3a",
+            Fits,
+            Unit,
+            Converted,
+            D(Reordered),
+            K::Properties,
+            Built,
+        ),
+        row(
+            "4a",
+            Fits,
+            Unit,
+            NonConforming,
+            C(Conformance),
+            K::Keyword,
+            Built,
+        ),
+        row("6c", Fits, Unit, Note, C(ReaderLimits), K::Document, Built),
+        row("4a", Fits, Unit, Note, C(TargetFormat), K::Document, Built),
+        row("4a", Fits, Unit, Note, C(TargetFormat), K::Keyword, Built),
+        row("4a", Fits, Unit, Note, C(WriterOwned), K::Document, Built),
+        row("4a", Fits, Unit, Note, C(WriterOwned), K::Keyword, Built),
+        row("4b", Fits, Unit, Note, C(WriterOwned), K::Property, Built),
+        row(
+            "4a",
+            Fits,
+            Unit,
+            Note,
+            C(WriterOwned),
+            K::Setting("fits_checksum"),
+            Built,
+        ),
+        row(
+            "4a",
+            Fits,
+            Unit,
+            NotWritten,
+            C(Conformance),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "4a",
+            Fits,
+            Unit,
+            NotWritten,
+            C(TargetFormat),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "4b",
+            Fits,
+            Unit,
+            NotWritten,
+            C(TargetFormat),
+            K::Property,
+            Built,
+        ),
+        row(
+            "4a",
+            Fits,
+            Unit,
+            NotWritten,
+            C(WriterOwned),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "1b",
+            Fits,
+            Unit,
+            Refused,
+            C(Build),
+            K::Setting("format"),
+            Unbuilt,
+        ),
+        row("3a", Fits, Unit, Refused, C(Converter), K::Document, Built),
+        row("1a", Fits, Unit, Refused, C(Invalid), K::Document, Any),
+        row(
+            "2a",
+            Fits,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("block_alignment"),
+            Built,
+        ),
+        row(
+            "2a",
+            Fits,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("byte_order"),
+            Built,
+        ),
+        row(
+            "2a",
+            Fits,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("checksum"),
+            Built,
+        ),
+        row(
+            "2a",
+            Fits,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("compression"),
+            Built,
+        ),
+        row(
+            "2a",
+            Fits,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("location"),
+            Built,
+        ),
+        row(
+            "2a",
+            Fits,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("max_inline_block_bytes"),
+            Built,
+        ),
+        row(
+            "6a",
+            Fits,
+            Unit,
+            Refused,
+            C(TargetFormat),
+            K::Document,
+            Built,
+        ),
+        row(
+            "5.5",
+            Xisf,
+            Image,
+            Altered,
+            C(TargetFormat),
+            K::Keyword,
+            Built,
+        ),
+        row("3a", Xisf, Image, Converted, D(Added), K::Property, Built),
+        row(
+            "3a 3b",
+            Xisf,
+            Image,
+            Converted,
+            D(Removed),
+            K::Keyword,
+            Built,
+        ),
+        row("3a", Xisf, Image, Converted, D(Removed), K::Property, Built),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Reordered),
+            K::Keywords,
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Reordered),
+            K::Properties,
+            Built,
+        ),
+        row(
+            "3a 3b",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("bounds"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("cfa"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("color_space"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("display_function"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("id"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("image_type"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("offset"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("orientation"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("pixel_storage"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("resolution"),
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Image,
+            Converted,
+            D(Replaced),
+            K::Attribute("uuid"),
+            Built,
+        ),
+        row("3b", Xisf, Image, Converted, D(Replaced), K::Samples, Built),
+        row(
+            "5.2",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("bounds"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("cfa"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("color_space"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("display_function"),
+            Built,
+        ),
+        row(
+            "4c 5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("id"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("image_type"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("offset"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("orientation"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("resolution"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Attribute("uuid"),
+            Built,
+        ),
+        row(
+            "5.5",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "5.6",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Properties,
+            Built,
+        ),
+        row(
+            "5.6",
+            Xisf,
+            Image,
+            NonConforming,
+            C(Conformance),
+            K::Property,
+            Built,
+        ),
+        row(
+            "5.6 6c",
+            Xisf,
+            Image,
+            Note,
+            C(ReaderLimits),
+            K::Property,
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Note,
+            C(TargetFormat),
+            K::Attribute("color_space"),
+            Built,
+        ),
+        row("5.5", Xisf, Image, Note, C(WriterOwned), K::Keyword, Built),
+        row(
+            "5.4",
+            Xisf,
+            Image,
+            Note,
+            C(WriterOwned),
+            K::Setting("compression"),
+            Built,
+        ),
+        row(
+            "5.5",
+            Xisf,
+            Image,
+            NotWritten,
+            C(Conformance),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "5.6",
+            Xisf,
+            Image,
+            NotWritten,
+            C(Conformance),
+            K::Properties,
+            Built,
+        ),
+        row(
+            "5.6",
+            Xisf,
+            Image,
+            NotWritten,
+            C(Conformance),
+            K::Property,
+            Built,
+        ),
+        row(
+            "5.6",
+            Xisf,
+            Image,
+            NotWritten,
+            C(Invalid),
+            K::Property,
+            Built,
+        ),
+        row(
+            "5.5",
+            Xisf,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "5.6",
+            Xisf,
+            Image,
+            NotWritten,
+            C(TargetFormat),
+            K::Property,
+            Built,
+        ),
+        row(
+            "5.2",
+            Xisf,
+            Image,
+            NotWritten,
+            C(ValueUnavailable),
+            K::Attribute("bounds"),
+            ReadXisf,
+        ),
+        row(
+            "5.6",
+            Xisf,
+            Image,
+            NotWritten,
+            C(ValueUnavailable),
+            K::Property,
+            ReadXisf,
+        ),
+        row(
+            "5.5",
+            Xisf,
+            Image,
+            NotWritten,
+            C(WriterOwned),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "5.2",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("bounds"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("cfa"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("color_space"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("display_function"),
+            Built,
+        ),
+        row(
+            "4c 5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("id"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("image_type"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("offset"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("orientation"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("resolution"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(Conformance),
+            K::Attribute("uuid"),
+            Built,
+        ),
+        row("3b", Xisf, Image, Refused, C(Converter), K::Samples, Built),
+        row("3b", Xisf, Image, Refused, C(Declined), K::Samples, Built),
+        row("5.1", Xisf, Image, Refused, C(Invalid), K::Samples, Built),
+        row(
+            "5.4",
+            Xisf,
+            Image,
+            Refused,
+            C(ReaderLimits),
+            K::Setting("compression"),
+            Built,
+        ),
+        row(
+            "5.4",
+            Xisf,
+            Image,
+            Refused,
+            C(ReaderLimits),
+            K::Setting("location"),
+            Built,
+        ),
+        row(
+            "5.4",
+            Xisf,
+            Image,
+            Refused,
+            C(ReaderLimits),
+            K::Setting("max_inline_block_bytes"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("cfa"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("color_space"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("display_function"),
+            Built,
+        ),
+        row(
+            "4c 5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("id"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("image_type"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("offset"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("orientation"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("resolution"),
+            Built,
+        ),
+        row(
+            "5.3",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Attribute("uuid"),
+            Built,
+        ),
+        row(
+            "5.1",
+            Xisf,
+            Image,
+            Refused,
+            C(TargetFormat),
+            K::Samples,
+            Built,
+        ),
+        row(
+            "4a",
+            Xisf,
+            Unit,
+            Altered,
+            C(TargetFormat),
+            K::Keyword,
+            Built,
+        ),
+        row("3a", Xisf, Unit, Converted, D(Added), K::Keyword, Built),
+        row("3a", Xisf, Unit, Converted, D(Added), K::Property, Built),
+        row("3a", Xisf, Unit, Converted, D(Removed), K::Keyword, Built),
+        row("3a", Xisf, Unit, Converted, D(Removed), K::Property, Built),
+        row(
+            "3a",
+            Xisf,
+            Unit,
+            Converted,
+            D(Reordered),
+            K::Keywords,
+            Built,
+        ),
+        row(
+            "3a",
+            Xisf,
+            Unit,
+            Converted,
+            D(Reordered),
+            K::Properties,
+            Built,
+        ),
+        row(
+            "4a",
+            Xisf,
+            Unit,
+            NonConforming,
+            C(Conformance),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "4b",
+            Xisf,
+            Unit,
+            NonConforming,
+            C(Conformance),
+            K::Property,
+            Built,
+        ),
+        row("6c", Xisf, Unit, Note, C(ReaderLimits), K::Document, Built),
+        row(
+            "4b 6c",
+            Xisf,
+            Unit,
+            Note,
+            C(ReaderLimits),
+            K::Property,
+            Built,
+        ),
+        row("4a", Xisf, Unit, Note, C(TargetFormat), K::Document, Built),
+        row("4a", Xisf, Unit, Note, C(WriterOwned), K::Document, Built),
+        row("4a", Xisf, Unit, Note, C(WriterOwned), K::Keyword, Built),
+        row("4b", Xisf, Unit, Note, C(WriterOwned), K::Property, Built),
+        row(
+            "4a",
+            Xisf,
+            Unit,
+            NotWritten,
+            C(Conformance),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "4b",
+            Xisf,
+            Unit,
+            NotWritten,
+            C(Conformance),
+            K::Property,
+            Built,
+        ),
+        row("4b", Xisf, Unit, NotWritten, C(Invalid), K::Property, Built),
+        row(
+            "4a",
+            Xisf,
+            Unit,
+            NotWritten,
+            C(TargetFormat),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "4b",
+            Xisf,
+            Unit,
+            NotWritten,
+            C(TargetFormat),
+            K::Property,
+            Built,
+        ),
+        row(
+            "4a",
+            Xisf,
+            Unit,
+            NotWritten,
+            C(WriterOwned),
+            K::Keyword,
+            Built,
+        ),
+        row(
+            "2b",
+            Xisf,
+            Unit,
+            Refused,
+            C(Build),
+            K::Setting("checksum"),
+            NoChecksum,
+        ),
+        row(
+            "2b",
+            Xisf,
+            Unit,
+            Refused,
+            C(Build),
+            K::Setting("compression"),
+            Built,
+        ),
+        row(
+            "1b",
+            Xisf,
+            Unit,
+            Refused,
+            C(Build),
+            K::Setting("format"),
+            Unbuilt,
+        ),
+        row("3a", Xisf, Unit, Refused, C(Converter), K::Document, Built),
+        row("1a", Xisf, Unit, Refused, C(Invalid), K::Document, Any),
+        row(
+            "2c",
+            Xisf,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("compression"),
+            Built,
+        ),
+        row(
+            "2c",
+            Xisf,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("creation_time"),
+            Built,
+        ),
+        row(
+            "2c",
+            Xisf,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("creator_application"),
+            Built,
+        ),
+        row(
+            "2c",
+            Xisf,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("creator_os"),
+            Built,
+        ),
+        row(
+            "2a",
+            Xisf,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("fits_checksum"),
+            Built,
+        ),
+        row(
+            "2a",
+            Xisf,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("fits_layout"),
+            Built,
+        ),
+        row(
+            "2a",
+            Xisf,
+            Unit,
+            Refused,
+            C(Invalid),
+            K::Setting("fits_string_padding"),
+            Built,
+        ),
+        row(
+            "6a 6b",
+            Xisf,
+            Unit,
+            Refused,
+            C(TargetFormat),
+            K::Document,
+            Built,
+        ),
+    ];
+
+    /// Two calls to `plan` with the same options and document give equal findings, image
+    /// reports and residency, and every finding of every plan is a row of the table. Every row
+    /// of the table that this build can raise occurs. A failure names the seed, and
+    /// `generate::case(seed)` rebuilds its input.
+    #[test]
+    fn every_row_a_plan_can_raise_occurs_and_planning_is_pure() {
+        let mut seen = vec![0_usize; ROWS.len()];
+        for seed in 0..10_000 {
+            let case = generate::case(seed);
+            for conformance in [
+                astroframe::Conformance::Strict,
+                astroframe::Conformance::Lenient,
+            ] {
+                let options = case.options.clone().with_conformance(conformance);
+                let first = options.plan(&case.document);
+                let second = options.plan(&case.document);
+                assert_eq!(first.report(), second.report(), "seed {seed}");
+                for sink in [SinkKind::Seekable, SinkKind::Sequential] {
+                    for supply in [Supply::Whole, Supply::Runs] {
+                        assert_eq!(
+                            first.residency(sink, supply),
+                            second.residency(sink, supply),
+                            "seed {seed} {sink:?} {supply:?}"
+                        );
+                    }
+                }
+                for f in first.report().findings() {
+                    let Some(at) = ROWS.iter().position(|r| r.is(options.format, f)) else {
+                        panic!("seed {seed} {conformance:?}: no row for `{f}`: {f:?}");
+                    };
+                    assert!(
+                        ROWS[at].in_this_build(),
+                        "seed {seed}: {:?} is raised in a build its table excludes",
+                        ROWS[at]
+                    );
+                    seen[at] += 1;
+                }
+            }
+        }
+        let missing: Vec<&Row> = ROWS
+            .iter()
+            .zip(&seen)
+            .filter(|(row, n)| row.in_this_build() && **n == 0)
+            .map(|(row, _)| row)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "rows no generated plan raised: {missing:#?}"
+        );
+        // The rows outside this build, named so that a skip is never read as a pass.
+        for row in ROWS.iter().filter(|r| !r.in_this_build()) {
+            eprintln!("outside this build, graded in its own lane: {row:?}");
+        }
+    }
+
+    /// § Errors → Write validation order: the `Invalid` refusals are steps 1a, 2a, 2c and the
+    /// scaling case of 5.1, and the table holds no other row that refuses with that cause.
+    #[test]
+    fn only_steps_1a_2a_2c_and_5_1_refuse_as_invalid() {
+        for row in ROWS {
+            if row.effect == Refused && row.why == C(Invalid) {
+                assert!(["1a", "2a", "2c", "5.1"].contains(&row.steps), "{row:?}");
+            }
+        }
     }
 }
 
