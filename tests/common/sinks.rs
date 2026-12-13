@@ -139,3 +139,74 @@ impl Write for Stalled {
         Ok(())
     }
 }
+
+/// A seekable sink over a byte vector that accepts `left` bytes and then fails every `write`.
+/// Unlike [`Failing`] it seeks for real, and every seek succeeds, so a write it accepts after a
+/// seek lands where the seek put it.
+#[derive(Debug)]
+pub struct FailingCursor {
+    pub cursor: io::Cursor<Vec<u8>>,
+    pub left: usize,
+}
+
+impl FailingCursor {
+    pub fn after(left: usize) -> FailingCursor {
+        FailingCursor {
+            cursor: io::Cursor::new(Vec::new()),
+            left,
+        }
+    }
+}
+
+impl Write for FailingCursor {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            return Err(Failing::broken());
+        }
+        let n = buf.len().min(self.left);
+        self.left -= n;
+        self.cursor.write(&buf[..n])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for FailingCursor {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.cursor.seek(to)
+    }
+}
+
+/// A sink that accepts every seek and then writes at its end, as a file opened in append mode
+/// does.
+#[derive(Debug, Default)]
+pub struct Appending {
+    pub bytes: Vec<u8>,
+    pub position: u64,
+}
+
+impl Write for Appending {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        self.position = self.bytes.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Appending {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let position = match to {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::Current(n) => self.position as i64 + n,
+            SeekFrom::End(n) => self.bytes.len() as i64 + n,
+        };
+        self.position = u64::try_from(position).map_err(io::Error::other)?;
+        Ok(self.position)
+    }
+}

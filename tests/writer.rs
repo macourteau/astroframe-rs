@@ -20,7 +20,7 @@ use astroframe::{
     SampleFormat, SampleSlice, Subject, WriteOptions, WritePlan, WriteReport, Writer,
 };
 use common::kind;
-use common::sinks::{Call, Failing, Recording, Stalled};
+use common::sinks::{Call, Failing, FailingCursor, Recording, Stalled};
 
 const POISONED: &str = "invalid request: this writer failed earlier and cannot continue";
 
@@ -737,6 +737,86 @@ fn a_failing_sink_is_io_at_every_write_site() {
         )
         .expect("the whole write fits");
     assert_eq!(sink.bytes.len(), SMALL_BYTES);
+}
+
+/// The same sweep under `fits_checksum`, on a sequential sink, which holds the data unit, and
+/// on a seekable one, which patches the two cards: the seekable write hands its sink the 160
+/// bytes of the patch beside the file, and the sweep covers them and both seeks.
+#[test]
+fn a_failing_sink_is_io_at_every_write_site_under_fits_checksum() {
+    let samples = ramp(15);
+    let summed = fits().with_fits_checksum(true);
+    for seekable in [false, true] {
+        let total = if seekable {
+            SMALL_BYTES + 160
+        } else {
+            SMALL_BYTES
+        };
+        for n in 0..total {
+            for runs in [false, true] {
+                let what = format!("n = {n}, seekable = {seekable}, runs = {runs}");
+                let plan = summed.plan(&small());
+                let outcome = if seekable {
+                    plan.seekable(FailingCursor::after(n))
+                        .map(|w| drive(w, &samples, runs))
+                } else {
+                    plan.sequential(Failing::after(n))
+                        .map(|w| drive(w, &samples, runs))
+                };
+                match outcome {
+                    Err(error) => assert_eq!(kind(&error), "Io", "{what}: {error}"),
+                    Ok((Err(error), later)) => {
+                        assert_eq!(kind(&error), "Io", "{what}: {error}");
+                        assert_eq!(later, [POISONED; 3], "{what}");
+                    }
+                    Ok((Ok(()), later)) => {
+                        assert_eq!(later.len(), 1, "{what}: {later:?}");
+                        assert!(later[0].starts_with("i/o error"), "{what}: {later:?}");
+                    }
+                }
+            }
+        }
+        // And the whole write passes.
+        let plan = summed.plan(&small());
+        if seekable {
+            let mut writer = plan.seekable(FailingCursor::after(total)).expect("opens");
+            writer
+                .write_image(SampleSlice::U16(&samples))
+                .expect("writes");
+            let (sink, _) = writer.finish().expect("the whole write fits");
+            assert_eq!(sink.cursor.get_ref().len(), SMALL_BYTES);
+        } else {
+            let mut writer = plan.sequential(Failing::after(total)).expect("opens");
+            writer
+                .write_image(SampleSlice::U16(&samples))
+                .expect("writes");
+            let (sink, _) = writer.finish().expect("the whole write fits");
+            assert_eq!(sink.bytes.len(), SMALL_BYTES);
+        }
+    }
+}
+
+/// Writes the 5 × 3 image whole or in runs of one sample, then makes every later call: the
+/// result of the writing, and the errors of `write_image`, `write_at` and `finish` after a
+/// failure, or of `finish` alone after a write that went through.
+fn drive<W: Write>(
+    mut writer: Writer<W>,
+    samples: &[u16],
+    runs: bool,
+) -> (astroframe::Result<()>, Vec<String>) {
+    let result = if runs {
+        (0..15).try_for_each(|i| writer.write_at(i, SampleSlice::U16(&samples[i..i + 1])))
+    } else {
+        writer.write_image(SampleSlice::U16(samples))
+    };
+    let failed = |r: astroframe::Result<()>| r.err().map(|e| e.to_string());
+    let mut later = Vec::new();
+    if result.is_err() {
+        later.extend(failed(writer.write_image(SampleSlice::U16(samples))));
+        later.extend(failed(writer.write_at(0, SampleSlice::U16(&samples[..1]))));
+    }
+    later.extend(writer.finish().err().map(|e| e.to_string()));
+    (result, later)
 }
 
 /// A sink whose `write` accepts nothing is `Io`, not a hang and not a panic.

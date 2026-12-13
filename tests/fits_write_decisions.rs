@@ -2725,6 +2725,79 @@ mod bytes {
             ]
         );
     }
+
+    /// The row on the checksum cards: they are the last cards before `END`, `DATASUM` first;
+    /// they carry no comment; they stay blank until the HDU is complete, blanks between their
+    /// quotes and never the null string; FITS seeks under `fits_checksum` and at no other time;
+    /// and one `Note` on the setting reports them.
+    #[test]
+    fn the_checksum_cards_are_last_blank_until_complete_and_the_only_seek() {
+        use super::common::sinks::{Call, Recording};
+        use std::io::SeekFrom;
+        let document = Document::from(spec_2x2(&[string("OBJECT", "M31")]));
+        for checksum in [false, true] {
+            let options = fits(Strict).with_fits_checksum(checksum);
+            let plan = plan(&options, &document);
+            let notes: Vec<_> = plan
+                .report()
+                .findings()
+                .iter()
+                .filter(|f| f.subject() == Subject::Setting("fits_checksum"))
+                .map(|f| (f.effect(), f.cause()))
+                .collect();
+            let want = if checksum { vec![NOTE_WO] } else { vec![] };
+            assert_eq!(notes, want);
+            let (sink, log) = Recording::new();
+            let mut writer = plan.seekable(sink).expect("opens");
+            let header = String::from_utf8(log.borrow().bytes.clone()).expect("ASCII");
+            let records: Vec<&str> = (0..header.len() / 80)
+                .map(|r| &header[80 * r..80 * r + 80])
+                .collect();
+            let end = records
+                .iter()
+                .position(|r| r.starts_with("END "))
+                .expect("END");
+            if checksum {
+                assert_eq!(records[end - 2], line("DATASUM = '        '"));
+                assert_eq!(records[end - 1], line("CHECKSUM= '                '"));
+                assert!(records[end - 3].starts_with("OBJECT  ="));
+            } else {
+                assert!(!header.contains("DATASUM") && !header.contains("CHECKSUM"));
+            }
+            writer
+                .write_image(SampleSlice::U16(&[1, 2, 3, 4]))
+                .expect("writes");
+            writer.finish().expect("finishes");
+            let bytes = log.borrow().bytes.clone();
+            let unit = units(&bytes).remove(0);
+            let names = unit.names();
+            let n = names.len();
+            if checksum {
+                assert_eq!(names[n - 3..], ["DATASUM", "CHECKSUM", "END"]);
+                for record in &unit.records[n - 3..n - 1] {
+                    let close = record[11..].find('\'').expect("a closing quote") + 12;
+                    assert!(record[close..].trim().is_empty(), "a comment: {record}");
+                    assert!(!record[11..close - 1].trim().is_empty(), "blank: {record}");
+                }
+            }
+            let seeks: Vec<Call> = log
+                .borrow()
+                .calls
+                .iter()
+                .filter(|c| matches!(c, Call::Seek(_)))
+                .cloned()
+                .collect();
+            let mut want = vec![Call::Seek(SeekFrom::Current(0))];
+            if checksum {
+                let at = 80 * (n as u64 - 3);
+                want.push(Call::Seek(SeekFrom::Start(at)));
+                want.push(Call::Seek(SeekFrom::Current(
+                    2 * BLOCK as i64 - at as i64 - 160,
+                )));
+            }
+            assert_eq!(seeks, want, "fits_checksum = {checksum}");
+        }
+    }
 }
 
 /// What the bytes read back as through this crate's reader: the same-format round trip for
