@@ -7,6 +7,7 @@
 //! faults are taken in belongs to the caller. Nothing here sees the document or the walk's memo.
 
 use crate::header::{Bounds, BoundsUnavailable, ColorSpace, DeclineReason, Geometry, PixelStorage};
+use crate::metadata::ByteOrder;
 use crate::normalize::SampleRange;
 use crate::samples::SampleFormat;
 use crate::xisf::block::{Checksum, parse_checksum};
@@ -141,15 +142,25 @@ pub(super) fn read_sample_format(
 /// Read `byteOrder` (§10.4). Absent means little-endian — a wrong guess corrupts every sample
 /// rather than producing a visible error.
 pub(super) fn read_byte_order(attr: Option<&str>) -> (bool, Option<DeclineReason>) {
-    match attr {
-        None | Some("little") => (false, None),
-        Some("big") => (true, None),
-        Some(other) => (
+    match parse_byte_order(attr) {
+        Some(order) => (order == ByteOrder::Big, None),
+        None => (
             false,
             Some(malformed(format!(
-                "byteOrder {other:?}: §10.4 defines big and little"
+                "byteOrder {:?}: §10.4 defines big and little",
+                attr.unwrap_or_default()
             ))),
         ),
+    }
+}
+
+/// §10.4's grammar for `byteOrder`, for a pixel block and a property block alike: absent means
+/// little-endian, and `None` is a spelling the section does not define.
+pub(super) fn parse_byte_order(attr: Option<&str>) -> Option<ByteOrder> {
+    match attr {
+        None | Some("little") => Some(ByteOrder::Little),
+        Some("big") => Some(ByteOrder::Big),
+        Some(_) => None,
     }
 }
 

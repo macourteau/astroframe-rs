@@ -78,6 +78,11 @@ pub fn total() -> usize {
     ALLOCATED.load(Ordering::Relaxed)
 }
 
+/// Bytes live now, counted from [`reset`]: what the measured region still holds.
+pub fn live() -> isize {
+    LIVE.load(Ordering::Relaxed)
+}
+
 /// The most bytes live at once since [`reset`].
 pub fn peak() -> usize {
     usize::try_from(PEAK.load(Ordering::Relaxed)).unwrap_or(0)

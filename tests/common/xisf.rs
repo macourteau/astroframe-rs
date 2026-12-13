@@ -17,11 +17,13 @@
 /// The 8-byte signature, the little-endian header length, and the four reserved bytes.
 pub const PREAMBLE: usize = 16;
 
-/// One `<Image>` (or other block-bearing element) plus the bytes it attaches.
+/// One `<Image>` (or other block-bearing element) plus the blocks it attaches.
 struct Attachment {
-    /// The element text, with `{loc}` where the `location` attribute belongs.
+    /// The element text, with `{loc}` where the first block's `location` attribute belongs and
+    /// `{loc1}`, `{loc2}`, … for the blocks after it.
     template: String,
-    bytes: Vec<u8>,
+    /// Attached in this order, one after another.
+    blocks: Vec<Vec<u8>>,
 }
 
 /// Builds one monolithic XISF unit.
@@ -70,16 +72,54 @@ impl Unit {
     /// ```text
     /// r#"<Image geometry="4:3:1" sampleFormat="UInt16" {loc}/>"#
     /// ```
-    pub fn attached(mut self, template: &str, bytes: Vec<u8>) -> Self {
+    pub fn attached(self, template: &str, bytes: Vec<u8>) -> Self {
         assert!(
             template.contains("{loc}"),
             "an attached element's template must carry {{loc}}"
         );
+        self.attached_blocks(template, vec![bytes])
+    }
+
+    /// Append an element carrying several attached blocks: `{loc}` for the first, `{loc1}`,
+    /// `{loc2}`, … for the rest, attached in that order after everything appended before it.
+    ///
+    /// This is what an `<Image>` with block-valued `<Property>` children needs: its pixel block
+    /// and each property's block are attachments of one element, and their offsets share the
+    /// one fixed point [`Unit::build`] solves.
+    pub fn attached_blocks(mut self, template: &str, blocks: Vec<Vec<u8>>) -> Self {
+        for index in 0..blocks.len() {
+            let placeholder = placeholder(index);
+            assert!(
+                template.contains(&placeholder),
+                "an attached element's template must carry {placeholder} for block {index}"
+            );
+        }
         self.fragments.push(Fragment::Attached(Attachment {
             template: template.to_owned(),
-            bytes: bytes.to_vec(),
+            blocks,
         }));
         self
+    }
+
+    /// An `<Image>` carrying `image` attributes over the attached `pixels`, with `properties`
+    /// as its children, each stored in its own location form. Attached property blocks follow
+    /// the pixel block, in list order.
+    pub fn image_with_properties(
+        self,
+        image: &str,
+        pixels: Vec<u8>,
+        properties: &[PropertyBlock],
+    ) -> Self {
+        let mut template = format!("<Image {image} {{loc}}>");
+        let mut blocks = vec![pixels];
+        for property in properties {
+            template.push_str(&property.element(&placeholder(blocks.len())));
+            if property.stored == Stored::Attachment {
+                blocks.push(property.bytes.clone());
+            }
+        }
+        template.push_str("</Image>");
+        self.attached_blocks(&template, blocks)
     }
 
     /// A single `UInt16` image over `data`, the common shape.
@@ -131,7 +171,9 @@ impl Unit {
         out.extend_from_slice(header.as_bytes());
         for fragment in &self.fragments {
             if let Fragment::Attached(a) = fragment {
-                out.extend_from_slice(&a.bytes);
+                for block in &a.blocks {
+                    out.extend_from_slice(block);
+                }
             }
         }
         out
@@ -154,9 +196,9 @@ impl Unit {
     fn attachment_sizes(&self) -> Vec<u64> {
         self.fragments
             .iter()
-            .filter_map(|f| match f {
-                Fragment::Attached(a) => Some(a.bytes.len() as u64),
-                Fragment::Xml(_) => None,
+            .flat_map(|f| match f {
+                Fragment::Attached(a) => a.blocks.iter().map(|b| b.len() as u64).collect(),
+                Fragment::Xml(_) => Vec::new(),
             })
             .collect()
     }
@@ -168,13 +210,17 @@ impl Unit {
             match fragment {
                 Fragment::Xml(x) => body.push_str(x),
                 Fragment::Attached(a) => {
-                    let loc = format!(
-                        r#"location="attachment:{}:{}""#,
-                        positions.get(i).copied().unwrap_or(0),
-                        a.bytes.len()
-                    );
-                    body.push_str(&a.template.replace("{loc}", &loc));
-                    i += 1;
+                    let mut element = a.template.clone();
+                    for (index, block) in a.blocks.iter().enumerate() {
+                        let loc = format!(
+                            r#"location="attachment:{}:{}""#,
+                            positions.get(i).copied().unwrap_or(0),
+                            block.len()
+                        );
+                        element = element.replace(&placeholder(index), &loc);
+                        i += 1;
+                    }
+                    body.push_str(&element);
                 }
             }
         }
@@ -182,6 +228,86 @@ impl Unit {
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><xisf{}>{}</xisf>",
             self.root_attrs, body
         )
+    }
+}
+
+/// The placeholder standing for block `index` of an attached element.
+fn placeholder(index: usize) -> String {
+    match index {
+        0 => "{loc}".to_owned(),
+        n => format!("{{loc{n}}}"),
+    }
+}
+
+// ------------------------------------------------------------------ property blocks
+
+/// Where a block-valued property's bytes are stored: the location forms of §10.3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// `attachment:<position>:<size>`, after the header.
+    Attachment,
+    /// `inline:base64`: the property's own character data.
+    InlineBase64,
+    /// `inline:hex`.
+    InlineHex,
+    /// `embedded`: a child `<Data encoding="base64">`.
+    EmbeddedBase64,
+    /// `embedded`, `<Data encoding="hex">`.
+    EmbeddedHex,
+}
+
+impl Stored {
+    /// Every form, for the fixtures graded in each.
+    pub const ALL: [Stored; 5] = [
+        Stored::Attachment,
+        Stored::InlineBase64,
+        Stored::InlineHex,
+        Stored::EmbeddedBase64,
+        Stored::EmbeddedHex,
+    ];
+}
+
+/// One block-valued `<Property>`: its attributes other than `location`, its bytes, and the
+/// form they are stored in.
+#[derive(Clone, Debug)]
+pub struct PropertyBlock {
+    /// `id`, `type` and whatever else the element carries, verbatim.
+    pub attrs: String,
+    pub bytes: Vec<u8>,
+    pub stored: Stored,
+}
+
+impl PropertyBlock {
+    pub fn new(attrs: &str, bytes: &[u8], stored: Stored) -> Self {
+        PropertyBlock {
+            attrs: attrs.to_owned(),
+            bytes: bytes.to_vec(),
+            stored,
+        }
+    }
+
+    /// The element text, with `loc` standing for an attachment's `location` attribute.
+    fn element(&self, loc: &str) -> String {
+        let attrs = &self.attrs;
+        match self.stored {
+            Stored::Attachment => format!("<Property {attrs} {loc}/>"),
+            Stored::InlineBase64 => format!(
+                r#"<Property {attrs} location="inline:base64">{}</Property>"#,
+                base64(&self.bytes)
+            ),
+            Stored::InlineHex => format!(
+                r#"<Property {attrs} location="inline:hex">{}</Property>"#,
+                hex(&self.bytes)
+            ),
+            Stored::EmbeddedBase64 => format!(
+                r#"<Property {attrs} location="embedded"><Data encoding="base64">{}</Data></Property>"#,
+                base64(&self.bytes)
+            ),
+            Stored::EmbeddedHex => format!(
+                r#"<Property {attrs} location="embedded"><Data encoding="hex">{}</Data></Property>"#,
+                hex(&self.bytes)
+            ),
+        }
     }
 }
 

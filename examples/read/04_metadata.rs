@@ -13,7 +13,7 @@
 //! cargo run --example 04_metadata -- frame.xisf DATE-OBS EXPTIME
 //! ```
 
-use astroframe::{Header, Reader};
+use astroframe::{Header, PropertyValue, Reader};
 
 /// How many entries to print before summarizing the rest. A processed frame carries hundreds
 /// of `HISTORY` cards and dumping them all buries everything else.
@@ -70,16 +70,37 @@ fn dump(header: &Header) {
     let properties = header.properties();
     println!("properties ({}):", properties.len());
     for property in properties.iter().take(PREVIEW) {
-        // `as_str()` is a projection of the stored text, not a parse: turning it into a number
-        // or a timestamp means picking a grammar, and that is your step. `None` means the value
-        // lives in a data block this version does not read.
-        let rendered = match property.value().as_str() {
-            Some(text) => format!("{text:?}"),
-            None => "(in a data block this version does not read)".to_owned(),
-        };
-        println!("  {:<34} {rendered}", property.id());
+        println!("  {:<34} {}", property.id(), rendered(property.value()));
     }
     print_elided(properties.len());
+}
+
+/// A property's value as one line.
+///
+/// Text is a projection of the stored characters, not a parse: turning it into a number or a
+/// timestamp means picking a grammar, and that is your step. A block-valued property reports
+/// where its bytes are and their declared shape, and the header holds none of them.
+fn rendered(value: &PropertyValue) -> String {
+    if let Some(text) = value.as_str() {
+        return format!("{text:?}");
+    }
+    if let Some(block) = value.as_block() {
+        let place = match block.position() {
+            Some(position) => format!("attached at byte {position}"),
+            None => "held in the header".to_owned(),
+        };
+        return format!(
+            "(a data block, {place}: {:?}, {:?})",
+            block.dimensions(),
+            block.byte_order()
+        );
+    }
+    match value {
+        PropertyValue::Unavailable(reason) => {
+            format!("(a data block this crate does not read: {reason:?})")
+        }
+        other => format!("{other:?}"),
+    }
 }
 
 fn print_elided(total: usize) {
@@ -99,10 +120,7 @@ fn look_up(header: &Header, wanted: &[String]) {
         if let Some(keyword) = header.keyword(name) {
             println!("{name} = {}", keyword.value());
         } else if let Some(property) = header.property(name) {
-            println!(
-                "{name} = {}",
-                property.value().as_str().unwrap_or("(unavailable)")
-            );
+            println!("{name} = {}", rendered(property.value()));
         } else {
             println!("{name} is not present");
         }

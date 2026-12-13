@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::header::{DeclineClass, DeclineReason, Granularity, Header, PixelStorage};
 use crate::limits::{Limits, narrow};
+use crate::metadata::ReaderId;
 use crate::options::DecodeOptions;
 use crate::reader::{ChunkMeta, PixelPlan};
 use crate::samples::{SampleFormat, SampleSlice, Samples, slice_samples};
@@ -397,6 +398,16 @@ impl Spare {
     }
 }
 
+/// A fresh identity for one reader's block descriptions.
+///
+/// A process-wide counter rather than anything derived from the source: two readers over the
+/// same bytes must tell their descriptions apart, and only something drawn per construction
+/// does that. It costs no allocation, and a `u64` drawn once per reader does not wrap.
+fn next_reader_id() -> ReaderId {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    ReaderId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Decoder {
     /// Read the preamble and the XML header, and stop. No image is selected.
     pub(crate) fn new<S: Source>(src: &mut S, options: &DecodeOptions) -> Result<Decoder> {
@@ -442,7 +453,12 @@ impl Decoder {
             }
         }
 
-        let mut occurrences = walk_occurrences(&doc, limits, options.equal_length_subblocks)?;
+        let mut occurrences = walk_occurrences(
+            &doc,
+            limits,
+            options.equal_length_subblocks,
+            next_reader_id(),
+        )?;
         refuse_attachments_inside_the_header(&mut occurrences, PREAMBLE + declared);
         verify_materialized_blocks(&mut occurrences)?;
 

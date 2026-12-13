@@ -12,10 +12,11 @@
 //! exist under `read`. A format gates none, so nothing here depends on `fits` or `xisf`.
 
 use astroframe::{
-    Bounds, BoundsUnavailable, Cfa, ColorSpace, DeclineClass, DeclineReason, DisplayChannels,
-    DisplayFunction, Error, F64Iter, Format, Geometry, Granularity, Header, ImageType, Keyword,
-    KeywordIter, KeywordOrigin, Keywords, Limits, Normalizer, Orientation, PixelStorage,
-    Properties, Property, PropertyIter, PropertyScope, PropertyType, PropertyValue, Resolution,
+    BlockBytes, BlockDimensions, Bounds, BoundsUnavailable, ByteOrder, Cfa, ColorSpace,
+    DeclineClass, DeclineReason, DisplayChannels, DisplayFunction, Error, F64Iter, Format,
+    Geometry, Granularity, Header, ImageType, Keyword, KeywordIter, KeywordOrigin, Keywords,
+    Limits, Normalizer, Orientation, PixelStorage, Properties, Property, PropertyBlock,
+    PropertyIter, PropertyScope, PropertyType, PropertyUnavailable, PropertyValue, Resolution,
     ResolutionUnit, Result, RowOrder, Sample, SampleFormat, SampleRange, SampleSlice, Samples,
     Scaling, ValueKind,
 };
@@ -59,6 +60,11 @@ fn every_shared_type_is_named_with_no_feature() {
         named::<PropertyScope>(),
         named::<PropertyType>(),
         named::<PropertyValue>(),
+        named::<PropertyUnavailable>(),
+        named::<ByteOrder>(),
+        named::<BlockDimensions>(),
+        named::<PropertyBlock>(),
+        named::<BlockBytes>(),
         named::<Cfa>(),
         named::<Resolution>(),
         named::<ResolutionUnit>(),

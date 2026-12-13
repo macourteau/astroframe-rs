@@ -159,9 +159,10 @@ pub use header::{
 pub use image::Image;
 pub use limits::Limits;
 pub use metadata::{
-    Cfa, DisplayChannels, DisplayFunction, Keyword, KeywordIter, KeywordOrigin, Keywords,
-    Properties, Property, PropertyIter, PropertyScope, PropertyType, PropertyValue, Resolution,
-    ResolutionUnit, ValueKind,
+    BlockBytes, BlockDimensions, ByteOrder, Cfa, DisplayChannels, DisplayFunction, Keyword,
+    KeywordIter, KeywordOrigin, Keywords, Properties, Property, PropertyBlock, PropertyIter,
+    PropertyScope, PropertyType, PropertyUnavailable, PropertyValue, Resolution, ResolutionUnit,
+    ValueKind,
 };
 pub use normalize::{Normalizer, Sample, SampleRange, Scaling};
 #[cfg(feature = "read")]

@@ -396,6 +396,53 @@ impl<R: std::io::Seek> std::io::Seek for CountingRead<R> {
     }
 }
 
+/// A source that records where each read landed: the offset and length of every `read`, with
+/// the position followed through seeks, so a test can say which region of a file a call
+/// touched and not only how many bytes it pulled.
+pub struct RecordingRead<R> {
+    inner: R,
+    position: u64,
+    pub reads: std::rc::Rc<std::cell::RefCell<Vec<std::ops::Range<u64>>>>,
+}
+
+impl<R> RecordingRead<R> {
+    pub fn new(
+        inner: R,
+    ) -> (
+        Self,
+        std::rc::Rc<std::cell::RefCell<Vec<std::ops::Range<u64>>>>,
+    ) {
+        let reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        (
+            RecordingRead {
+                inner,
+                position: 0,
+                reads: reads.clone(),
+            },
+            reads,
+        )
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for RecordingRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            let end = self.position + n as u64;
+            self.reads.borrow_mut().push(self.position..end);
+            self.position = end;
+        }
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for RecordingRead<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.position = self.inner.seek(pos)?;
+        Ok(self.position)
+    }
+}
+
 /// A source whose reads fail after `ok_bytes`, for the `Io` classification case.
 ///
 /// The failure is a broken pipe rather than `io::Error::other`, so a test can assert that the

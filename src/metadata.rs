@@ -573,7 +573,21 @@ impl PropertyType {
     }
 }
 
-/// A property's value.
+/// A property's value, and where it is.
+///
+/// Four values, and each says where the bytes are:
+///
+/// | Value | Meaning | Produced by |
+/// | --- | --- | --- |
+/// | [`Text`](Self::Text) | The `value` attribute or the character data, verbatim | The reader; a caller building a property |
+/// | [`Block`](Self::Block) | The file stores the value as a data block this crate reads. The description is here; the bytes stay in the file | The reader only |
+/// | [`Bytes`](Self::Bytes) | A block's bytes, with their dimensions and byte order | A fetch of a block; a caller building a property |
+/// | [`Unavailable`](Self::Unavailable) | The file declares a block this crate does not read, and why | The reader only |
+///
+/// A header never holds `Bytes`. Reading a header and holding megabytes of metadata are
+/// different costs, and the type keeps them apart. The declared type stays where it always is,
+/// on [`Property::property_type`], and a `value` attribute wins over a `location` attribute on
+/// the same element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PropertyValue {
@@ -589,17 +603,23 @@ pub enum PropertyValue {
     /// `PropertyValue::Text(text)` and gets an `Arc<str>`, which derefs to `&str` — see
     /// § Deliberate divergences from prior art.
     Text(std::sync::Arc<str>),
-    /// The value lives in a data block this version does not read.
+    /// The value is a data block in the file (XISF §10), described here. No byte of it is held:
+    /// the header phase reads the description and never the block, so a header-only sweep over
+    /// a frame costs what its header costs and a prefix cut off before the block still reports
+    /// it.
+    Block(PropertyBlock),
+    /// A block's bytes, in memory.
+    Bytes(BlockBytes),
+    /// The file declares a block this crate does not read, for the reason carried.
     ///
     /// Reported rather than dropped, so a consumer can tell "the file does not carry
-    /// `Processing:History`" from "it does and this version cannot read it". On real
-    /// PixInsight output these carry the entire astrometric solution.
-    Unavailable,
+    /// `Processing:History`" from "it does and this crate does not read it". Both reasons are
+    /// known from the header alone.
+    Unavailable(PropertyUnavailable),
 }
 
 impl PropertyValue {
-    /// The stored text, or `None` when the value lives in a data block this version does not
-    /// read.
+    /// The stored text, or `None` when the value is not text.
     ///
     /// A **projection**, not a parse: it hands back the characters the file wrote, which is
     /// the same thing [`PropertyValue::Text`] carries. Turning those characters into a number
@@ -611,8 +631,532 @@ impl PropertyValue {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             PropertyValue::Text(text) => Some(text),
-            PropertyValue::Unavailable => None,
+            _ => None,
         }
+    }
+
+    /// The block's description, or `None` when the value is not a block in the file.
+    pub fn as_block(&self) -> Option<&PropertyBlock> {
+        match self {
+            PropertyValue::Block(block) => Some(block),
+            _ => None,
+        }
+    }
+
+    /// The block's bytes, or `None` when the value does not hold them.
+    pub fn as_bytes(&self) -> Option<&BlockBytes> {
+        match self {
+            PropertyValue::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+/// Why a property's block is not read.
+///
+/// Both reasons are known from the header alone, and neither is a property of the source: a
+/// block this crate would read from one source it reads from any. A block it cannot reach on a
+/// particular source is a failed fetch instead, with the error class saying why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PropertyUnavailable {
+    /// The location is `url(…)` or `path(…)`, which §10.2 forbids in a monolithic unit.
+    ///
+    /// Nothing is fetched or opened, and the address is not reported: following a path named
+    /// by the file would hand a file-read primitive to whoever wrote the file.
+    External,
+    /// The element declares a block and the declaration cannot be read: a `location` that is
+    /// not a §10.3 form, an inline encoding other than `base64` or `hex`, `embedded` with no
+    /// `Data` child or no readable `encoding`, a `byteOrder` other than `little` or `big`, or
+    /// dimensions the declared type needs and the element does not state readably.
+    InvalidDeclared,
+}
+
+/// The byte order of a block's items (XISF §10.4).
+///
+/// Reported as declared and never applied: no byte of a property block is swapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ByteOrder {
+    /// `byteOrder="little"`, and what an absent attribute means.
+    #[default]
+    Little,
+    /// `byteOrder="big"`.
+    Big,
+}
+
+/// The shape a block-valued property declares, from the attributes its type calls for.
+///
+/// | Declared type | Dimensions |
+/// | --- | --- |
+/// | A vector type (§8.4.4.5, Table 7) | `Vector`, from `length` (§11.1.8) |
+/// | A matrix type (§8.4.4.6, Table 8) | `Matrix`, from `rows` and `columns` (§11.1.9); the bytes are in row order |
+/// | `String` (§11.1.6) | `Unspecified`: the length is the block's |
+/// | A scalar, complex or `TimePoint` type | `Unspecified`. §11.1.4, §11.1.5 and §11.1.7 require a `value` attribute, so the element is non-conforming, and it is reported as written |
+/// | [`PropertyType::Other`] | `Vector` when the element states `length`, otherwise `Matrix` when it states both `rows` and `columns`, otherwise `Unspecified` |
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BlockDimensions {
+    /// No dimensions: the block's length is the value's.
+    Unspecified,
+    /// A vector of `length` items.
+    Vector {
+        /// The item count.
+        length: u64,
+    },
+    /// A matrix of `rows` × `columns` items, in row order.
+    Matrix {
+        /// The row count.
+        rows: u64,
+        /// The column count.
+        columns: u64,
+    },
+}
+
+/// The description of a block-valued property: what the header says about the block, and none
+/// of its bytes.
+///
+/// Reference-counted, so an element reached through many `Reference` elements is one
+/// description shared by every occurrence, and a clone is a refcount. It is only ever built by
+/// a reader. Two compare equal when they describe the same block the same way; which reader
+/// reported them is not part of equality, so the headers of two readers over the same bytes
+/// compare equal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PropertyBlock {
+    pub(crate) description: std::sync::Arc<BlockDescription>,
+}
+
+impl PropertyBlock {
+    /// The declared dimensions; see [`BlockDimensions`] for how the declared type picks them.
+    pub fn dimensions(&self) -> BlockDimensions {
+        self.description.dimensions
+    }
+
+    /// The `byteOrder` attribute, [`ByteOrder::Little`] when it is absent (§10.4).
+    ///
+    /// Reported for single-byte types too, where §10.4 calls it immaterial: it is what the file
+    /// says.
+    pub fn byte_order(&self) -> ByteOrder {
+        self.description.byte_order
+    }
+
+    /// The attachment's byte offset in the file, or `None` when the block is held in the
+    /// header (an `inline` or `embedded` location).
+    pub fn position(&self) -> Option<u64> {
+        match self.description.stored {
+            BlockStore::Attachment { position, .. } => Some(position),
+            BlockStore::Held { .. } => None,
+        }
+    }
+}
+
+/// Printed without the encoded text of a block held in the header, which can run to megabytes:
+/// its length stands in for it.
+impl std::fmt::Debug for PropertyBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let d = &*self.description;
+        let mut out = f.debug_struct("PropertyBlock");
+        out.field("dimensions", &d.dimensions)
+            .field("byte_order", &d.byte_order);
+        match &d.stored {
+            BlockStore::Attachment { position, size } => {
+                out.field("position", position).field("size", size);
+            }
+            BlockStore::Held {
+                form,
+                encoding,
+                text,
+            } => {
+                out.field("held", form)
+                    .field("encoding", encoding)
+                    .field("text_len", &text.len());
+            }
+        }
+        out.field("compression", &d.compression)
+            .field("subblocks", &d.subblocks)
+            .field("checksum", &d.checksum)
+            .field("reader", &d.reader.0)
+            .finish()
+    }
+}
+
+/// Which reader reported a [`PropertyBlock`].
+///
+/// Each reader draws one at construction. A description carries it so that a fetch can refuse
+/// one from another reader: an attachment offset from one file, applied to another source,
+/// would return unrelated bytes under this property's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReaderId(pub(crate) u64);
+
+/// What the header phase keeps of a block-valued property.
+///
+/// The header phase reads only what [`PropertyBlock`] reports: the location form, the
+/// dimensions and the byte order. The stored-form attributes — `compression`, `subblocks` and
+/// `checksum` — are kept as the file's verbatim text and parsed by the fetch, so a fault in one
+/// of them is that fetch's error and never a declined image or a failed construction.
+#[cfg_attr(not(all(feature = "read", feature = "xisf")), allow(dead_code))]
+pub(crate) struct BlockDescription {
+    pub(crate) reader: ReaderId,
+    pub(crate) dimensions: BlockDimensions,
+    pub(crate) byte_order: ByteOrder,
+    pub(crate) stored: BlockStore,
+    /// Read from the child `Data` element for an `embedded` block and from the `Property`
+    /// element otherwise (§10.6), as the pixel path reads them.
+    pub(crate) compression: Option<std::sync::Arc<str>>,
+    /// From the same element as `compression`.
+    pub(crate) subblocks: Option<std::sync::Arc<str>>,
+    /// From the `Property` element in every location form, as the pixel path reads it from
+    /// `Image` (§10.5 does not move it).
+    pub(crate) checksum: Option<std::sync::Arc<str>>,
+}
+
+/// Every field but the reader: the same block described the same way is one value, whichever
+/// reader reported it.
+impl PartialEq for BlockDescription {
+    fn eq(&self, other: &Self) -> bool {
+        self.dimensions == other.dimensions
+            && self.byte_order == other.byte_order
+            && self.stored == other.stored
+            && self.compression == other.compression
+            && self.subblocks == other.subblocks
+            && self.checksum == other.checksum
+    }
+}
+
+impl Eq for BlockDescription {}
+
+/// Where a block-valued property's stored bytes are (§10.3).
+#[derive(PartialEq, Eq)]
+#[cfg_attr(not(all(feature = "read", feature = "xisf")), allow(dead_code))]
+pub(crate) enum BlockStore {
+    /// `attachment:<position>:<size>`. Neither number is compared with the source here: the
+    /// header phase reads no byte at the offset, and a block past the end of a truncated
+    /// prefix is still reported.
+    Attachment { position: u64, size: u64 },
+    /// `inline:<encoding>` or `embedded`: the encoded text, once per element and shared by
+    /// every occurrence — the cost of a character-data `String` value. The header phase does
+    /// not decode it.
+    Held {
+        form: HeldForm,
+        encoding: TextEncoding,
+        text: std::sync::Arc<str>,
+    },
+}
+
+/// Which of the two in-header location forms holds a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(all(feature = "read", feature = "xisf")), allow(dead_code))]
+pub(crate) enum HeldForm {
+    /// The property element's own character data.
+    Inline,
+    /// A child `Data` element's character data.
+    Embedded,
+}
+
+/// How a block held in the header spells its bytes (§10.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(all(feature = "read", feature = "xisf")), allow(dead_code))]
+pub(crate) enum TextEncoding {
+    Base64,
+    Hex,
+}
+
+/// A block's bytes, owned and shared.
+///
+/// The bytes sit behind a reference count and borrow nothing from the reader that fetched
+/// them, so they outlive it, and a clone of a [`Property`] carrying them copies no byte.
+/// Nothing is swapped or decoded: the bytes are the block as stored, after the checksum,
+/// decompression and unshuffling the file declares, beside the dimensions and byte order it
+/// declares. Two are equal when their dimensions, byte order and contents are all equal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BlockBytes {
+    /// The dimensions, the byte order, and the buffer the fetch produced, wrapped rather than
+    /// copied. One pointer rather than three fields, because a `PropertyValue` is as wide as its
+    /// widest variant and every reported `Property` carries one: inline, these would add 16
+    /// bytes to each of up to `XML element count` properties, `Bytes` or not.
+    pub(crate) shared: std::sync::Arc<(BlockDimensions, ByteOrder, Vec<u8>)>,
+}
+
+impl BlockBytes {
+    /// The bytes, exactly as the block holds them.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.shared.2
+    }
+
+    /// The dimensions the bytes were declared with.
+    pub fn dimensions(&self) -> BlockDimensions {
+        self.shared.0
+    }
+
+    /// The byte order the bytes were declared with. Nothing has been swapped.
+    pub fn byte_order(&self) -> ByteOrder {
+        self.shared.1
+    }
+}
+
+/// Prints the length of the bytes, never their contents: a block can be megabytes, and a
+/// `Debug` of a header or a list of properties should stay readable.
+impl std::fmt::Debug for BlockBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockBytes")
+            .field("dimensions", &self.dimensions())
+            .field("byte_order", &self.byte_order())
+            .field("len", &self.as_slice().len())
+            .finish()
+    }
+}
+
+/// The shape of the property-block types, graded from outside the crate, where
+/// `#[non_exhaustive]` binds. Each block fails to compile for the one reason it names, so each
+/// passes only while that rule holds.
+///
+/// Every public enum of the four is `#[non_exhaustive]`: a match naming each variant still
+/// needs a wildcard arm.
+///
+/// ```compile_fail
+/// fn f(v: &astroframe::PropertyValue) -> u8 {
+///     use astroframe::PropertyValue as V;
+///     match v { V::Text(_) => 0, V::Block(_) => 1, V::Bytes(_) => 2, V::Unavailable(_) => 3 }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn f(v: astroframe::PropertyUnavailable) -> u8 {
+///     use astroframe::PropertyUnavailable as U;
+///     match v { U::External => 0, U::InvalidDeclared => 1 }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn f(v: astroframe::ByteOrder) -> u8 {
+///     match v { astroframe::ByteOrder::Little => 0, astroframe::ByteOrder::Big => 1 }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn f(v: astroframe::BlockDimensions) -> u8 {
+///     use astroframe::BlockDimensions as D;
+///     match v { D::Unspecified => 0, D::Vector { .. } => 1, D::Matrix { .. } => 2 }
+/// }
+/// ```
+///
+/// The declared type stays on `Property::property_type` and is not repeated on either the
+/// description or the bytes.
+///
+/// ```compile_fail
+/// fn f(b: &astroframe::PropertyBlock) { let _ = b.property_type(); }
+/// ```
+///
+/// ```compile_fail
+/// fn f(b: &astroframe::BlockBytes) { let _ = b.property_type(); }
+/// ```
+#[cfg(doctest)]
+struct PropertyBlockShape;
+
+#[cfg(test)]
+mod property_blocks {
+    use super::*;
+    use std::fmt::Debug;
+    use std::hash::Hash;
+    use std::sync::Arc;
+
+    fn bytes(dimensions: BlockDimensions, byte_order: ByteOrder, bytes: &[u8]) -> BlockBytes {
+        BlockBytes {
+            shared: Arc::new((dimensions, byte_order, bytes.to_vec())),
+        }
+    }
+
+    fn block(reader: u64, position: u64) -> PropertyBlock {
+        PropertyBlock {
+            description: Arc::new(BlockDescription {
+                reader: ReaderId(reader),
+                dimensions: BlockDimensions::Vector { length: 2 },
+                byte_order: ByteOrder::Big,
+                stored: BlockStore::Attachment { position, size: 2 },
+                compression: None,
+                subblocks: None,
+                checksum: None,
+            }),
+        }
+    }
+
+    fn property(value: PropertyValue) -> Property {
+        Property {
+            id: Arc::from("P"),
+            property_type: PropertyType::UI8Vector,
+            value,
+            format: None,
+            comment: None,
+            scope: PropertyScope::Image,
+        }
+    }
+
+    /// A `PropertyValue` is carried by every reported `Property`, so its width is an
+    /// element-count-multiplied cost: the two text-sized variants set it, and a block's
+    /// description and bytes are one pointer each.
+    #[test]
+    fn a_value_stays_as_narrow_as_its_text() {
+        assert_eq!(size_of::<PropertyValue>(), 24);
+    }
+
+    /// The four variants and no other: this match has no wildcard arm, so a fifth variant is
+    /// a compile error here.
+    #[test]
+    fn a_value_is_one_of_four_and_each_projection_answers_for_its_own() {
+        let values = [
+            PropertyValue::Text(Arc::from("t")),
+            PropertyValue::Block(block(0, 64)),
+            PropertyValue::Bytes(bytes(BlockDimensions::Unspecified, ByteOrder::Little, b"b")),
+            PropertyValue::Unavailable(PropertyUnavailable::External),
+        ];
+        for value in &values {
+            let (text, block, held) = match value {
+                PropertyValue::Text(_) => (true, false, false),
+                PropertyValue::Block(_) => (false, true, false),
+                PropertyValue::Bytes(_) => (false, false, true),
+                PropertyValue::Unavailable(_) => (false, false, false),
+            };
+            assert_eq!(value.as_str().is_some(), text, "{value:?}");
+            assert_eq!(value.as_block().is_some(), block, "{value:?}");
+            assert_eq!(value.as_bytes().is_some(), held, "{value:?}");
+        }
+        assert_eq!(values[0].as_str(), Some("t"));
+        assert_eq!(
+            values[1].as_block().and_then(PropertyBlock::position),
+            Some(64)
+        );
+        assert_eq!(
+            values[2].as_bytes().map(BlockBytes::as_slice),
+            Some(&b"b"[..])
+        );
+        // The reason is carried, and both are matched without a wildcard.
+        for reason in [
+            PropertyUnavailable::External,
+            PropertyUnavailable::InvalidDeclared,
+        ] {
+            match reason {
+                PropertyUnavailable::External | PropertyUnavailable::InvalidDeclared => {}
+            }
+        }
+        for dimensions in [
+            BlockDimensions::Unspecified,
+            BlockDimensions::Vector { length: 1 },
+            BlockDimensions::Matrix {
+                rows: 1,
+                columns: 2,
+            },
+        ] {
+            match dimensions {
+                BlockDimensions::Unspecified
+                | BlockDimensions::Vector { .. }
+                | BlockDimensions::Matrix { .. } => {}
+            }
+        }
+        match ByteOrder::default() {
+            ByteOrder::Little => {}
+            ByteOrder::Big => panic!("the default byte order is §10.4's, little-endian"),
+        }
+    }
+
+    /// The traits each type promises, checked by the compiler.
+    #[test]
+    fn each_type_has_the_traits_it_promises() {
+        fn small<T: Clone + Copy + Debug + PartialEq + Eq + Hash>() {}
+        fn shared<T: Clone + Debug + PartialEq + Eq + Send + Sync + 'static>() {}
+        fn defaulted<T: Default>() {}
+        small::<PropertyUnavailable>();
+        small::<ByteOrder>();
+        small::<BlockDimensions>();
+        defaulted::<ByteOrder>();
+        shared::<PropertyValue>();
+        shared::<PropertyBlock>();
+        // `'static`: the bytes borrow nothing, so they outlive whatever produced them.
+        shared::<BlockBytes>();
+    }
+
+    /// Equal when the dimensions, the byte order and the contents are all equal, and unequal
+    /// when any of the three differs.
+    #[test]
+    fn block_bytes_are_equal_by_dimensions_byte_order_and_contents() {
+        let vector = BlockDimensions::Vector { length: 2 };
+        let one = bytes(vector, ByteOrder::Big, &[1, 2]);
+        assert_eq!(one, bytes(vector, ByteOrder::Big, &[1, 2]));
+        assert_ne!(
+            one,
+            bytes(BlockDimensions::Unspecified, ByteOrder::Big, &[1, 2])
+        );
+        assert_ne!(one, bytes(vector, ByteOrder::Little, &[1, 2]));
+        assert_ne!(one, bytes(vector, ByteOrder::Big, &[1, 3]));
+    }
+
+    #[test]
+    fn the_debug_of_block_bytes_prints_the_length_and_not_the_contents() {
+        let printed = format!(
+            "{:?}",
+            bytes(BlockDimensions::Unspecified, ByteOrder::Little, b"SECRET!")
+        );
+        assert!(printed.contains("len: 7"), "{printed}");
+        for leak in ["SECRET", "83", "[", "bytes"] {
+            assert!(
+                !printed.contains(leak),
+                "{printed} prints the contents ({leak})"
+            );
+        }
+    }
+
+    /// Cloning a property that carries bytes copies none: the clone's slice is the same
+    /// allocation.
+    #[test]
+    fn a_clone_of_a_property_carrying_bytes_copies_no_byte() {
+        let original = property(PropertyValue::Bytes(bytes(
+            BlockDimensions::Vector { length: 3 },
+            ByteOrder::Little,
+            &[1, 2, 3],
+        )));
+        let clone = original.clone();
+        let slice = |p: &Property| p.value().as_bytes().expect("bytes").as_slice().as_ptr();
+        assert_eq!(slice(&original), slice(&clone));
+        drop(original);
+        assert_eq!(
+            clone.value().as_bytes().map(BlockBytes::as_slice),
+            Some(&[1u8, 2, 3][..])
+        );
+    }
+
+    /// The description is reference-counted: a clone is the same description, and two
+    /// descriptions of one block by different readers compare equal while staying distinct.
+    #[test]
+    fn a_description_is_shared_and_its_reader_is_not_part_of_equality() {
+        let one = block(1, 64);
+        assert!(Arc::ptr_eq(&one.description, &one.clone().description));
+        assert_eq!(one, block(2, 64));
+        assert_ne!(one, block(1, 65));
+        let printed = format!("{one:?}");
+        assert!(printed.contains("position: 64"), "{printed}");
+    }
+
+    /// The header phase reports a held block's text by length, never the text itself.
+    #[test]
+    fn the_debug_of_a_held_block_prints_the_texts_length() {
+        let held = PropertyBlock {
+            description: Arc::new(BlockDescription {
+                reader: ReaderId(0),
+                dimensions: BlockDimensions::Unspecified,
+                byte_order: ByteOrder::Little,
+                stored: BlockStore::Held {
+                    form: HeldForm::Inline,
+                    encoding: TextEncoding::Base64,
+                    text: Arc::from("U0VDUkVU"),
+                },
+                compression: None,
+                subblocks: None,
+                checksum: None,
+            }),
+        };
+        let printed = format!("{held:?}");
+        assert!(printed.contains("text_len: 8"), "{printed}");
+        assert!(!printed.contains("U0VDUkVU"), "{printed}");
+        assert_eq!(held.position(), None);
     }
 }
 

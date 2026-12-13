@@ -1826,16 +1826,17 @@ fn property_values_survive_in_all_three_of_their_shapes() {
         r#"format="%.2f" comment="seconds"/>"#,
         // Shape 2 — a character-data `String` property. §11.1.6 forbids it a `value`.
         r#"<Property id="Observation:Object:Name" type="String">NGC 7000</Property>"#,
-        // Shape 3 — a block-valued property. Reported `Unavailable`, never dropped: a
-        // consumer must be able to tell "the file does not carry this" from "it does and this
-        // version cannot read it".
-        r#"<Property id="Processing:AstrometricSolution" type="F64Matrix" "#,
-        r#"location="attachment:100000:64"/>"#,
+        // Shape 3 — a block-valued property. Reported as a block in the file, never dropped:
+        // a consumer must be able to tell "the file does not carry this" from "it does, and
+        // the bytes are a fetch away".
+        r#"<Property id="Processing:AstrometricSolution" type="F64Matrix" rows="2" "#,
+        r#"columns="4" location="attachment:100000:64"/>"#,
         // The three `type` cases: a primary name, an alternate spelling, and one this version
         // does not recognize.
         r#"<Property id="Test:Primary" type="TimePoint" value="2031-04-05T22:10:00Z"/>"#,
         r#"<Property id="Test:AlternateScalar" type="Byte" value="7"/>"#,
-        r#"<Property id="Test:AlternateVector" type="Vector" location="attachment:100000:8"/>"#,
+        r#"<Property id="Test:AlternateVector" type="Vector" length="1" "#,
+        r#"location="attachment:100000:8"/>"#,
         r#"<Property id="Test:Unknown" type="Table" value="excluded by §11.1"/>"#,
         // Duplicate `HISTORY` keywords, all exposed, in document order.
         r#"<FITSKeyword name="HISTORY" value="" comment="first step"/>"#,
@@ -1864,7 +1865,15 @@ fn property_values_survive_in_all_three_of_their_shapes() {
     assert_eq!(object.comment(), None);
 
     let solution = property(&header, "Processing:AstrometricSolution");
-    assert_eq!(solution.value(), &PropertyValue::Unavailable);
+    let block = solution.value().as_block().expect("a block in the file");
+    assert_eq!(block.position(), Some(100_000));
+    assert_eq!(
+        block.dimensions(),
+        astroframe::BlockDimensions::Matrix {
+            rows: 2,
+            columns: 4
+        }
+    );
     // Carrying its type is what lets a consumer tell a missing astrometric solution from one
     // this version cannot read.
     assert_eq!(solution.property_type(), &PropertyType::F64Matrix);

@@ -8,23 +8,24 @@ use crate::header::PixelStorage;
 use crate::header::{DeclineReason, Format, Geometry, Granularity, Header, ImageType, Orientation};
 use crate::limits::Limits;
 use crate::metadata::{
-    Cfa, DisplayChannels, DisplayFunction, KeywordOrigin, KeywordSet, Property, PropertyScope,
-    PropertySet, PropertyType, PropertyValue, Resolution, ResolutionUnit,
+    BlockDescription, BlockDimensions, BlockStore, Cfa, DisplayChannels, DisplayFunction, HeldForm,
+    KeywordOrigin, KeywordSet, Property, PropertyBlock, PropertyScope, PropertySet, PropertyType,
+    PropertyUnavailable, PropertyValue, ReaderId, Resolution, ResolutionUnit, TextEncoding,
 };
 use crate::options::EqualLengthSubblocks;
 use crate::samples::SampleFormat;
 use crate::xisf::attributes::{
-    read_bounds, read_byte_order, read_checksum, read_color_space, read_geometry, read_offset,
-    read_pixel_storage, read_sample_format,
+    parse_byte_order, read_bounds, read_byte_order, read_checksum, read_color_space, read_geometry,
+    read_offset, read_pixel_storage, read_sample_format,
 };
 use crate::xisf::block::{
-    Checksum, Compression, Location, Subblock, check_subblock_sums, holds_whole_subblocks,
-    parse_compression, parse_encoding, parse_location, parse_subblocks,
+    Checksum, Compression, Encoding, Location, Subblock, check_subblock_sums,
+    holds_whole_subblocks, parse_compression, parse_encoding, parse_location, parse_subblocks,
 };
 use crate::xisf::cache::{Cache, decline_from, malformed, memoized};
 use crate::xisf::codec;
 use crate::xisf::keywords::{RawKeyword, fold_records, read_keyword};
-use crate::xisf::scalars::{parse_float, parse_u32, split_fields};
+use crate::xisf::scalars::{parse_float, parse_u32, parse_u64, split_fields};
 use crate::xisf::xml::Doc;
 use std::sync::Arc;
 
@@ -131,13 +132,15 @@ pub(crate) struct Occurrence {
 /// Walk the header's image occurrences in document order.
 ///
 /// `equal_length_subblocks` is the reader's, and the memo below stays sound with it: it is one
-/// value for the whole walk, so no two occurrences can differ by it.
+/// value for the whole walk, so no two occurrences can differ by it. So is `reader`, which
+/// every block description the walk reports carries.
 pub(crate) fn walk_occurrences(
     doc: &Doc,
     limits: &Limits,
     equal_length_subblocks: EqualLengthSubblocks,
+    reader: ReaderId,
 ) -> Result<Vec<Occurrence>> {
-    let mut cache = Cache::default();
+    let mut cache = Cache::new(reader);
     // Positions and properties come back as two lists rather than as pairs, because the two
     // halves have different lifetimes below: the properties are consumed into the shared list
     // immediately, and only the positions are read again per occurrence. Zipped, the pairs
@@ -727,12 +730,8 @@ fn collect_children<'a>(doc: &'a Doc, image: usize, cache: &mut Cache) -> Collec
                 // Tagged with the scope of the element it attaches *to*, not the root — which
                 // is `Image` on both paths here, and the scope is part of the memo key, so a
                 // hit needs no adjustment.
-                let property = memoized(
-                    &mut cache.properties,
-                    (node, PropertyScope::Image),
-                    referenced,
-                    || read_property(doc, node, PropertyScope::Image),
-                );
+                let property =
+                    memoized_property(doc, node, PropertyScope::Image, referenced, cache);
                 if let Some(property) = property {
                     out.properties.push((child, property));
                 }
@@ -959,6 +958,28 @@ fn read_display_function(doc: &Doc, node: usize) -> Ancillary<DisplayFunction> {
     )
 }
 
+/// [`read_property`] through the walk's memo, for the reason [`Cache`] gives.
+///
+/// [`memoized`] spelled out, because the read needs the cache too, for the block memo inside
+/// it, and a closure handed to `memoized` alongside one of the cache's maps cannot borrow it.
+fn memoized_property(
+    doc: &Doc,
+    node: usize,
+    scope: PropertyScope,
+    referenced: bool,
+    cache: &mut Cache,
+) -> Option<Property> {
+    if !referenced {
+        return read_property(doc, node, scope, cache);
+    }
+    if let Some(shared) = cache.properties.get(&(node, scope)) {
+        return shared.clone();
+    }
+    let fresh = read_property(doc, node, scope, cache);
+    cache.properties.insert((node, scope), fresh.clone());
+    fresh
+}
+
 /// One XISF `Property` (§11.1), reported as a tuple and never parsed per its declared type.
 ///
 /// `None` for a property missing either of §11.1.1's two mandatory attributes: `id`, without
@@ -967,30 +988,213 @@ fn read_display_function(doc: &Doc, node: usize) -> Ancillary<DisplayFunction> {
 /// type" and "the file declared the empty type". A property is dropped rather than declining
 /// the frame because it prevents nothing: unlike a `<ColorFilterArray>`, absence of a property
 /// is not a claim about the image.
-fn read_property(doc: &Doc, node: usize, scope: PropertyScope) -> Option<Property> {
+fn read_property(
+    doc: &Doc,
+    node: usize,
+    scope: PropertyScope,
+    cache: &mut Cache,
+) -> Option<Property> {
+    // Verbatim and never validated as a token: a space-bearing id such as
+    // `"Instrument: colorFlag"` has been reported in the wild.
+    let id = doc.attr(node, "id")?;
+    let property_type = PropertyType::classify(doc.attr(node, "type")?);
     let value = if let Some(text) = doc.attr(node, "value") {
+        // A `value` attribute wins over a `location` on the same element.
         PropertyValue::Text(Arc::from(text))
-    } else if doc.attr(node, "location").is_some() {
-        // Reported rather than silently dropped, so a consumer can tell "the file does not
-        // carry this property" from "it does and this version cannot read it". The external
-        // `url(…)`/`path(…)` forms land here too rather than raising the `Malformed` that the
-        // same spelling raises on an image's *pixel* block: a property never prevents decoding.
-        PropertyValue::Unavailable
+    } else if let Some(location) = doc.attr(node, "location") {
+        // Only an element with a `uid` can be reached twice, so only one is memoized.
+        if doc.attr(node, "uid").is_none() {
+            read_block_value(doc, node, location, &property_type, cache.reader)
+        } else if let Some(shared) = cache.property_blocks.get(&node) {
+            shared.clone()
+        } else {
+            let fresh = read_block_value(doc, node, location, &property_type, cache.reader);
+            cache.property_blocks.insert(node, fresh.clone());
+            fresh
+        }
     } else {
         // §11.1.6: a `String` property *shall not* carry a `value` attribute and serializes its
         // value as character data, all of whose white space is significant.
         PropertyValue::Text(Arc::from(doc.text(node)))
     };
     Some(Property {
-        // Verbatim and never validated as a token: a space-bearing id such as
-        // `"Instrument: colorFlag"` has been reported in the wild.
-        id: Arc::from(doc.attr(node, "id")?),
-        property_type: PropertyType::classify(doc.attr(node, "type")?),
+        id: Arc::from(id),
+        property_type,
         value,
         format: doc.attr(node, "format").map(Arc::from),
         comment: doc.attr(node, "comment").map(Arc::from),
         scope,
     })
+}
+
+/// The value of a `Property` that declares a data block: its description, or why there is
+/// none.
+///
+/// This reads only what the description reports — the location form, the dimensions and
+/// `byteOrder` — and keeps the stored-form attributes as verbatim text for the fetch to parse.
+/// Parsing them here would turn a property's unknown codec or malformed checksum into a fault
+/// of the header phase, and a property never declines an image or fails a construction. No
+/// byte at an attachment's offset is read and the offset is not compared with anything, so a
+/// block past the end of a truncated prefix is still reported. `Unavailable` is the answer
+/// only for what the header alone shows this crate will never read, from any source.
+fn read_block_value(
+    doc: &Doc,
+    node: usize,
+    location: &str,
+    property_type: &PropertyType,
+    reader: ReaderId,
+) -> PropertyValue {
+    let invalid = PropertyValue::Unavailable(PropertyUnavailable::InvalidDeclared);
+    // `attrs_on` is the element `compression` and `subblocks` are read from, the child `Data`
+    // for an embedded block and the property itself otherwise (§10.6), and for a block held in
+    // the header it is also the element whose character data is the block.
+    enum Site {
+        Attachment { position: u64, size: u64 },
+        Held(HeldForm, Encoding),
+    }
+    let (site, attrs_on) = match parse_location(location) {
+        // §10.3's forms only, and an inline encoding other than `base64` or `hex` is not one.
+        Err(_) => return invalid,
+        // §10.2 forbids an external block in a monolithic unit. Nothing is opened, and the
+        // address goes no further than this match.
+        Ok(Location::External(_)) => {
+            return PropertyValue::Unavailable(PropertyUnavailable::External);
+        }
+        Ok(Location::Attachment { position, size }) => (Site::Attachment { position, size }, node),
+        Ok(Location::Inline(encoding)) => (Site::Held(HeldForm::Inline, encoding), node),
+        Ok(Location::Embedded) => {
+            let Some(&data) = doc.children(node).iter().find(|&&c| doc.name(c) == "Data") else {
+                return invalid;
+            };
+            let Some(Ok(encoding)) = doc.attr(data, "encoding").map(parse_encoding) else {
+                return invalid;
+            };
+            (Site::Held(HeldForm::Embedded, encoding), data)
+        }
+    };
+    let Some(byte_order) = parse_byte_order(doc.attr(node, "byteOrder")) else {
+        return invalid;
+    };
+    let Some(dimensions) = block_dimensions(doc, node, property_type) else {
+        return invalid;
+    };
+    // Copied out of the document only now, every check having passed: the document is dropped
+    // at the end of construction, and this text is what a fetch decodes.
+    let stored = match site {
+        Site::Attachment { position, size } => BlockStore::Attachment { position, size },
+        Site::Held(form, encoding) => BlockStore::Held {
+            form,
+            encoding: match encoding {
+                Encoding::Base64 => TextEncoding::Base64,
+                Encoding::Hex => TextEncoding::Hex,
+            },
+            text: Arc::from(doc.text(attrs_on)),
+        },
+    };
+    PropertyValue::Block(PropertyBlock {
+        description: Arc::new(BlockDescription {
+            reader,
+            dimensions,
+            byte_order,
+            stored,
+            compression: doc.attr(attrs_on, "compression").map(Arc::from),
+            subblocks: doc.attr(attrs_on, "subblocks").map(Arc::from),
+            checksum: doc.attr(node, "checksum").map(Arc::from),
+        }),
+    })
+}
+
+/// The dimensions a block-valued property declares, or `None` where its type needs ones the
+/// element does not state readably.
+///
+/// A vector type takes `length` (§11.1.8) and a matrix type `rows` and `columns` (§11.1.9).
+/// `String` has none, and neither has a scalar, complex or `TimePoint` type, which §11.1.4,
+/// §11.1.5 and §11.1.7 give a `value` attribute instead: such an element is non-conforming and
+/// is reported as written. A type name the specification does not define is read by what the
+/// element states, since no table says what it needs.
+fn block_dimensions(
+    doc: &Doc,
+    node: usize,
+    property_type: &PropertyType,
+) -> Option<BlockDimensions> {
+    // `None` for an attribute that is absent, `Some(None)` for one that is not an unsigned
+    // integer.
+    let stated = |name: &str| doc.attr(node, name).map(parse_u64);
+    let vector = || {
+        Some(BlockDimensions::Vector {
+            length: stated("length")??,
+        })
+    };
+    let matrix = || {
+        Some(BlockDimensions::Matrix {
+            rows: stated("rows")??,
+            columns: stated("columns")??,
+        })
+    };
+    use PropertyType as P;
+    match property_type {
+        P::I8Vector
+        | P::UI8Vector
+        | P::I16Vector
+        | P::UI16Vector
+        | P::I32Vector
+        | P::UI32Vector
+        | P::I64Vector
+        | P::UI64Vector
+        | P::I128Vector
+        | P::UI128Vector
+        | P::F32Vector
+        | P::F64Vector
+        | P::F128Vector
+        | P::C32Vector
+        | P::C64Vector
+        | P::C128Vector => vector(),
+        P::I8Matrix
+        | P::UI8Matrix
+        | P::I16Matrix
+        | P::UI16Matrix
+        | P::I32Matrix
+        | P::UI32Matrix
+        | P::I64Matrix
+        | P::UI64Matrix
+        | P::I128Matrix
+        | P::UI128Matrix
+        | P::F32Matrix
+        | P::F64Matrix
+        | P::F128Matrix
+        | P::C32Matrix
+        | P::C64Matrix
+        | P::C128Matrix => matrix(),
+        P::Other(_) => {
+            if stated("length").is_some() {
+                vector()
+            } else if stated("rows").is_some() && stated("columns").is_some() {
+                matrix()
+            } else {
+                // Including one of `rows` and `columns` alone: no shape is stated.
+                Some(BlockDimensions::Unspecified)
+            }
+        }
+        P::Boolean
+        | P::Int8
+        | P::UInt8
+        | P::Int16
+        | P::UInt16
+        | P::Int32
+        | P::UInt32
+        | P::Int64
+        | P::UInt64
+        | P::Int128
+        | P::UInt128
+        | P::Float32
+        | P::Float64
+        | P::Float128
+        | P::Complex32
+        | P::Complex64
+        | P::Complex128
+        | P::String
+        | P::TimePoint => Some(BlockDimensions::Unspecified),
+    }
 }
 
 /// Root-level `Metadata`-scope properties (§11.4), which apply to every image in the unit.
@@ -1021,12 +1225,8 @@ fn metadata_properties(doc: &Doc, cache: &mut Cache) -> (Vec<usize>, Vec<Propert
             if doc.name(target) != "Property" {
                 continue;
             }
-            let property = memoized(
-                &mut cache.properties,
-                (target, PropertyScope::Metadata),
-                referenced,
-                || read_property(doc, target, PropertyScope::Metadata),
-            );
+            let property =
+                memoized_property(doc, target, PropertyScope::Metadata, referenced, cache);
             if let Some(property) = property {
                 positions.push(node);
                 out.push(property);
@@ -1045,7 +1245,8 @@ pub(super) mod tests {
     fn walk(header: &str) -> Vec<Occurrence> {
         let limits = Limits::default();
         let doc = crate::xisf::xml::parse(header.as_bytes(), &limits).expect("header parses");
-        walk_occurrences(&doc, &limits, EqualLengthSubblocks::default()).expect("the walk succeeds")
+        walk_occurrences(&doc, &limits, EqualLengthSubblocks::default(), ReaderId(0))
+            .expect("the walk succeeds")
     }
 
     pub(crate) fn one(header: &str) -> Occurrence {
@@ -1186,8 +1387,9 @@ pub(super) mod tests {
         let header =
             tiny(r#"location="attachment:1024:10" compression="lz4:16" subblocks="5,8:5,8""#);
         let doc = crate::xisf::xml::parse(header.as_bytes(), &limits).expect("header parses");
-        let occurrences = walk_occurrences(&doc, &limits, EqualLengthSubblocks::default())
-            .expect("the walk succeeds");
+        let occurrences =
+            walk_occurrences(&doc, &limits, EqualLengthSubblocks::default(), ReaderId(0))
+                .expect("the walk succeeds");
         assert_eq!(
             occurrences[0].header.decline_reason().map(|d| d.class()),
             Some(DeclineClass::LimitExceeded)
@@ -1340,23 +1542,143 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_block_valued_property_is_reported_unavailable_rather_than_dropped() {
+    fn a_block_valued_property_is_reported_rather_than_dropped() {
         let o = one(r#"<xisf version="1.0">
                  <Image geometry="4:4:1" sampleFormat="UInt8" location="attachment:1024:16">
                    <Property id="Processing:History" type="String"
                              location="attachment:4096:8192" comment="what happened"/>
-                   <Property id="AstrometricSolution" type="F64Matrix"
+                   <Property id="AstrometricSolution" type="F64Matrix" rows="2" columns="3"
                              location="path(@header_dir/astrometry/solution.dat)"/>
                  </Image>
                </xisf>"#);
         let properties = o.header.properties();
         assert_eq!(properties.len(), 2);
-        assert_eq!(properties[0].value(), &PropertyValue::Unavailable);
+        let block = properties[0]
+            .value()
+            .as_block()
+            .expect("a block in the file");
+        assert_eq!(block.position(), Some(4096));
         assert_eq!(properties[0].comment(), Some("what happened"));
-        // The external form is reported this way too rather than raising a `Malformed`.
-        assert_eq!(properties[1].value(), &PropertyValue::Unavailable);
+        // The external form is reported as unavailable rather than raising a `Malformed`.
+        assert_eq!(
+            properties[1].value(),
+            &PropertyValue::Unavailable(PropertyUnavailable::External)
+        );
         assert_eq!(properties[1].property_type(), &PropertyType::F64Matrix);
         assert_eq!(class(&o), None, "a property never prevents decoding");
+    }
+
+    /// The description behind a reported block, for the tests that look inside it.
+    fn description(property: &Property) -> &Arc<BlockDescription> {
+        &property
+            .value()
+            .as_block()
+            .expect("a block-valued property")
+            .description
+    }
+
+    /// One element is one description, however many occurrences report it and under whichever
+    /// scope: a `Reference` adds no description, and the text of a block held in the header is
+    /// held once.
+    #[test]
+    fn every_occurrence_of_a_block_valued_element_shares_one_description() {
+        let occurrences = walk(
+            r#"<xisf version="1.0">
+                 <Metadata><Reference ref="p"/></Metadata>
+                 <Property uid="p" id="P" type="UI8Vector" length="3"
+                           location="inline:hex">010203</Property>
+                 <Image geometry="4:4:1" sampleFormat="UInt8" location="attachment:1024:16">
+                   <Reference ref="p"/><Reference ref="p"/>
+                 </Image>
+                 <Image geometry="4:4:1" sampleFormat="UInt8" location="attachment:2048:16">
+                   <Reference ref="p"/>
+                 </Image>
+               </xisf>"#,
+        );
+        let reported: Vec<&Property> = occurrences
+            .iter()
+            .flat_map(|o| o.header.properties().iter())
+            .collect();
+        // The root `Metadata` occurrence twice (once per image), then three image ones.
+        assert_eq!(reported.len(), 5);
+        let first = description(reported[0]);
+        for property in &reported {
+            assert!(
+                Arc::ptr_eq(first, description(property)),
+                "{:?} is a second description of one element",
+                property.scope()
+            );
+        }
+        let BlockStore::Held { text, .. } = &first.stored else {
+            panic!("an inline block is held in the header");
+        };
+        assert_eq!(&**text, "010203");
+    }
+
+    /// The header phase keeps the stored-form attributes as the file's text and parses none of
+    /// them, so a fault in one is not a fault of the header phase.
+    #[test]
+    fn the_stored_form_attributes_are_kept_verbatim_and_unparsed() {
+        let o = one(r#"<xisf version="1.0">
+                 <Image geometry="4:4:1" sampleFormat="UInt8" location="attachment:1024:16">
+                   <Property id="A" type="String" location="attachment:4096:8"
+                             compression="no-such-codec:12" subblocks="not, a list"
+                             checksum="md5:zz"/>
+                   <Property id="E" type="String" location="embedded" checksum="sha-1:00"
+                             compression="ignored-on-the-property:1"><Data encoding="base64"
+                             compression="zlib:3" subblocks="5,3">AAEC</Data></Property>
+                 </Image>
+               </xisf>"#);
+        assert_eq!(class(&o), None, "a property never declines an image");
+        let properties = o.header.properties();
+        let attached = description(&properties[0]);
+        assert_eq!(attached.compression.as_deref(), Some("no-such-codec:12"));
+        assert_eq!(attached.subblocks.as_deref(), Some("not, a list"));
+        assert_eq!(attached.checksum.as_deref(), Some("md5:zz"));
+        assert!(
+            attached.stored
+                == BlockStore::Attachment {
+                    position: 4096,
+                    size: 8
+                }
+        );
+        // `compression` and `subblocks` from `Data`, `checksum` from the property (§10.6, §10.5).
+        let embedded = description(&properties[1]);
+        assert_eq!(embedded.compression.as_deref(), Some("zlib:3"));
+        assert_eq!(embedded.subblocks.as_deref(), Some("5,3"));
+        assert_eq!(embedded.checksum.as_deref(), Some("sha-1:00"));
+        assert!(matches!(
+            &embedded.stored,
+            BlockStore::Held { form: HeldForm::Embedded, encoding: TextEncoding::Base64, text }
+                if &**text == "AAEC"
+        ));
+    }
+
+    /// Every description carries the identity of the walk that built it, and equality ignores
+    /// it: two readers over the same bytes report equal descriptions that a fetch can tell
+    /// apart.
+    #[test]
+    fn a_description_carries_its_readers_identity_and_equality_ignores_it() {
+        let header = r#"<xisf version="1.0">
+                 <Image geometry="4:4:1" sampleFormat="UInt8" location="attachment:1024:16">
+                   <Property id="A" type="F64Vector" length="1" location="attachment:4096:8"/>
+                 </Image>
+               </xisf>"#;
+        let limits = Limits::default();
+        let doc = crate::xisf::xml::parse(header.as_bytes(), &limits).expect("header parses");
+        let walk_as = |reader| {
+            walk_occurrences(&doc, &limits, EqualLengthSubblocks::default(), reader)
+                .expect("the walk succeeds")
+                .remove(0)
+        };
+        let (one, two) = (walk_as(ReaderId(7)), walk_as(ReaderId(8)));
+        let (a, b) = (&one.header.properties()[0], &two.header.properties()[0]);
+        assert_eq!(description(a).reader, ReaderId(7));
+        assert_eq!(description(b).reader, ReaderId(8));
+        assert_eq!(
+            a, b,
+            "which reader reported a block is not part of equality"
+        );
     }
 
     #[test]
