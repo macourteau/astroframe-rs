@@ -865,6 +865,31 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
         ));
     }
 
+    // **Two small blocks of different codecs, referenced alternately.** A reader that kept
+    // one codec state and released it for the other codec's fetch would build a state at
+    // every step of the alternation, which is the per-occurrence cost above by another door.
+    let alternating = {
+        let zstd = {
+            let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x50];
+            let block_header: u32 = (1 << 3) | 1;
+            frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+            frame.push(0);
+            frame
+        };
+        Unit::new()
+            .xml(&format!(
+                r#"<Property uid="z" id="Z" type="UI8Vector" length="1" compression="zlib:1" location="inline:base64">{}</Property><Property uid="s" id="S" type="UI8Vector" length="1" compression="zstd:1" location="inline:base64">{}</Property><Image geometry="1:1:1" sampleFormat="UInt16" location="embedded"><Data encoding="base64">AAA=</Data>{}</Image>"#,
+                base64(&zlib(&[0u8])),
+                base64(&zstd),
+                r#"<Reference ref="z"/><Reference ref="s"/>"#.repeat(2048)
+            ))
+            .build()
+    };
+    seeds.push((
+        "xisf/property-block-codecs-alternating-by-4096-references".into(),
+        alternating,
+    ));
+
     // Degenerate inputs the sniffer must survive.
     seeds.push(("raw/empty".into(), Vec::new()));
     seeds.push(("raw/short".into(), b"XIS".to_vec()));

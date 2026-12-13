@@ -1446,6 +1446,55 @@ fn a_failed_fetch_leaves_everything_else_readable() {
     }
 }
 
+/// The reader keeps one codec state for its fetches and reuses it, so a fetch that fails part
+/// way through decompressing must leave that state fit for the next: for each codec, a good
+/// fetch, then a block whose stream ends halfway, then the good block again, returns the same
+/// bytes, and the image, compressed with the same codec, decodes.
+#[test]
+fn a_fetch_that_fails_mid_decompression_leaves_the_next_one_correct() {
+    let data = payload();
+    let pixels = le_u16(&samples());
+    for (codec, encode) in [
+        ("zlib", zlib as fn(&[u8]) -> Vec<u8>),
+        ("zstd", zstd_raw),
+        ("lz4", lz4),
+    ] {
+        let mut cut = encode(&data);
+        cut.truncate(cut.len() / 2);
+        let attrs = compression_attr(codec, data.len(), None);
+        let children =
+            stored_element(
+                Held::InlineBase64,
+                r#"id="G" type="String""#,
+                &attrs,
+                &encode(&data),
+            ) + &stored_element(Held::InlineBase64, r#"id="B" type="String""#, &attrs, &cut);
+        let bytes = Unit::new()
+            .attached(
+                &format!(
+                    r#"<Image {IMAGE} compression="{codec}:{}" {{loc}}>{children}</Image>"#,
+                    pixels.len()
+                ),
+                encode(&pixels),
+            )
+            .build();
+        let (mut reader, header) = reader(bytes);
+        let good = |reader: &mut Fixture| {
+            reader
+                .read_property_block(block(&header, "G"))
+                .unwrap_or_else(|e| panic!("{codec}: the good block: {e}"))
+        };
+        assert_eq!(good(&mut reader).as_slice(), data.as_slice(), "{codec}");
+        let e = reader
+            .read_property_block(block(&header, "B"))
+            .expect_err(codec);
+        assert_eq!(kind(&e), "Malformed", "{codec}: {e}");
+        assert_eq!(good(&mut reader).as_slice(), data.as_slice(), "{codec}");
+        let image = reader.read_image().expect("the image decodes");
+        common::assert_same_bits(&image.into_samples(), &expected_u16(&samples()), codec);
+    }
+}
+
 // ------------------------------------------------------------------ checksums
 
 /// Criterion *Checksums gate the bytes*: a wrong digest is `ChecksumMismatch` in each location

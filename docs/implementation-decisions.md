@@ -424,12 +424,26 @@ block, is not made for a property block: such a block has no complete item, §10
 trailing partial item unaltered, and the unshuffle returns the bytes as stored. A zero-length
 shuffled block is the case that makes the difference visible.
 
-### A fetch builds its own codec state
+### The fetches keep their own codec state, one per codec
 
-Each fetch that decompresses builds a codec state and drops it, rather than borrowing the one
-the pixel path keeps between reads. The pixel path's reuse rule decides what a read may keep by
-the block it read last, and a fetch in between would make that a function of which properties a
-caller asked for. The state is not a block buffer and is not charged against the total.
+A reader keeps a codec state for its property-block fetches, built on the first fetch that
+decompresses with that codec and reused by every later fetch, through `read_property_block`
+and `read_property_blocks` alike. A fetch is an occurrence: a block reached through many
+`<Reference>` elements is fetched once per occurrence, twenty bytes of input apiece, and the
+total cap charges a one-byte block one byte, so it admits all of them. Built per fetch, the
+state was a per-occurrence allocation sized by a cap, 180 MB for zlib and 42 MB for zstd from
+82 KB of header. The state is not fetched bytes, so the reader still keeps no block, and both
+codecs reset it at the start of every pair, so no fetch's result depends on the one before it.
+
+It is not the pixel path's state. That one lives in the decoder's working set, which a
+streaming read holds mid-stream between chunks, and whose reuse rule decides what a read may
+keep by the block it read last; a fetch in between would reset a decompressor under a read and
+make that rule a function of which properties a caller asked for. And both codecs' states are
+kept, unlike the pixel path's, which releases the other codec's: references alternating
+between a zlib and a zstd block would otherwise build a state at every step. What a reader
+keeps after its fetches is therefore about 43 KB for zlib and, for zstd, the decoder with its
+window, which a reused decoder reserves at the declared size when reset for a later frame and
+`zstd_window_bytes` caps. Neither is charged against the total, which counts block buffers.
 
 ### The Base64 decoder works in chunks of 1024 characters
 

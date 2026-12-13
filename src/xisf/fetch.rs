@@ -46,11 +46,30 @@ use crate::xisf::block::{
 };
 use crate::xisf::codec::{self, Codecs};
 
-/// What one reader keeps for its fetches: who it is, and what it has admitted.
+/// What one reader keeps for its fetches: who it is, what it has admitted, and its codec states.
 ///
 /// No fetched byte is kept. Each fetch reads its block again, so a long-lived reader's size is
 /// never a function of what was asked of it, and the caller already holds the result.
-#[derive(Debug)]
+///
+/// **The codec state is kept, because a fetch is an occurrence.** A block reached through
+/// `<Reference>` elements is fetched once per occurrence, twenty bytes of input apiece, and the
+/// total cap charges a one-byte block one byte, so it admits every one of them. A state built
+/// per fetch, 43 KB for zlib and about 10 KB for zstd, is then a per-occurrence allocation
+/// sized by a cap (`docs/intentional-patterns.md`). It is state, not fetched bytes: both codecs
+/// reset it at the start of every pair, so what a fetch returns does not depend on the fetch
+/// before it.
+///
+/// **Both codecs' states are kept, unlike the pixel path's [`Codecs::keep_only`].** References
+/// alternating between a zlib and a zstd block would otherwise release one state and build the
+/// other at every step, the same per-occurrence cost by another door. What a reader holds
+/// after its fetches is therefore at most one zlib state (43 KB) and one zstd state, whose
+/// window `zstd_window_bytes` caps: a reused zstd decoder reserves the declared window when it
+/// is reset for a later frame.
+///
+/// **It is not the pixel path's state.** That one lives in the decoder's working set, and a
+/// streaming pixel read holds it mid-stream between chunks; a fetch made between two chunks
+/// would reset the decompressor under the read. Keeping the two apart leaves every function
+/// the pixel path calls as it was.
 pub(crate) struct Fetches {
     /// The identity every description this reader reports carries.
     pub(crate) reader: ReaderId,
@@ -60,6 +79,18 @@ pub(crate) struct Fetches {
     /// The sum of the charges of every fetch admitted so far, against
     /// [`Limits::property_blocks_total_bytes`].
     charged: u64,
+    /// The codec states every compressed fetch decodes with, each built on first use.
+    codecs: Codecs,
+}
+
+impl std::fmt::Debug for Fetches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fetches")
+            .field("reader", &self.reader)
+            .field("header_end", &self.header_end)
+            .field("charged", &self.charged)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Fetches {
@@ -68,6 +99,7 @@ impl Fetches {
             reader,
             header_end,
             charged: 0,
+            codecs: Codecs::default(),
         }
     }
 
@@ -264,7 +296,7 @@ impl Fetches {
             Some(compression) => {
                 let mut out = vec![0u8; decoded_len];
                 codec::decompress(
-                    &mut Codecs::default(),
+                    &mut self.codecs,
                     &bytes,
                     &compression,
                     subblocks.as_deref(),
