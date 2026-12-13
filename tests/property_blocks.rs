@@ -317,12 +317,13 @@ fn a_header_never_holds_bytes() {
     );
 }
 
-/// `Table` core elements (§11.3) are not `Property` elements and are not read.
+/// `Table` core elements (§11.3) are not `Property` elements and are not read, even one that
+/// carries the two attributes a property must.
 #[test]
 fn a_table_element_is_not_a_property() {
     let header = decoded(
         unit_with_children(
-            r#"<Table id="T" caption="c"><Structure><Field id="F" type="String"/></Structure></Table><Property id="P" type="String">p</Property>"#,
+            r#"<Table id="T" type="String" caption="c"><Structure><Field id="F" type="String"/></Structure></Table><Property id="P" type="String">p</Property>"#,
         )
         .build(),
         "a Table child",
