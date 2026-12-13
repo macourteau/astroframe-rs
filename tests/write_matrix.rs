@@ -27,6 +27,9 @@ mod fits {
     use super::common::independent::{assert_fitsrs_reads, stored};
     use super::common::roundtrip::Native;
 
+    /// What a test names of a finding.
+    type Shape = (Effect, Option<Cause>);
+
     // ------------------------------------------------------------------ the axes
 
     const LAYOUTS: [FitsLayout; 3] = [
@@ -245,7 +248,7 @@ mod fits {
         layout: FitsLayout,
         images: usize,
         keywords: DocumentKeywords,
-    ) -> (Vec<(Effect, Option<Cause>)>, Vec<(Effect, Option<Cause>)>) {
+    ) -> (Vec<Shape>, Vec<Shape>) {
         use DocumentKeywords::{Absent, Structural};
         let note_tf = (Effect::Note, Some(Cause::TargetFormat));
         let note_wo = (Effect::Note, Some(Cause::WriterOwned));

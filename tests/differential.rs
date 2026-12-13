@@ -89,7 +89,7 @@ where
             Pixels::F32(it) => Native::F32(it.map(f32::to_bits).collect()),
             Pixels::F64(it) => Native::F64(it.map(f64::to_bits).collect()),
         };
-        if native.len() > 0 {
+        if !native.is_empty() {
             out.push(native);
         }
     }

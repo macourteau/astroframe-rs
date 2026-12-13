@@ -318,7 +318,7 @@ fn normalized_output_is_the_readers_normalization() {
         );
         let back = reread(&bytes);
         assert_eq!(back.format(), SampleFormat::F32, "{what}");
-        assert_same_samples(&back, Native::f32s(normalized), &what);
+        assert_same_samples(&back, Native::f32s(normalized), what);
     }
     assert!(declined >= 4, "the declining sources were not reached");
     let expected: &[&str] = if cfg!(feature = "xisf") {
@@ -950,6 +950,6 @@ fn the_observers_taps_are_the_supplied_and_the_reread_samples() {
             SampleFormat::U16 => after.flipped(),
             _ => after,
         };
-        assert_same_samples(after, &reread(&bytes), &format!("{name}: after_conversion"));
+        assert_same_samples(after, reread(&bytes), &format!("{name}: after_conversion"));
     }
 }

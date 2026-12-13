@@ -3180,7 +3180,7 @@ mod bytes {
             ];
             for (keyword, want) in cases {
                 assert_eq!(
-                    cards(&fits(Strict), &[keyword.clone()]),
+                    cards(&fits(Strict), std::slice::from_ref(&keyword)),
                     [want],
                     "{keyword:?}"
                 );
