@@ -2865,3 +2865,18 @@ fn a_commentary_name_of_kind_other_writes_its_value_as_stated() {
         assert!(text.contains(&want), "{want} not in {text}");
     }
 }
+
+/// Commentary under a valid name other than `COMMENT`, `HISTORY` or `CONTINUE`: `value` empty,
+/// the text in `comment`.
+#[test]
+fn commentary_under_another_valid_name_has_an_empty_value() {
+    let mut spec = u8_image();
+    spec.keywords_mut()
+        .push(Keyword::commentary("NOTE", "text"));
+    let document = Document::from(spec);
+    let text = written::header(&written::unit(&written::stated(Lenient), &document));
+    assert!(
+        text.contains(r#"<FITSKeyword name="NOTE" value="" comment="text"/>"#),
+        "{text}"
+    );
+}
