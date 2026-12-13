@@ -35,9 +35,11 @@
 mod alloc;
 mod common;
 
-use astroframe::{DecodeOptions, EqualLengthSubblocks, Limits, Samples};
+use astroframe::{DecodeOptions, EqualLengthSubblocks, Limits, Reader, Samples, Source};
 use common::Hdu;
-use common::xisf::{Unit, le_u16, raw_unit, repeating_u16, zlib, zstd_raw};
+use common::xisf::{
+    PropertyBlock, Stored, Unit, base64, le_u16, raw_unit, repeating_u16, shuffle, zlib, zstd_raw,
+};
 use std::io::Cursor;
 use std::ops::ControlFlow;
 
@@ -55,6 +57,14 @@ fn bound(input_len: usize) -> usize {
     ALLOC_MULTIPLE
         .saturating_mul(input_len)
         .saturating_add(limits().xml_header_bytes as usize)
+}
+
+/// `fuzz/src/lib.rs`'s `property_blocks_bound()`: the general bound plus three times the
+/// `property_blocks_total_bytes` cap in force, which is what one reader's lifetime of fetches
+/// may allocate.
+fn property_blocks_bound(input_len: usize) -> usize {
+    let total = usize::try_from(limits().property_blocks_total_bytes).unwrap_or(usize::MAX);
+    bound(input_len).saturating_add(total.saturating_mul(3))
 }
 
 /// `fuzz/src/lib.rs`'s `accumulate_implied`, for the one lane that is allowed it:
@@ -88,6 +98,8 @@ fn limits() -> Limits {
     limits.total_samples = 1 << 18;
     limits.decoded_output_bytes = 1 << 20;
     limits.zstd_window_bytes = 1 << 20;
+    limits.property_block_bytes = 1 << 18;
+    limits.property_blocks_total_bytes = 1 << 19;
     limits
 }
 
@@ -141,6 +153,7 @@ fn replay(data: &[u8]) {
         decode_any_lane(data, &options);
         decode_alloc_lane(data, &options);
         decode_sequential_lane(data, &options);
+        property_blocks_lane(data, &options);
     }
 }
 
@@ -314,6 +327,56 @@ fn decode_sequential_lane(data: &[u8], options: &DecodeOptions) {
         "decode_sequential",
         data.len(),
     );
+}
+
+/// `fuzz/src/lib.rs`'s `fetch_every_block`: every `Block` value each header reports, in
+/// document order, each occurrence fetched. Returns how many fetches succeeded, so a property
+/// seed can be shown to reach the fetch rather than being turned away before it.
+fn fetch_every_block<S: Source>(reader: &mut Reader<S>) -> usize {
+    let mut fetched = 0;
+    while matches!(reader.next_image(), Ok(true)) {
+        let Ok(header) = reader.current_header() else {
+            break;
+        };
+        for property in header.properties().iter() {
+            if let Some(block) = property.value().as_block()
+                && reader.read_property_block(block).is_ok()
+            {
+                fetched += 1;
+            }
+        }
+    }
+    fetched
+}
+
+/// `xisf_property_blocks`, criterion *Fuzzing* of the property-blocks design: the fetch through
+/// a seekable and then a forward-only source, each reader measured on its own against the
+/// general bound plus three times the total cap.
+/// Returns the successful fetches of the seekable walk.
+fn property_blocks_lane(data: &[u8], options: &DecodeOptions) -> usize {
+    alloc::reset();
+    let mut fetched = 0;
+    if let Ok(mut reader) = options.seekable(Cursor::new(data)) {
+        fetched = fetch_every_block(&mut reader);
+    }
+    assert_within(
+        alloc::total(),
+        property_blocks_bound(data.len()),
+        "xisf_property_blocks (seekable)",
+        data.len(),
+    );
+
+    alloc::reset();
+    if let Ok(mut reader) = options.sequential(Forward { data, at: 0 }) {
+        fetch_every_block(&mut reader);
+    }
+    assert_within(
+        alloc::total(),
+        property_blocks_bound(data.len()),
+        "xisf_property_blocks (forward-only)",
+        data.len(),
+    );
+    fetched
 }
 
 /// Seeds built here rather than committed, so no opaque blob enters the repository and no
@@ -686,6 +749,90 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
         seeds.push(("fits/inherited-roworder-chain".into(), common::file(&hdus)));
     }
 
+    // **Property blocks**, for `xisf_property_blocks`. A mutator assembles none of these from
+    // nothing: a `type` naming a block, a `location` whose form agrees with where the bytes
+    // are, and for an attachment a position past the header that the fixed point solves.
+    //
+    // One of each location form on one image, the attachment after the pixel block, beside a
+    // shuffled zlib block whose attributes the fetch parses.
+    let payload: Vec<u8> = (0u8..48).collect();
+    let packed = zlib(&shuffle(&payload, 4));
+    let mut forms: Vec<PropertyBlock> = Stored::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &stored)| {
+            PropertyBlock::new(&format!(r#"id="P{i}" type="String""#), &payload, stored)
+        })
+        .collect();
+    forms.push(PropertyBlock::new(
+        r#"id="Z" type="UI32Vector" length="12" compression="zlib+sh:48:4""#,
+        &packed,
+        Stored::Attachment,
+    ));
+    seeds.push((
+        "xisf/property-block-every-form".into(),
+        Unit::new()
+            .image_with_properties(
+                r#"geometry="4:3:1" sampleFormat="UInt16""#,
+                le_u16(&common::xisf::samples()),
+                &forms,
+            )
+            .build(),
+    ));
+    // **An attachment ahead of the pixel block and one behind it**, so the forward-only walk
+    // reads the first and refuses the second while the seekable walk reads both.
+    seeds.push((
+        "xisf/property-block-attachments-out-of-order".into(),
+        Unit::new()
+            .attached_blocks(
+                r#"<Image geometry="4:3:1" sampleFormat="UInt16" {loc1}><Property id="B" type="String" {loc2}/><Property id="A" type="String" {loc}/></Image>"#,
+                vec![payload.clone(), le_u16(&common::xisf::samples()), payload.clone()],
+            )
+            .build(),
+    ));
+    // **One block reached through many references, from several images**: the shape the total
+    // cap exists for. Each image reports the root-level property once per `<Reference>`, and
+    // each occurrence is a fetch the total charges. 24 references to 16 KiB on each of four
+    // images cross the fuzz total of 512 KiB on the second image; the mutator can raise either
+    // count.
+    let refs = r#"<Reference ref="p"/>"#.repeat(24);
+    seeds.push((
+        "xisf/property-block-by-many-references".into(),
+        Unit::new()
+            .xml(&format!(
+                r#"<Property uid="p" id="P" type="UI8Vector" length="16384" location="inline:base64">{}</Property>{}"#,
+                base64(&[0u8; 16384]),
+                format!(
+                    r#"<Image geometry="1:1:1" sampleFormat="UInt16" location="embedded"><Data encoding="base64">AAA=</Data>{refs}</Image>"#
+                )
+                .repeat(4)
+            ))
+            .build(),
+    ));
+    // **A block split into subblocks**, compressed, each subblock restarting the codec: the
+    // per-subblock cost of the fetch, which `Subblock count` bounds rather than the input.
+    let (stored, list) = {
+        let mut stored = Vec::new();
+        let mut list = Vec::new();
+        for chunk in payload.chunks(payload.len() / 4) {
+            let c = zlib(chunk);
+            list.push(format!("{},{}", c.len(), chunk.len()));
+            stored.extend_from_slice(&c);
+        }
+        (stored, list.join(":"))
+    };
+    seeds.push((
+        "xisf/property-block-subblocked-zlib".into(),
+        Unit::new()
+            .attached_blocks(
+                &format!(
+                    r#"<Image geometry="4:3:1" sampleFormat="UInt16" {{loc}}><Property id="S" type="String" compression="zlib:48" subblocks="{list}" {{loc1}}/></Image>"#
+                ),
+                vec![le_u16(&common::xisf::samples()), stored],
+            )
+            .build(),
+    ));
+
     // Degenerate inputs the sniffer must survive.
     seeds.push(("raw/empty".into(), Vec::new()));
     seeds.push(("raw/short".into(), b"XIS".to_vec()));
@@ -700,6 +847,12 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
 fn every_seed_replays_within_the_fuzz_oracles_bound() {
     for (name, bytes) in synthetic_seeds() {
         replay(&bytes);
+        // A property seed that no fetch accepts seeds the fetch's refusals only, which a
+        // mutator reaches from any XISF seed; the bytes these were built for must come back.
+        if name.starts_with("xisf/property-block") {
+            let fetched = property_blocks_lane(&bytes, &options(&bytes));
+            assert!(fetched > 0, "{name}: no property block fetched");
+        }
         println!("replayed {name} ({} bytes)", bytes.len());
     }
     committed_corpus_and_crash_artifacts();
@@ -733,13 +886,14 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
 #[test]
 #[ignore = "writes fuzz/corpus; run deliberately"]
 fn seed_the_fuzz_corpus() {
-    const TARGETS: [&str; 6] = [
+    const TARGETS: [&str; 7] = [
         "fits_header",
         "xisf_header",
         "xisf_block",
         "decode_any",
         "decode_sequential",
         "decode_alloc",
+        "xisf_property_blocks",
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
     let seeds = synthetic_seeds();
