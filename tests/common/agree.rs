@@ -119,6 +119,15 @@ fn xml(bytes: &[u8], planned: &Document, what: &str) {
 #[cfg(not(feature = "xisf"))]
 fn xml(_: &[u8], _: &Document, _: &str) {}
 
+/// The differences of `diff` no finding of `plan` names: criterion 28's failures, for a caller
+/// that must not print the report, whose details quote metadata (the corpus run).
+pub fn unnamed<'a>(plan: &WritePlan, diff: &'a [Difference]) -> Vec<&'a Difference> {
+    let findings = plan.report().findings();
+    diff.iter()
+        .filter(|d| !findings.iter().any(|f| names(f, d)))
+        .collect()
+}
+
 /// Whether `finding` names `difference`: it stands at its address, and says of the item what
 /// the difference shows.
 fn names(finding: &Finding, difference: &Difference) -> bool {

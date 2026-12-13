@@ -30,6 +30,9 @@
 // The reading API exists under `read`; without it this file compiles to nothing.
 #![cfg(feature = "read")]
 
+#[cfg(feature = "write")]
+mod common;
+
 use astroframe::{Bounds, Error, PropertyValue, Reader, Samples};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -139,9 +142,16 @@ fn workers() -> usize {
 
 /// Decode every file, in parallel, returning each outcome beside its path.
 fn walk_all(files: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, Outcome)> {
+    queue(files, walk)
+}
+
+/// `each` over every file on the work queue of [`workers`] threads, each result beside its path.
+fn queue<T: Send>(
+    files: &[std::path::PathBuf],
+    each: impl Fn(&std::path::Path) -> T + Sync,
+) -> Vec<(std::path::PathBuf, T)> {
     let next = AtomicUsize::new(0);
-    let out: Mutex<Vec<(std::path::PathBuf, Outcome)>> =
-        Mutex::new(Vec::with_capacity(files.len()));
+    let out: Mutex<Vec<(std::path::PathBuf, T)>> = Mutex::new(Vec::with_capacity(files.len()));
     let done = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers() {
@@ -149,7 +159,7 @@ fn walk_all(files: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, Outcome)> 
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(path) = files.get(i) else { break };
-                    let outcome = walk(path);
+                    let outcome = each(path);
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_multiple_of(100) {
                         println!("  {n}/{} files", files.len());
@@ -1143,4 +1153,445 @@ fn every_property_block_fetches_and_the_counts_hold() {
         "largest block {largest_block} bytes and largest frame total {largest_frame} bytes \
          do not round to the documented 6.85 MB and 21 MB"
     );
+}
+
+/// The write sweep: every frame copied to each target in memory and reread.
+///
+/// Its mechanics are the decode sweep's: the `ASTROFRAME_CORPUS` variable, `#[ignore]`, the
+/// walk of [`frames_under`] and the work queue of [`queue`], with the frames above
+/// [`PIXEL_BUDGET`] counted rather than written. **Nothing written reaches a disk**: every copy is
+/// a `Vec<u8>` in this process, reread from memory and dropped. **Nothing a frame holds is
+/// printed**: the run prints counts by label, findings by effect, cause and subject kind, and for
+/// a failure the path, the lane and an error's class or a difference's category and address,
+/// never a finding's detail, an error's message or a metadata value, since those quote a header
+/// and the corpus carries site coordinates.
+#[cfg(feature = "write")]
+mod write {
+    use super::common::agree::unnamed;
+    use super::common::roundtrip::{Native, diff_fits, diff_xisf};
+    use super::{PIXEL_BUDGET, class, corpus, frames_under, queue, workers};
+    use astroframe::{
+        Conformance, Document, Format, PixelStorage, PropertyValue, Reader, SampleSlice, Samples,
+        Subject, WriteOptions, WritePlan,
+    };
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+    use std::ops::Range;
+    use std::path::Path;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// What one frame gave: counts by label, and the failures, each naming the frame.
+    #[derive(Default)]
+    pub(super) struct Tally {
+        pub(super) counts: BTreeMap<String, usize>,
+        pub(super) failures: Vec<String>,
+    }
+
+    impl Tally {
+        fn count(&mut self, label: impl Into<String>) {
+            *self.counts.entry(label.into()).or_default() += 1;
+        }
+
+        fn merge(&mut self, other: Tally) {
+            for (label, n) in other.counts {
+                *self.counts.entry(label).or_default() += n;
+            }
+            self.failures.extend(other.failures);
+        }
+    }
+
+    /// One image of a frame: its native samples, assembled from the reader's chunks, and the
+    /// ranges of those chunks, in the order the reader gave them.
+    struct Image {
+        samples: Samples,
+        chunks: Vec<Range<usize>>,
+    }
+
+    /// Copies `run` into `dst` at `at`.
+    fn place(dst: &mut Samples, at: Range<usize>, run: SampleSlice<'_>) {
+        match (dst, run) {
+            (Samples::U8(d), SampleSlice::U8(r)) => d[at].copy_from_slice(r),
+            (Samples::U16(d), SampleSlice::U16(r)) => d[at].copy_from_slice(r),
+            (Samples::U32(d), SampleSlice::U32(r)) => d[at].copy_from_slice(r),
+            (Samples::U64(d), SampleSlice::U64(r)) => d[at].copy_from_slice(r),
+            (Samples::I16(d), SampleSlice::I16(r)) => d[at].copy_from_slice(r),
+            (Samples::I32(d), SampleSlice::I32(r)) => d[at].copy_from_slice(r),
+            (Samples::I64(d), SampleSlice::I64(r)) => d[at].copy_from_slice(r),
+            (Samples::F32(d), SampleSlice::F32(r)) => d[at].copy_from_slice(r),
+            (Samples::F64(d), SampleSlice::F64(r)) => d[at].copy_from_slice(r),
+            _ => panic!("a chunk in another format than its image"),
+        }
+    }
+
+    /// The samples of `samples` in `at`.
+    fn part(samples: &Samples, at: Range<usize>) -> SampleSlice<'_> {
+        match samples {
+            Samples::U8(v) => SampleSlice::U8(&v[at]),
+            Samples::U16(v) => SampleSlice::U16(&v[at]),
+            Samples::U32(v) => SampleSlice::U32(&v[at]),
+            Samples::U64(v) => SampleSlice::U64(&v[at]),
+            Samples::I16(v) => SampleSlice::I16(&v[at]),
+            Samples::I32(v) => SampleSlice::I32(&v[at]),
+            Samples::I64(v) => SampleSlice::I64(&v[at]),
+            Samples::F32(v) => SampleSlice::F32(&v[at]),
+            Samples::F64(v) => SampleSlice::F64(&v[at]),
+        }
+    }
+
+    /// Every block-valued property of `list` fetched by `reader` and placed with `with_bytes`.
+    fn fetch<S: astroframe::Source>(
+        reader: &mut Reader<S>,
+        list: &mut [astroframe::Property],
+    ) -> Result<(), String> {
+        for property in list {
+            let PropertyValue::Block(block) = property.value() else {
+                continue;
+            };
+            let block = block.clone();
+            let bytes = reader
+                .read_property_block(&block)
+                .map_err(|e| format!("a property block: {}", class(&e)))?;
+            *property = property.clone().with_bytes(bytes);
+        }
+        Ok(())
+    }
+
+    /// The document of a frame and its images, or the label of why there is none.
+    fn describe(path: &Path) -> Result<(Document, Vec<Image>), String> {
+        let mut reader = Reader::open(path).map_err(|e| format!("unopened: {}", class(&e)))?;
+        let mut document = Document::new();
+        let mut images = Vec::new();
+        loop {
+            match reader.next_image() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => return Err(format!("unread: {}", class(&e))),
+            }
+            let header = reader
+                .current_header()
+                .map_err(|e| format!("unread: {}", class(&e)))?;
+            if header.decline_reason().is_some() {
+                return Err("declined by the reader".into());
+            }
+            let (Some(format), Some(w), Some(h), Some(c)) = (
+                header.sample_format(),
+                header.width(),
+                header.height(),
+                header.channels(),
+            ) else {
+                return Err("no format or geometry".into());
+            };
+            let len = w as usize * h as usize * c as usize;
+            if len.saturating_mul(format.bytes() as usize) > PIXEL_BUDGET {
+                return Err(format!("above the {PIXEL_BUDGET}-byte decode bound"));
+            }
+            document
+                .push_header(&header)
+                .map_err(|e| format!("push_header: {}", class(&e)))?;
+            // Every block-valued property fetched over the seekable source and put in place: the
+            // image's own, and at the first image the document's.
+            let last = document.images().len() - 1;
+            fetch(&mut reader, document.images_mut()[last].properties_mut())?;
+            if images.is_empty() {
+                fetch(&mut reader, document.properties_mut())?;
+            }
+            let mut samples = Samples::zeroed(format, len);
+            let mut ranges = Vec::new();
+            let mut chunks = reader.chunks();
+            loop {
+                match chunks.next_chunk() {
+                    Ok(Some(chunk)) => {
+                        place(&mut samples, chunk.range(), chunk.samples());
+                        ranges.push(chunk.range());
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(format!("samples: {}", class(&e))),
+                }
+            }
+            images.push(Image {
+                samples,
+                chunks: ranges,
+            });
+        }
+        Ok((document, images))
+    }
+
+    /// What this version's opener refuses on an XISF target that the plan does not: a property
+    /// block and the `Normal` storage, which the B-S4 steps write.
+    fn awaits_b_s4(document: &Document) -> bool {
+        let block = |p: &astroframe::Property| matches!(p.value(), PropertyValue::Bytes(_));
+        document.properties().iter().any(block)
+            || document.images().iter().any(|image| {
+                image.pixel_storage == Some(PixelStorage::Normal)
+                    || image.properties().iter().any(block)
+            })
+    }
+
+    fn subject_kind(subject: Subject<'_>) -> &'static str {
+        match subject {
+            Subject::Samples => "samples",
+            Subject::Attribute(_) => "attribute",
+            Subject::Keyword(_) => "keyword",
+            Subject::Property(_) => "property",
+            Subject::Keywords => "keywords",
+            Subject::Properties => "properties",
+            Subject::Setting(_) => "setting",
+            Subject::Document => "document",
+            _ => "another subject",
+        }
+    }
+
+    /// The write of `images` under `plan` into memory, `write_at` in the reader's chunks.
+    fn written(plan: WritePlan, images: &[Image], seekable: bool) -> astroframe::Result<Vec<u8>> {
+        fn feed<W: std::io::Write>(
+            mut writer: astroframe::Writer<W>,
+            images: &[Image],
+        ) -> astroframe::Result<W> {
+            for image in images {
+                for range in &image.chunks {
+                    writer.write_at(range.start, part(&image.samples, range.clone()))?;
+                }
+            }
+            Ok(writer.finish()?.0)
+        }
+        if seekable {
+            Ok(feed(plan.seekable(Cursor::new(Vec::new()))?, images)?.into_inner())
+        } else {
+            feed(plan.sequential(Vec::new())?, images)
+        }
+    }
+
+    /// One lane of one frame: the plan, the verdict against the outcome on each sink kind, and
+    /// the reread against the plan's document.
+    fn lane(
+        tally: &mut Tally,
+        path: &Path,
+        document: &Document,
+        images: &[Image],
+        options: &WriteOptions,
+        sinks: &[bool],
+    ) {
+        let name = format!("{:?} {:?}", options.format, options.conformance).to_lowercase();
+        let fail = |tally: &mut Tally, what: String| {
+            tally
+                .failures
+                .push(format!("{}: {name}: {what}", path.display()));
+        };
+        let plan = options.plan(document);
+        for f in plan.report().findings() {
+            tally.count(format!(
+                "{name}: finding {:?} {:?} on {}",
+                f.effect(),
+                f.cause(),
+                subject_kind(f.subject())
+            ));
+        }
+        let mut outputs = Vec::new();
+        for &seekable in sinks {
+            let outcome = written(options.plan(document), images, seekable);
+            match (plan.is_refused(), outcome) {
+                (false, Ok(bytes)) => outputs.push(bytes),
+                (true, Err(e)) => {
+                    let verdict = options
+                        .plan(document)
+                        .require_lossless()
+                        .expect_err("refused");
+                    if class(&e) != class(&verdict) {
+                        fail(
+                            tally,
+                            format!("refused as {}, opened as {}", class(&verdict), class(&e)),
+                        );
+                    }
+                }
+                (false, Err(astroframe::Error::Unsupported(_)))
+                    if options.format == Format::Xisf && awaits_b_s4(plan.document()) => {}
+                (false, Err(e)) => fail(
+                    tally,
+                    format!("not refused, and the write is {}", class(&e)),
+                ),
+                (true, Ok(_)) => fail(tally, "refused, and the write succeeds".into()),
+            }
+        }
+        if plan.is_refused() {
+            tally.count(format!("{name}: refused"));
+            return;
+        }
+        let Some(bytes) = outputs.first() else {
+            tally.count(format!(
+                "{name}: not written by this version's opener (B-S4)"
+            ));
+            return;
+        };
+        if outputs.iter().any(|other| other != bytes) {
+            fail(tally, "the sink kinds write different bytes".into());
+        }
+        tally.count(format!(
+            "{name}: written, {}",
+            if plan.is_lossless() {
+                "lossless"
+            } else {
+                "with findings"
+            }
+        ));
+        let natives: Vec<Native> = images.iter().map(|i| Native::from(&i.samples)).collect();
+        let reports = plan.report().images();
+        let diff = match options.format {
+            Format::Fits => diff_fits(plan.document(), reports, bytes, &natives),
+            _ => diff_xisf(plan.document(), reports, bytes, &natives),
+        };
+        for d in unnamed(&plan, &diff) {
+            fail(
+                tally,
+                format!(
+                    "no finding names a {:?} {:?} at {:?}",
+                    d.loss, d.category, d.address
+                ),
+            );
+        }
+        if plan.metadata_lossless() || plan.samples_lossless() {
+            for d in &diff {
+                let promised = if d.category.is_samples() {
+                    plan.samples_lossless()
+                } else {
+                    plan.metadata_lossless() && d.loss == super::common::roundtrip::Loss::Lost
+                };
+                if promised {
+                    fail(
+                        tally,
+                        format!(
+                            "lossless, and a {:?} {:?} at {:?}",
+                            d.loss, d.category, d.address
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The format of a frame, by its extension.
+    fn own(path: &Path) -> Format {
+        let xisf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xisf") || e.eq_ignore_ascii_case("xisb"));
+        if xisf { Format::Xisf } else { Format::Fits }
+    }
+
+    pub(super) fn frame(path: &Path) -> Tally {
+        let mut tally = Tally::default();
+        let (document, images) = match describe(path) {
+            Ok(described) => described,
+            Err(label) => {
+                tally.count(format!("frames not written: {label}"));
+                return tally;
+            }
+        };
+        tally.count("frames described");
+        let options = |format, conformance| {
+            WriteOptions::new(format)
+                .with_conformance(conformance)
+                .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        };
+        for target in [Format::Fits, Format::Xisf] {
+            if (target == Format::Fits && !cfg!(feature = "fits"))
+                || (target == Format::Xisf && !cfg!(feature = "xisf"))
+            {
+                continue;
+            }
+            let strict = options(target, Conformance::Strict);
+            lane(
+                &mut tally,
+                path,
+                &document,
+                &images,
+                &strict,
+                &[false, true],
+            );
+            if target == own(path) {
+                let lenient = options(target, Conformance::Lenient);
+                lane(&mut tally, path, &document, &images, &lenient, &[false]);
+            }
+        }
+        tally
+    }
+
+    /// *Corpus round trips write to memory* and *Corpus runs print counts, never text*: every
+    /// frame, its property blocks fetched and placed, copied uncompressed to both targets under
+    /// `Strict` on both sink kinds and to its own format under `Lenient`, written in the reader's
+    /// chunks into memory, the verdict asserted against the outcome and the reread compared by
+    /// the comparison rules.
+    #[test]
+    #[ignore = "needs ASTROFRAME_CORPUS"]
+    fn every_frame_copies_as_its_plan_says() {
+        let Some(root) = corpus() else {
+            eprintln!("skipping: ASTROFRAME_CORPUS is unset");
+            return;
+        };
+        let files = frames_under(&root);
+        println!("copying {} files across {} workers", files.len(), workers());
+        let mut tally = Tally::default();
+        for (_, frame) in queue(&files, frame) {
+            tally.merge(frame);
+        }
+        for (label, count) in &tally.counts {
+            println!("  {count:>6} x {label}");
+        }
+        assert!(
+            tally.failures.is_empty(),
+            "{} failure(s):\n{}",
+            tally.failures.len(),
+            tally.failures.join("\n")
+        );
+        assert!(
+            tally.counts.get("frames described").is_some_and(|&n| n > 0),
+            "no frame described; is the corpus laid out as expected?"
+        );
+    }
+}
+
+/// *Corpus runs print counts, never text*, held to the write sweep over two synthetic frames
+/// whose every value is a sentinel, written to a temporary directory and removed: no label the
+/// sweep counts and no failure it records quotes one, though the findings that would carry them
+/// are there.
+#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+#[test]
+fn the_write_sweep_counts_and_quotes_nothing() {
+    let dir = std::env::temp_dir().join(format!("astroframe-corpus-write-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    let fits = common::file(&[common::Hdu::primary()
+        .image_2d(16, 2, 1)
+        .card("BZERO", "32768")
+        .card("OBJECT", "'SENTINEL-OBJECT'")
+        .card("LAT-OBS", "'SENTINEL-SITE'")
+        .commentary("HISTORY", "SENTINEL-HISTORY")
+        .data_i16(&[-1, 1])]);
+    let template = concat!(
+        r#"<Image geometry="2:1:1" sampleFormat="UInt16" id="SENTINEL-ID" {loc}>"#,
+        r#"<Property id="Observation:Location:Name" type="String">SENTINEL-PROPERTY</Property>"#,
+        r#"<FITSKeyword name="SENTINEL" value="'SENTINEL-KEYWORD'" comment="SENTINEL-COMMENT"/>"#,
+        r#"</Image>"#
+    );
+    let xisf = common::xisf::Unit::new()
+        .xml(concat!(
+            r#"<Metadata><Property id="Observation:Site:Name" type="String">SENTINEL-METADATA</Property>"#,
+            r#"<Property id="Sentinel:Count" type="Int32" value="SENTINEL-NUMBER"/></Metadata>"#
+        ))
+        .attached(template, [1u16, 2].iter().flat_map(|v| v.to_le_bytes()).collect())
+        .build();
+    let paths = [dir.join("a.fits"), dir.join("b.xisf")];
+    std::fs::write(&paths[0], fits).expect("written");
+    std::fs::write(&paths[1], xisf).expect("written");
+    let tallies: Vec<_> = paths.iter().map(|p| write::frame(p)).collect();
+    std::fs::remove_dir_all(&dir).expect("removed");
+    for tally in &tallies {
+        assert!(
+            tally.counts.contains_key("frames described"),
+            "{:?}",
+            tally.counts
+        );
+        assert!(tally.counts.keys().any(|k| k.contains("finding")));
+        for text in tally.counts.keys().chain(&tally.failures) {
+            assert!(!text.contains("SENTINEL"), "{text}");
+        }
+    }
 }
