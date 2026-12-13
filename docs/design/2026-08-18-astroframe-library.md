@@ -470,7 +470,9 @@ Everything in this section that reads a file exists under the `read` cargo featu
 header and metadata types, the errors, `Limits` and the normalization primitive exist in
 every configuration, and so does `PropertyType::as_str`, which gives a property type its
 §8.4.4 name. The write surface is listed in [the write design](2026-12-12-astroframe-write.md),
-§ The API.
+§ The API. The constructors on `Keyword`, `Property`, `Cfa`, `Resolution` and `DisplayFunction`
+exist under `write`, and a keyword's `ValueKind` chooses its serialization on write: quoting for
+`CharacterString`, the text as given for `Other`, the commentary layout for `Commentary`.
 
 ```
   constructors:  Reader::open(path)        ·  options.open(path)
@@ -1291,6 +1293,13 @@ classification, not a type hierarchy:
 | `ChecksumMismatch` | a data block failed verification | skip |
 | `LimitExceeded` | a configured cap tripped | skip |
 | `InvalidRequest` | the **caller** asked for something impossible | fix the call |
+
+Writing adds no variant, and each class keeps its move. `Io` is also the sink failing, an
+allocation the writer needs being refused, and a failed internal check of the writer, which
+returns `Io` where the reader panics ([the write design](2026-12-12-astroframe-write.md),
+§ Errors → A failed internal check). `LimitExceeded` is also the class of a plan refused over
+`WriteOptions::limits`. `InvalidRequest` means a caller error on every write path: a plan that
+contradicts itself, a broken converter, and every misuse of a `Writer`.
 
 Every variant except `Io` carries a human-readable reason string naming what was expected
 and what was found, and where in the file when that is known. For a consumer whose

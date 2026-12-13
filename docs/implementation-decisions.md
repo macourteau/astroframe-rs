@@ -226,6 +226,13 @@ logical through §4.2.6's complex floating are a parse of the reported text and 
 state rather than an empty value — a `COMMENT` card and a card carrying an empty value field
 are different cards. The next entry says which keywords those are.
 
+The kind is also what chooses a keyword's serialization on write
+([the write design](design/2026-12-12-astroframe-write.md), § Writing FITS → Card rendering):
+`CharacterString` is quoted, each embedded quote doubled; `Other` is written as its text, as
+given and never reformatted, the verbatim rule read backwards; and `Commentary` takes the
+commentary layout, the name in bytes 1 to 8 and the text after it with no value indicator. So a
+keyword rereads as the tuple it was written from, kind included.
+
 ### Commentary is the same keyword in both containers
 
 Three reporting rules, and each reports `ValueKind::Commentary` with an empty value and the

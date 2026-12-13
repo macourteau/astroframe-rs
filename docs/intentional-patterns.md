@@ -474,6 +474,23 @@ the document as a whole (`Subject::Document`, a document-scope list) is raised o
 per image that reaches it: the note for an array-holding primary list `push_header` left out is
 one finding whatever the image count.
 
+## A failed internal check panics in the reader and is `Io` in the writer
+
+Both directions check invariants of their own that no input can break, and they answer a broken
+one differently on purpose. The reader panics on a decoder-internal invariant: a panic there is
+a defect in the crate, the frame is already lost, and the no-panic contract is about malformed
+input, not about the crate's own arithmetic. The writer returns
+`Error::Io(std::io::Error::other(message))` instead, from a check present in a release build and
+never a `debug_assert!`: the writer owns a sink the caller may be filling over hours, a panic
+there would unwind through the caller's code with a half-written file and no account of it, and
+`Io` is the class whose move, abort, is already the right one. The message is fixed text formatted
+from integers and enumerations only, so it carries no keyword, path or converter name
+([the write design](design/2026-12-12-astroframe-write.md), § Errors → A failed internal check).
+
+Neither is a candidate for "consistency". Turning the reader's panics into errors would invent a
+recovery for a state that has none; turning the writer's errors into panics would put an unwind
+where a caller holds a sink. Change neither to match the other.
+
 ## Autovectorization is fine; reductions are not
 
 Element-wise autovectorization of `normalize_into` changes no bits. Rust emits no fast-math
