@@ -68,8 +68,16 @@ is reported and never substituted), `fits_decisions::roworder_spellings_normaliz
 ## I4 — No allocation from an *unvalidated* declared size
 
 > Every pixel buffer is sized from validated geometry, and declared sizes are cross-checks
-> only. The one buffer that grows toward a declared length — the XML header — grows
-> incrementally under a cap, never pre-sized.
+> only. A property block's buffers are sized from sizes cross-checked against its declared
+> dimensions and capped. The one buffer that grows toward a declared length — the XML header —
+> grows incrementally under a cap, never pre-sized.
+
+Four of the rows below are criteria of
+[the property-blocks design](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-12-12-astroframe-property-blocks.md)
+that I4 owns: *Every fetch error has its class, in the stated order*, *Both caps trip, in both
+directions*, *Header-only decode reads no property block*, and its *Fuzzing*, which is the
+`xisf_property_blocks` lane of the row of that name. I5 owns its *Header allocation keeps its
+bound* and its *Fuzzing* too.
 
 | Criterion | Tests |
 | --- | --- |
@@ -226,4 +234,8 @@ Recorded rather than left to be discovered:
   named by an environment variable, because the corpus carries observatory coordinates at full
   precision and is never committed. They have run green across the whole corpus, but only on a
   maintainer's machine and only when invoked by hand — so a regression there is caught by
-  whoever remembers to run it, not by a push.
+  whoever remembers to run it, not by a push. The property-blocks design's *Corpus tier*,
+  `corpus::every_property_block_fetches_and_the_counts_hold`, is one of them: it is the only
+  test that fetches property blocks PixInsight wrote, and its counts are that design's
+  § Problem figures, asserted, so a corpus that grows a block-valued property fails it until
+  the figures are updated.

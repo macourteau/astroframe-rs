@@ -88,7 +88,8 @@ Every text a header parser lifts out of a file and puts in a reported value is s
 owned: `Keyword`'s packed buffer, `Header::image_id` and `image_uuid`, `Cfa::pattern` and
 `name`, `Property`'s `id`/`format`/`comment`, `PropertyValue::Text`, `PropertyType::Other`,
 `Orientation::Other`, `ImageType::Other`, `ResolutionUnit::Other`, `DeclineReason::reason`,
-`Occurrence::declared_bounds` and `BlockPlan::subblocks`. The accessors return `&str` and
+`Occurrence::declared_bounds`, `BlockPlan::subblocks`, and the encoded text of a property block
+held in the header, inside the `PropertyBlock` description. The accessors return `&str` and
 `&[T]`, so most of it is invisible from outside; `PropertyValue::Text`, `PropertyType::Other`,
 `Orientation::Other`, `ImageType::Other` and `ResolutionUnit::Other` are the five that a
 pattern match can see.
@@ -213,6 +214,17 @@ So the rule is structural rather than per-field:
   inheritable card whose text is reported rather than lexed to a number — and it multiplied the
   same way after the view was in place. Ask what a per-occurrence line derives from as well as
   what it holds.
+- **A property block's encoded text and its fetched bytes are shared the same way.** An
+  `inline` or `embedded` block's Base64 or Base16 text can run to the `XML header length` cap,
+  and a `<Reference>` reaches its element as often as any other. The text is copied out of the
+  document once per element into one `Arc<str>`, inside one `Arc` description that every
+  occurrence's `PropertyBlock` shares (`Cache::property_blocks` in `src/xisf/cache.rs` holds it
+  for an element with a `uid`), and a fetch decodes from that text in place rather than from a
+  stripped copy. The bytes a fetch returns follow the same rule from the other side:
+  `BlockBytes` is one `Arc` around the buffer the fetch produced, so a clone of a `Property`
+  carrying it is a refcount, and `read_property_blocks` gives every value sharing one
+  description the same `BlockBytes` from one fetch. Copying either per occurrence is this class: the text multiplies by
+  references, and the bytes by values a list repeats.
 - The public `Error` enum keeps its `String`s. `DeclineReason::to_error` allocates one, at the
   pixel call that actually raises it, which happens once — not once per occurrence.
 
