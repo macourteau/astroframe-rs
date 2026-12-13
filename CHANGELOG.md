@@ -196,6 +196,23 @@ release that ships the writer, and the version stays 0.4.1 until then.
   `PropertyType` with its body unchanged, so the plan and the reader read one table. No decoded
   output moves: no function the reader calls changed body, and the suite under
   `--all-features` and under `fits,xisf` passes as it did.
+- The XISF writer, under `write` and `xisf`: a monolithic XISF unit on any sink, its header
+  final when the writer opens. The header is rendered by the hand-written emitter of
+  `xisf/encode.rs`, whose length pass and byte pass walk one structure, and its length and the
+  first block position are the least fixed point of the layout, checked before the header is
+  written: a step past `19n + 1` is the failed internal check `xisf-layout-convergence`, an
+  `Io` naming no caller text. The header holds `Metadata` first, with `XISF:CreationTime` (the
+  stated time or the clock read once by the opener, formatted in integer arithmetic),
+  `XISF:CreatorApplication`, `XISF:CreatorModule` and, when stated, `XISF:CreatorOS`, then one
+  `Image` per image in a fixed attribute and child order, each attribute only off its default
+  and a stated integer `bounds` always, the keywords as `FITSKeyword` elements in FITS form
+  with the document's after each image's own, and the properties at their scope. Pixel blocks
+  are attached unaligned, uncompressed and little-endian, in document order, with zero bytes in
+  every gap and positions measured from where the sink stood when the writer was built, so
+  `finish` writes nothing beyond the flush. The other block settings, property blocks and
+  `Normal` storage are not written by this version: an opener given one returns
+  `Unsupported`. No decoded output moves: no function the reader calls changed, and the suite
+  under `--all-features` and under `read,fits,xisf,checksum` passes as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
   edits the plan's copy of the document before any rule runs, and
   `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and
@@ -233,6 +250,13 @@ release that ships the writer, and the version stays 0.4.1 until then.
 
 ### Documentation
 
+- The library design records the XISF writer's amendments: the keyword-synthesis rule gains the
+  writer's stated exception (structure and the generated `Metadata` properties), writing leaves
+  the Declined column of the format support matrix, the ruling that tolerates a missing
+  `Metadata` keeps its ruling without its decode-only argument, § Testing mechanics says the
+  header-length fixed point is production code graded by its own criterion while reader
+  fixtures stay hand-built, and the preview entry of § Deferred and out of scope notes that a
+  `Thumbnail` does not survive a conversion.
 - The library design's § Layering gives layer 1 its two directions and says when the writer
   reaches layer 2, and its § Module layout gives the ban on format modules in
   `src/normalize.rs` its converse: no write module names `Normalizer` except
