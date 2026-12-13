@@ -5,9 +5,9 @@
 //! moves are graded under both values here too, and their wording in `tests/conformance_write.rs`.
 //!
 //! Every input is built through the public constructors, or, where the decision is about what
-//! a reader reported, read from a file built byte by byte below. A plan reads no sample, so
-//! none of these writes a file: what is graded is what the plan decides, which is what the
-//! writer will carry out.
+//! a reader reported, read from a file built byte by byte below. Most tests grade what the plan
+//! decides; the `bytes` module grades what the writer carries out, on the bytes it hands the
+//! sink and with no reader.
 
 #![cfg(all(feature = "write", feature = "fits"))]
 
@@ -1762,4 +1762,849 @@ fn a_header_is_counted_record_by_record() {
     }
     let checksum = fits(Strict).with_fits_checksum(true);
     assert_eq!(records(&checksum, &Document::from(u16_image())), base + 2);
+}
+
+// ------------------------------------------------------------------ the bytes
+
+/// What the writer carries out, asserted on the bytes it hands the sink and with no reader,
+/// which forgives what these tests exist to catch: a data unit padded with spaces, a padding
+/// rule broken. Expected records are typed here, never built by the reader's fixture helpers.
+mod bytes {
+    use super::*;
+    use astroframe::{FitsStringPadding::Natural, SampleSlice};
+
+    const BLOCK: usize = 2880;
+
+    /// The file `options` writes for `document`, each image's samples given whole.
+    pub(super) fn written(
+        options: &WriteOptions,
+        document: &Document,
+        samples: &[SampleSlice<'_>],
+    ) -> Vec<u8> {
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for run in samples {
+            writer.write_image(*run).expect("writes");
+        }
+        writer.finish().expect("finishes").0
+    }
+
+    /// One HDU as the bytes lay it out: its records up to and including `END`, the header
+    /// unit, and the data unit with its fill.
+    pub(super) struct Unit<'a> {
+        pub records: Vec<&'a str>,
+        pub header: &'a [u8],
+        pub data: &'a [u8],
+    }
+
+    impl Unit<'_> {
+        /// The value field of the first record named `name`: bytes 11 to 30, trimmed.
+        fn value(&self, name: &str) -> Option<&str> {
+            let key = format!("{name:<8}= ");
+            self.records
+                .iter()
+                .find(|r| r.starts_with(&key))
+                .map(|r| r[10..30].trim())
+        }
+
+        /// The names in bytes 1 to 8 of each record, `END` included.
+        pub fn names(&self) -> Vec<&str> {
+            self.records.iter().map(|r| r[..8].trim_end()).collect()
+        }
+    }
+
+    /// Splits a file into its HDUs: records to `END`, the header to its block boundary, then a
+    /// data unit of `|BITPIX| / 8` times the product of the axes, to its block boundary.
+    pub(super) fn units(bytes: &[u8]) -> Vec<Unit<'_>> {
+        assert_eq!(bytes.len() % BLOCK, 0, "the file is not whole blocks");
+        let mut units = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let mut records = Vec::new();
+            let mut end = at;
+            loop {
+                let record = std::str::from_utf8(&bytes[end..end + 80]).expect("ASCII");
+                end += 80;
+                records.push(record);
+                if record.starts_with("END     ") {
+                    break;
+                }
+            }
+            let header_end = end.div_ceil(BLOCK) * BLOCK;
+            let mut unit = Unit {
+                records,
+                header: &bytes[at..header_end],
+                data: &[],
+            };
+            let bitpix: i64 = unit
+                .value("BITPIX")
+                .expect("BITPIX")
+                .parse()
+                .expect("integer");
+            let naxis: usize = unit
+                .value("NAXIS")
+                .expect("NAXIS")
+                .parse()
+                .expect("integer");
+            let mut length = (bitpix.unsigned_abs() / 8) as usize;
+            for n in 1..=naxis {
+                let axis: usize = unit
+                    .value(&format!("NAXIS{n}"))
+                    .expect("an axis")
+                    .parse()
+                    .expect("integer");
+                length *= axis;
+            }
+            if naxis == 0 {
+                length = 0;
+            }
+            let data_end = header_end + length.div_ceil(BLOCK) * BLOCK;
+            unit.data = &bytes[header_end..data_end];
+            units.push(unit);
+            at = data_end;
+        }
+        units
+    }
+
+    /// The header records of a 1 × 1 `U8` image carrying `keywords`, after the mandatory
+    /// cards and before `END`.
+    fn cards(options: &WriteOptions, keywords: &[Keyword]) -> Vec<String> {
+        let document = Document::from(with(image(SampleFormat::U8, 1), keywords));
+        let bytes = written(options, &document, &[SampleSlice::U8(&[0; 12])]);
+        let unit = units(&bytes).remove(0);
+        let records = &unit.records[5..unit.records.len() - 1];
+        records.iter().map(|r| r.trim_end().to_owned()).collect()
+    }
+
+    /// One typed record, its blanks to byte 80 left implicit.
+    fn line(text: &str) -> String {
+        assert!(text.len() <= 80, "{text}");
+        format!("{text:<80}")
+    }
+
+    /// Criterion 15: one whole file, as typed lines and data bytes. Layout is pinned here and
+    /// nowhere else.
+    #[test]
+    fn one_whole_file_is_the_literal() {
+        let mut spec = ImageSpec::new(2, 2, 1, SampleFormat::U16).expect("sizes");
+        spec.keywords_mut().push(Keyword::string("OBJECT", "M31"));
+        spec.keywords_mut()
+            .push(Keyword::commentary("HISTORY", "calibrated"));
+        let bytes = written(
+            &fits(Strict),
+            &Document::from(spec),
+            &[SampleSlice::U16(&[0, 1, 32768, 65535])],
+        );
+        let mut want = [
+            "SIMPLE  =                    T",
+            "BITPIX  =                   16",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    2",
+            "NAXIS2  =                    2",
+            "BSCALE  =                    1",
+            "BZERO   =                32768",
+            "OBJECT  = 'M31     '",
+            "HISTORY calibrated",
+            "END",
+        ]
+        .map(line)
+        .concat()
+        .into_bytes();
+        want.extend(std::iter::repeat_n(b' ', 26 * 80));
+        assert_eq!(want.len(), BLOCK);
+        want.extend([0x80, 0x00, 0x80, 0x01, 0x00, 0x00, 0x7F, 0xFF]);
+        want.extend(std::iter::repeat_n(0u8, BLOCK - 8));
+        assert_eq!(bytes.len(), want.len());
+        for (n, (got, want)) in bytes.chunks(80).zip(want.chunks(80)).enumerate() {
+            assert_eq!(
+                String::from_utf8_lossy(got),
+                String::from_utf8_lossy(want),
+                "record {n}"
+            );
+        }
+        assert!(bytes == want);
+    }
+
+    /// The Table 11 flip on the emitted bytes: the sign bit inverted, big-endian, for all
+    /// 65 536 `U16` values and for the named values at 32 and 64 bits, under `BSCALE = 1` and
+    /// the exact `BZERO` of each width.
+    #[test]
+    fn the_table_11_flip_is_on_the_emitted_bytes() {
+        let all: Vec<u16> = (0..=u16::MAX).collect();
+        let document =
+            Document::from(ImageSpec::new(256, 256, 1, SampleFormat::U16).expect("sizes"));
+        let bytes = written(&fits(Strict), &document, &[SampleSlice::U16(&all)]);
+        let unit = units(&bytes).remove(0);
+        for (i, v) in all.iter().enumerate() {
+            assert_eq!(
+                unit.data[2 * i..2 * i + 2],
+                (v ^ 0x8000).to_be_bytes(),
+                "{v}"
+            );
+        }
+        assert_eq!(unit.value("BITPIX"), Some("16"));
+        assert_eq!(unit.value("BSCALE"), Some("1"));
+        assert_eq!(unit.value("BZERO"), Some("32768"));
+
+        let u32s = [
+            0,
+            1,
+            (1 << 31) - 1,
+            1 << 31,
+            (1 << 31) + 1,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let document = Document::from(ImageSpec::new(7, 1, 1, SampleFormat::U32).expect("sizes"));
+        let bytes = written(&fits(Strict), &document, &[SampleSlice::U32(&u32s)]);
+        let unit = units(&bytes).remove(0);
+        for (i, v) in u32s.iter().enumerate() {
+            assert_eq!(
+                unit.data[4 * i..4 * i + 4],
+                (v ^ (1 << 31)).to_be_bytes(),
+                "{v}"
+            );
+        }
+        assert_eq!(unit.value("BITPIX"), Some("32"));
+        assert_eq!(unit.value("BZERO"), Some("2147483648"));
+
+        let u64s = [
+            0,
+            1,
+            (1 << 63) - 1,
+            1 << 63,
+            (1 << 63) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let document = Document::from(ImageSpec::new(7, 1, 1, SampleFormat::U64).expect("sizes"));
+        let bytes = written(&fits(Strict), &document, &[SampleSlice::U64(&u64s)]);
+        let unit = units(&bytes).remove(0);
+        for (i, v) in u64s.iter().enumerate() {
+            assert_eq!(
+                unit.data[8 * i..8 * i + 8],
+                (v ^ (1 << 63)).to_be_bytes(),
+                "{v}"
+            );
+        }
+        assert_eq!(unit.value("BITPIX"), Some("64"));
+        assert_eq!(unit.value("BSCALE"), Some("1"));
+        assert_eq!(unit.value("BZERO"), Some("9223372036854775808"));
+    }
+
+    /// Every other format is stored big-endian as its bits, with no flip; floats keep every
+    /// bit, NaN payloads, signalling NaNs and `-0.0` included; and a stated pair is written as
+    /// stated beside samples it is not applied to.
+    #[test]
+    fn every_format_is_stored_big_endian_as_supplied() {
+        fn check(spec: ImageSpec, samples: SampleSlice<'_>, bitpix: &str, want: Vec<u8>) {
+            let format = spec.sample_format();
+            for pair in [None, Some((0.5, -3.0))] {
+                let spec = match pair {
+                    Some((s, z)) => spec.clone().with_fits_scaling(s, z).expect("pair"),
+                    None => spec.clone(),
+                };
+                let bytes = written(&fits(Strict), &Document::from(spec), &[samples]);
+                let unit = units(&bytes).remove(0);
+                assert_eq!(unit.value("BITPIX"), Some(bitpix), "{format:?}");
+                assert_eq!(unit.data[..want.len()], want[..], "{format:?}, {pair:?}");
+                assert!(
+                    unit.data[want.len()..].iter().all(|&b| b == 0),
+                    "{format:?}"
+                );
+                let scaling = (unit.value("BSCALE"), unit.value("BZERO"));
+                match pair {
+                    None => assert_eq!(scaling, (None, None), "{format:?}"),
+                    Some(_) => assert_eq!(scaling, (Some("0.5"), Some("-3")), "{format:?}"),
+                }
+            }
+        }
+        let spec = |format| ImageSpec::new(4, 1, 1, format).expect("sizes");
+        let u8s = [0u8, 1, 128, 255];
+        check(
+            spec(SampleFormat::U8),
+            SampleSlice::U8(&u8s),
+            "8",
+            u8s.to_vec(),
+        );
+        let i16s = [i16::MIN, -1, 257, i16::MAX];
+        let want = i16s.iter().flat_map(|v| v.to_be_bytes()).collect();
+        check(spec(SampleFormat::I16), SampleSlice::I16(&i16s), "16", want);
+        let i32s = [i32::MIN, -1, 257, i32::MAX];
+        let want = i32s.iter().flat_map(|v| v.to_be_bytes()).collect();
+        check(spec(SampleFormat::I32), SampleSlice::I32(&i32s), "32", want);
+        let i64s = [i64::MIN, -1, 257, i64::MAX];
+        let want = i64s.iter().flat_map(|v| v.to_be_bytes()).collect();
+        check(spec(SampleFormat::I64), SampleSlice::I64(&i64s), "64", want);
+        let f32s = [
+            -0.0f32,
+            f32::from_bits(1),
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7FC0_1234),
+            f32::from_bits(0x7F80_0001),
+            f32::from_bits(0xFFC0_0000),
+            0.1,
+            f32::INFINITY,
+        ];
+        let spec8 = |format| ImageSpec::new(8, 1, 1, format).expect("sizes");
+        let want = f32s
+            .iter()
+            .flat_map(|v| v.to_bits().to_be_bytes())
+            .collect();
+        check(
+            spec8(SampleFormat::F32),
+            SampleSlice::F32(&f32s),
+            "-32",
+            want,
+        );
+        let f64s = [
+            -0.0f64,
+            f64::from_bits(1),
+            f64::NEG_INFINITY,
+            f64::from_bits(0x7FF8_0000_0000_1234),
+            f64::from_bits(0x7FF0_0000_0000_0001),
+            f64::from_bits(0xFFF8_0000_0000_0000),
+            0.1,
+            f64::INFINITY,
+        ];
+        let want = f64s
+            .iter()
+            .flat_map(|v| v.to_bits().to_be_bytes())
+            .collect();
+        check(
+            spec8(SampleFormat::F64),
+            SampleSlice::F64(&f64s),
+            "-64",
+            want,
+        );
+    }
+
+    /// FITS structure over each layout, channel count and `BITPIX`: whole blocks with nothing
+    /// after the last; header bytes printable; the mandatory cards first, once each and in
+    /// fixed format; `NAXIS` 2 or 3; `END` blank to byte 80 and spaces after it; data zero
+    /// filled; a data-less primary with no data unit.
+    #[test]
+    fn fits_structure_is_asserted_on_the_bytes() {
+        use SampleFormat::{F32, F64, I16, I32, I64, U8, U16, U32, U64};
+        let layouts = [
+            FitsLayout::Derived,
+            FitsLayout::PrimaryImage,
+            FitsLayout::Extensions,
+        ];
+        for layout in layouts {
+            for channels in [1, 3] {
+                for format in [U8, U16, I16, U32, I32, U64, I64, F32, F64] {
+                    let spec = || ImageSpec::new(5, 3, channels, format).expect("sizes");
+                    let mut document = Document::from(spec());
+                    document.push(spec());
+                    let options = fits(Strict).with_fits_layout(layout);
+                    let count = (15 * channels) as usize;
+                    let samples = common_samples(format, count);
+                    let bytes = written(&options, &document, &[samples.slice(), samples.slice()]);
+                    let what = format!("{layout:?}, {channels} channels, {format:?}");
+                    structure(&bytes, &document, &what);
+                }
+            }
+        }
+    }
+
+    /// One buffer of each format, of `count` samples.
+    struct Buffer(astroframe::Samples);
+
+    impl Buffer {
+        fn slice(&self) -> SampleSlice<'_> {
+            self.0.as_slice()
+        }
+    }
+
+    fn common_samples(format: SampleFormat, count: usize) -> Buffer {
+        Buffer(astroframe::Samples::zeroed(format, count))
+    }
+
+    fn structure(bytes: &[u8], document: &Document, what: &str) {
+        let units = units(bytes);
+        let dataless = units.len() > document.images().len();
+        let mut images = document.images().iter();
+        for (h, unit) in units.iter().enumerate() {
+            let what = format!("{what}, HDU {h}");
+            assert!(
+                unit.header.iter().all(|b| (0x20..=0x7E).contains(b)),
+                "{what}"
+            );
+            let names = unit.names();
+            let extension = h > 0;
+            let empty = h == 0 && dataless;
+            let naxis = if empty {
+                0
+            } else {
+                images
+                    .clone()
+                    .next()
+                    .map_or(0, |i| if i.channels() > 1 { 3 } else { 2 })
+            };
+            let mut mandatory = vec![
+                if extension { "XTENSION" } else { "SIMPLE" },
+                "BITPIX",
+                "NAXIS",
+            ];
+            let axes = ["NAXIS1", "NAXIS2", "NAXIS3"];
+            mandatory.extend(&axes[..naxis]);
+            if extension {
+                mandatory.extend(["PCOUNT", "GCOUNT"]);
+            }
+            assert_eq!(names[..mandatory.len()], mandatory[..], "{what}");
+            for name in &mandatory {
+                assert_eq!(
+                    names.iter().filter(|n| *n == name).count(),
+                    1,
+                    "{what}: {name}"
+                );
+            }
+            if extension {
+                assert!(
+                    !names.contains(&"SIMPLE") && !names.contains(&"EXTEND"),
+                    "{what}"
+                );
+                assert_eq!(&unit.records[0][..20], "XTENSION= 'IMAGE   '", "{what}");
+                assert_eq!(unit.value("PCOUNT"), Some("0"));
+                assert_eq!(unit.value("GCOUNT"), Some("1"));
+            } else {
+                assert!(!names.contains(&"XTENSION"), "{what}");
+            }
+            // Fixed format: every mandatory value but XTENSION's ends in byte 30.
+            for record in &unit.records[1..mandatory.len()] {
+                assert_eq!(&record[8..10], "= ", "{what}: {record}");
+                assert_ne!(record.as_bytes()[29], b' ', "{what}: {record}");
+                assert!(record[30..].trim().is_empty(), "{what}: {record}");
+            }
+            let end = unit.records.len() * 80;
+            assert_eq!(
+                &unit.header[end - 80..end],
+                line("END").as_bytes(),
+                "{what}"
+            );
+            assert!(unit.header[end..].iter().all(|&b| b == b' '), "{what}");
+            assert!(
+                end > unit.header.len() - BLOCK,
+                "{what}: a blank block before END"
+            );
+            if empty {
+                assert!(unit.data.is_empty(), "{what}: a data-less primary has data");
+                continue;
+            }
+            let image = images.next().expect("an image");
+            let length = image.sample_count() * image.sample_format().bytes() as usize;
+            assert_eq!(unit.data.len(), length.div_ceil(BLOCK) * BLOCK, "{what}");
+            assert!(
+                unit.data[length..].iter().all(|&b| b == 0),
+                "{what}: the fill"
+            );
+        }
+        assert!(images.next().is_none(), "{what}: an image was not written");
+    }
+
+    /// The records of every header of a file, each trimmed at its end.
+    fn headers(bytes: &[u8]) -> Vec<Vec<String>> {
+        units(bytes)
+            .iter()
+            .map(|u| u.records.iter().map(|r| r.trim_end().to_owned()).collect())
+            .collect()
+    }
+
+    fn write_zeros(options: &WriteOptions, document: &Document) -> Vec<u8> {
+        let samples: Vec<_> = document
+            .images()
+            .iter()
+            .map(|i| astroframe::Samples::zeroed(i.sample_format(), i.sample_count()))
+            .collect();
+        let slices: Vec<_> = samples.iter().map(|s| s.as_slice()).collect();
+        written(options, document, &slices)
+    }
+
+    const PRIMARY_U16: [&str; 5] = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                   16",
+        "NAXIS   =                    2",
+        "NAXIS1  =                    2",
+        "NAXIS2  =                    2",
+    ];
+
+    const EXTENSION_U16: [&str; 7] = [
+        "XTENSION= 'IMAGE   '",
+        "BITPIX  =                   16",
+        "NAXIS   =                    2",
+        "NAXIS1  =                    2",
+        "NAXIS2  =                    2",
+        "PCOUNT  =                    0",
+        "GCOUNT  =                    1",
+    ];
+
+    const PAIR_U16: [&str; 2] = [
+        "BSCALE  =                    1",
+        "BZERO   =                32768",
+    ];
+
+    const DATALESS: [&str; 4] = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                    8",
+        "NAXIS   =                    0",
+        "EXTEND  =                    T",
+    ];
+
+    fn join(parts: &[&[&str]]) -> Vec<String> {
+        parts
+            .iter()
+            .flat_map(|p| p.iter())
+            .map(|r| (*r).to_owned())
+            .collect()
+    }
+
+    fn spec_2x2(keywords: &[Keyword]) -> ImageSpec {
+        with(
+            ImageSpec::new(2, 2, 1, SampleFormat::U16).expect("sizes"),
+            keywords,
+        )
+    }
+
+    /// Each layout writes the HDU sequence it names, each HDU with its own mandatory and
+    /// scaling cards, `EXTEND` after the axes of a primary in a file of several HDUs, and the
+    /// caller's keywords in list order: under `PrimaryImage` the document's after the first
+    /// image's, in a data-less primary the document's alone.
+    #[test]
+    fn each_layout_is_the_hdu_sequence_it_names() {
+        let mut document = Document::from(spec_2x2(&[string("IMG0", "a")]));
+        document.push(spec_2x2(&[string("IMG1", "b")]));
+        document.keywords_mut().push(string("DOCKW", "c"));
+        let img0 = ["IMG0    = 'a       '"];
+        let img1 = ["IMG1    = 'b       '"];
+        let dockw = ["DOCKW   = 'c       '"];
+        let end = ["END"];
+        let extend = ["EXTEND  =                    T"];
+        let behind_dataless = vec![
+            join(&[&DATALESS, &dockw, &end]),
+            join(&[&EXTENSION_U16, &PAIR_U16, &img0, &end]),
+            join(&[&EXTENSION_U16, &PAIR_U16, &img1, &end]),
+        ];
+        let primary_image = vec![
+            join(&[&PRIMARY_U16, &extend, &PAIR_U16, &img0, &dockw, &end]),
+            join(&[&EXTENSION_U16, &PAIR_U16, &img1, &end]),
+        ];
+        let cases = [
+            (FitsLayout::Derived, behind_dataless.clone()),
+            (FitsLayout::PrimaryImage, primary_image),
+            (FitsLayout::Extensions, behind_dataless),
+        ];
+        for (layout, want) in cases {
+            let bytes = write_zeros(&fits(Strict).with_fits_layout(layout), &document);
+            assert_eq!(headers(&bytes), want, "{layout:?}");
+        }
+        // One image and no document keyword: one HDU, and no EXTEND; under `Extensions` a
+        // data-less primary, with EXTEND, all the same.
+        let one = Document::from(spec_2x2(&[]));
+        let bytes = write_zeros(&fits(Strict), &one);
+        assert_eq!(headers(&bytes), [join(&[&PRIMARY_U16, &PAIR_U16, &end])]);
+        let options = fits(Strict).with_fits_layout(FitsLayout::Extensions);
+        let bytes = write_zeros(&options, &one);
+        assert_eq!(
+            headers(&bytes),
+            [
+                join(&[&DATALESS, &end]),
+                join(&[&EXTENSION_U16, &PAIR_U16, &end])
+            ]
+        );
+    }
+
+    /// An agreeing copy of an owned keyword is the card: a mandatory one at its mandated place
+    /// with its comment, `BSCALE` and `BZERO` where the caller's list has them, a copy spelled
+    /// otherwise in the writer's spelling with its comment, and `XTENSION` always
+    /// `'IMAGE   '`. A caller's `DATE` passes through.
+    #[test]
+    fn agreeing_copies_are_the_cards() {
+        let document = Document::from(spec_2x2(&[
+            lit("BZERO", "32768").with_comment("kept"),
+            string("DATE", "2026-01-01"),
+            lit("BITPIX", "16").with_comment("bp"),
+            lit("BSCALE", "1.0E0").with_comment("as given"),
+        ]));
+        let bytes = write_zeros(&fits(Strict), &document);
+        assert_eq!(
+            headers(&bytes),
+            [[
+                "SIMPLE  =                    T",
+                "BITPIX  =                   16 / bp",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "BZERO   =                32768 / kept",
+                "DATE    = '2026-01-01'",
+                "BSCALE  =                1.0E0 / as given",
+                "END",
+            ]]
+        );
+        let document = Document::from(spec_2x2(&[
+            lit("BZERO", "3.2768e4").with_comment("lower"),
+            lit("BITPIX", "0000000000000000000016").with_comment("long"),
+        ]));
+        let bytes = write_zeros(&fits(Lenient), &document);
+        assert_eq!(
+            headers(&bytes),
+            [[
+                "SIMPLE  =                    T",
+                "BITPIX  =                   16 / long",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "BSCALE  =                    1",
+                "BZERO   =                32768 / lower",
+                "END",
+            ]]
+        );
+        let mut document = Document::from(spec_2x2(&[]));
+        document.push(spec_2x2(&[string("XTENSION", "IMAGE").with_comment("x")]));
+        let bytes = write_zeros(&fits(Strict), &document);
+        assert_eq!(headers(&bytes)[1][0], "XTENSION= 'IMAGE   ' / x");
+    }
+
+    /// The only cards the writer originates are the mandatory ones, `EXTEND` and the scaling
+    /// pair: no `DATE`, `ORIGIN`, `EXTNAME`, `ROWORDER`, `LONGSTRN`, no comment of its own and
+    /// no blank record before `END`.
+    #[test]
+    fn the_writer_originates_nothing_else() {
+        let mut document = Document::from(spec_2x2(&[string("LONG", &"x".repeat(100))]));
+        document.push(ImageSpec::new(2, 2, 3, SampleFormat::F32).expect("sizes"));
+        let bytes = write_zeros(&fits(Strict), &document);
+        let owned = [
+            "SIMPLE", "XTENSION", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "PCOUNT",
+            "GCOUNT", "EXTEND", "BSCALE", "BZERO", "END",
+        ];
+        for (h, records) in headers(&bytes).iter().enumerate() {
+            for record in records {
+                let name = record.get(..8).unwrap_or(record).trim_end();
+                if matches!(name, "LONG" | "CONTINUE") {
+                    continue;
+                }
+                assert!(owned.contains(&name), "HDU {h}: {record}");
+                assert!(!record.contains('/'), "HDU {h}: {record}");
+            }
+            assert!(
+                records.iter().all(|r| !r.is_empty()),
+                "HDU {h}: a blank record"
+            );
+        }
+    }
+
+    /// Card rendering, record by record: the value forms, the comment states, the padding,
+    /// the fit steps, `CONTINUE` chains, commentary splits, `HIERARCH`, and what `Lenient`
+    /// writes that `Strict` leaves out.
+    #[test]
+    fn cards_are_rendered_as_laid_out() {
+        type Case = (
+            Conformance,
+            FitsStringPadding,
+            Vec<Keyword>,
+            Vec<&'static str>,
+        );
+        let eight = FitsStringPadding::Eight;
+        let cases: Vec<Case> = vec![
+            (
+                Strict,
+                eight,
+                vec![
+                    lit("EXPTIME", "300.0").with_comment("[s] exposure"),
+                    lit("RATIO", "3.0E2"),
+                    lit("LONGV", "1.0000000000000000001"),
+                    lit("UNDEF", ""),
+                    lit("UNDEFC", "").with_comment("c"),
+                ],
+                vec![
+                    "EXPTIME =                300.0 / [s] exposure",
+                    "RATIO   =                3.0E2",
+                    "LONGV   = 1.0000000000000000001",
+                    "UNDEF   =",
+                    "UNDEFC  =                      / c",
+                ],
+            ),
+            (
+                Strict,
+                eight,
+                vec![
+                    string("OBJECT", "M31"),
+                    string("EMPTY", ""),
+                    string("QUOTE", "O'Brien"),
+                    string("NOCOM", "a"),
+                    string("EMPTYC", "a").with_comment(""),
+                    string("SOME", "a").with_comment("text"),
+                    string("AMP", "hello&"),
+                    string("EIGHT", "12345678"),
+                ],
+                vec![
+                    "OBJECT  = 'M31     '",
+                    "EMPTY   = ''",
+                    "QUOTE   = 'O''Brien'",
+                    "NOCOM   = 'a       '",
+                    "EMPTYC  = 'a       ' /",
+                    "SOME    = 'a       ' / text",
+                    "AMP     = 'hello&  '",
+                    "EIGHT   = '12345678'",
+                ],
+            ),
+            (
+                Strict,
+                Natural,
+                vec![string("OBJECT", "M31"), string("EMPTY", "")],
+                vec!["OBJECT  = 'M31'", "EMPTY   = ''"],
+            ),
+            (
+                Strict,
+                eight,
+                vec![
+                    commentary("COMMENT", "hello"),
+                    commentary("COMMENT", "= not a value"),
+                    string("COMMENT", "x"),
+                    commentary("HISTORY", &"0123456789".repeat(10)),
+                    commentary("HISTORY", &format!("a{}b", " ".repeat(100))),
+                ],
+                vec![
+                    "COMMENT hello",
+                    "COMMENT = not a value",
+                    "COMMENT = 'x       '",
+                    "HISTORY 012345678901234567890123456789012345678901234567890123456789012345678901",
+                    "HISTORY 2345678901234567890123456789",
+                    "HISTORY a",
+                    "HISTORY",
+                    "HISTORY                             b",
+                ],
+            ),
+            (
+                Strict,
+                eight,
+                vec![
+                    string("LONG", &"x".repeat(69)),
+                    string("LONGC", &"y".repeat(60)).with_comment(&"c".repeat(30)),
+                    string("LONGQ", &format!("{}'{}", "q".repeat(66), "r".repeat(5))),
+                    string("LAST", &"z".repeat(70)).with_comment("on the last"),
+                ],
+                vec![
+                    "LONG    = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&'",
+                    "CONTINUE  'xx'",
+                    "LONGC   = 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy&'",
+                    "CONTINUE  '' / cccccccccccccccccccccccccccccc",
+                    "LONGQ   = 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq&'",
+                    "CONTINUE  '''rrrrr'",
+                    "LAST    = 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&'",
+                    "CONTINUE  'zzz' / on the last",
+                ],
+            ),
+            (
+                Strict,
+                eight,
+                vec![
+                    string("ESO DET CHIP", "x").with_comment("c"),
+                    lit("ESO TEL ALT", "45.5"),
+                    lit("PLAIN", "12").with_comment(&"m".repeat(48)),
+                    lit("PLAIN3", "1234567890123456789012").with_comment(&"n".repeat(47)),
+                ],
+                vec![
+                    "HIERARCH ESO DET CHIP = 'x' / c",
+                    "HIERARCH ESO TEL ALT = 45.5",
+                    "PLAIN   = 12 / mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+                    "PLAIN3  = 1234567890123456789012/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+                ],
+            ),
+            (
+                Lenient,
+                eight,
+                vec![
+                    lit("NAXIS01", "5"),
+                    lit("PTYPE01", "1"),
+                    string("EQUINOX", "J2000"),
+                    lit("a  b", "1"),
+                    commentary("lowc", "text"),
+                    lit("ODD", "1'2"),
+                    string("UTF", "x").with_comment("caf\u{e9}"),
+                    commentary(
+                        "COMMENT",
+                        &format!("{}\u{e9}{}", "e".repeat(71), "f".repeat(5)),
+                    ),
+                    string("OBJECT", &"o".repeat(100)),
+                    string("ESO VERY LONG NAME", &"h".repeat(100)),
+                    commentary("CONTINUE", "orphan"),
+                ],
+                vec![
+                    "NAXIS01 =                    5",
+                    "PTYPE01 =                    1",
+                    "EQUINOX = 'J2000   '",
+                    "a  b    =                    1",
+                    "lowc    text",
+                    "ODD     =                  1'2",
+                    "UTF     = 'x       ' / caf\u{e9}",
+                    "COMMENT eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    "COMMENT \u{e9}fffff",
+                    "OBJECT  = 'ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo&'",
+                    "CONTINUE  'ooooooooooooooooooooooooooooooooo'",
+                    "HIERARCH ESO VERY LONG NAME = 'hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh&'",
+                    "CONTINUE  'hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh'",
+                    "CONTINUEorphan",
+                ],
+            ),
+            (
+                Strict,
+                eight,
+                vec![
+                    lit("NAXIS01", "5"),
+                    string("EQUINOX", "J2000"),
+                    string("UTF", "x").with_comment("caf\u{e9}"),
+                    string("OBJECT", &"o".repeat(100)),
+                    string("ESO VERY LONG NAME", &"h".repeat(100)),
+                ],
+                vec!["UTF     = 'x       '"],
+            ),
+        ];
+        for (conformance, padding, keywords, want) in cases {
+            let options = fits(conformance).with_fits_string_padding(padding);
+            let got = cards(&options, &keywords);
+            assert_eq!(got, want, "{conformance:?}, {padding:?}");
+        }
+    }
+
+    /// A mandatory keyword gives up the space before its slash and never its fixed format.
+    #[test]
+    fn a_mandatory_card_gives_up_the_space_before_its_slash_only() {
+        let document = Document::from(with(
+            image(SampleFormat::U8, 1),
+            &[
+                lit("BITPIX", "8").with_comment(&"b".repeat(48)),
+                lit("NAXIS", "2").with_comment(&"b".repeat(49)),
+            ],
+        ));
+        let bytes = write_zeros(&fits(Strict), &document);
+        assert_eq!(
+            headers(&bytes)[0][1..3],
+            [
+                format!("BITPIX  =                    8/{}", "b".repeat(48)),
+                format!("NAXIS   =                    2/{}", "b".repeat(49)),
+            ]
+        );
+    }
+
+    /// `INHERIT = T` carried under `Lenient` directly follows the extension's mandatory cards;
+    /// under `Strict` it is not written.
+    #[test]
+    fn a_carried_inherit_follows_the_mandatory_cards() {
+        let mut document = Document::from(spec_2x2(&[]));
+        document.push(spec_2x2(&[lit("BLOCKED", "T"), lit("INHERIT", "T")]));
+        let bytes = write_zeros(&fits(Lenient), &document);
+        assert_eq!(
+            headers(&bytes)[1],
+            join(&[
+                &EXTENSION_U16,
+                &["INHERIT =                    T"],
+                &PAIR_U16,
+                &["BLOCKED =                    T", "END"],
+            ])
+        );
+        let bytes = write_zeros(&fits(Strict), &document);
+        assert!(headers(&bytes)[1].iter().all(|r| !r.starts_with("INHERIT")));
+    }
 }
