@@ -1838,6 +1838,50 @@ fn skipped_block_bytes_is_the_skip_to_the_last_block() {
     );
 }
 
+/// The named fixture of criterion 47 for `skipped_block_bytes`: a forward-only reader that reads
+/// only the last image of a written unit crosses every block ahead of it. At the figure the
+/// plan quotes it reads; one byte under it, the walk is `LimitExceeded`, and the plan under that
+/// cap carried the note.
+#[cfg(feature = "read")]
+#[test]
+fn skipped_block_bytes_is_true_of_a_forward_only_reader() {
+    use astroframe::{DecodeOptions, Samples};
+    let note = |plan: &WritePlan| {
+        plan.report()
+            .findings()
+            .iter()
+            .find(|f| f.detail().contains("`Limits::skipped_block_bytes`"))
+            .map(|f| reached(f.detail()))
+    };
+    let mut document = Document::from(image(SampleFormat::U16, 5, 3, 1));
+    document.push(image(SampleFormat::U8, 7, 2, 3));
+    document.push(image(SampleFormat::U16, 4, 4, 1));
+    let options = written::stated(Strict);
+    let skip = |cap: u64| {
+        options
+            .clone()
+            .with_limits(limits(|l| l.skipped_block_bytes = cap))
+    };
+    let figure = note(&plan(&skip(0), &document)).expect("a skip");
+    assert_eq!(figure, 30 + 42, "the two blocks ahead of the last");
+    assert_eq!(note(&plan(&skip(figure - 1), &document)), Some(figure));
+    assert_eq!(note(&plan(&skip(figure), &document)), None);
+
+    let bytes = written::unit(&options, &document);
+    let last = |cap: u64| -> astroframe::Result<Samples> {
+        let decode = DecodeOptions::from(limits(|l| l.skipped_block_bytes = cap));
+        let mut reader = decode.sequential(std::io::Cursor::new(&bytes))?;
+        for _ in 0..3 {
+            assert!(reader.next_image()?);
+        }
+        reader.read_samples()
+    };
+    let read = last(figure).expect("under the cap");
+    assert_eq!(read.len(), 16);
+    let error = last(figure - 1).expect_err("just over the cap");
+    assert_eq!(common::kind(&error), "LimitExceeded", "{error}");
+}
+
 /// The caps measured per block and per setting: the stored-block pair, the zstd window of the
 /// level in force, each property block on its property, and their sum on the document.
 #[test]
