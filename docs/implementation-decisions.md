@@ -409,6 +409,38 @@ fields would widen every property by 16 bytes whether or not it holds bytes; one
 `PropertyValue` at 24 bytes, which `metadata::property_blocks::a_value_stays_as_narrow_as_its_text`
 pins.
 
+### The dimensions cross-check is checked, not saturating
+
+A vector or matrix block's decoded size must equal its dimensions times its item size. The
+product is computed with checked `u64` arithmetic, and an overflow matches no declared size.
+Saturating arithmetic would make dimensions whose product overflows equal to a declared
+uncompressed size of `u64::MAX`, which is a match where the rule wants a contradiction.
+
+### A property block's stored form is judged as a pixel block's, with one check fewer
+
+A `subblocks` attribute on a block with no `compression` is `Malformed` at the stored-form step,
+the pixel path's rule. The pixel path's other stored-form check, an `item-size` larger than the
+block, is not made for a property block: such a block has no complete item, §10.6.3 stores a
+trailing partial item unaltered, and the unshuffle returns the bytes as stored. A zero-length
+shuffled block is the case that makes the difference visible.
+
+### A fetch builds its own codec state
+
+Each fetch that decompresses builds a codec state and drops it, rather than borrowing the one
+the pixel path keeps between reads. The pixel path's reuse rule decides what a read may keep by
+the block it read last, and a fetch in between would make that a function of which properties a
+caller asked for. The state is not a block buffer and is not charged against the total.
+
+### The Base64 decoder works in chunks of 1024 characters
+
+The text decoders read from the header's text in place, skipping white space as they go, and the
+Base64 one hands the engine 1024 characters at a time from a stack array. Every chunk is whole
+quads, so every byte decodes as it would from the whole text. The engine accepts padding only at
+the end of what it is given, so a chunk that is not the last is refused if it holds any: decoded
+whole, the text would have been refused there. The length a text decodes to is counted in bytes
+of the text, so a character outside ASCII counts by its UTF-8 length; such a character is outside
+the alphabet and the decode refuses it in any case.
+
 ## Dependency policy: one reviewed exception
 
 § Dependencies of the design assumes the runtime graph is clean of the banned numeric helpers.

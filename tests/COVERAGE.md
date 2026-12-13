@@ -77,6 +77,8 @@ is reported and never substituted), `fits_decisions::roworder_spellings_normaliz
 | *Every cap has a test that trips it* | `fits_caps::*`, `xml_guards::the_stored_block_cap_trips_on_a_sequential_source`, `xml_guards::the_subblock_count_cap_trips`, `xml_guards::the_zstd_declared_window_cap_trips`, `xml_guards::a_declared_header_length_above_the_cap_is_rejected_before_the_read` |
 | *A decompression bomb is refused without materializing* | `bombs::a_decompression_bomb_is_refused_without_materializing` (zlib, LZ4 and the zstd declared window, with the allocation asserted) |
 | *Fuzzing* | `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound` — both seed sources, the synthetic ones and the committed corpus and crash artifacts — and the six `fuzz/fuzz_targets/*` under `cargo fuzz` |
+| *Every fetch error has its class, in the stated order* | for blocks held in the header: `property_block_fetch::every_fetch_error_has_its_class` (one fixture per cell, in each held form), `property_block_fetch::text_that_is_not_its_encoding_is_malformed`, `property_block_fetch::adjacent_validation_steps_fail_with_the_earlier_steps_class`, `property_block_fetch::the_stored_form_is_judged_compression_then_subblocks_then_checksum`, `property_block_fetch::encoded_text_over_the_cap_is_graded_in_both_encodings`, `property_block_fetch::a_description_is_good_for_its_own_reader_only`, `property_block_fetch::checksums_gate_the_bytes`, and without the `checksum` feature `checksum_feature_off::an_over_cap_checksummed_property_block_is_unsupported` |
+| *Both caps trip, in both directions* | `property_block_fetch::the_per_block_cap_trips_in_both_directions`, `property_block_fetch::the_image_caps_do_not_govern_a_property_block`, `property_block_fetch::the_total_trips_across_repeated_fetches_of_one_block`, `property_block_fetch::the_total_trips_across_fetches_through_references`, `property_block_fetch::the_total_counts_a_fetch_that_failed_after_admission`, `property_block_fetch::a_fetch_refused_before_admission_charges_nothing`, and the allocation half, `property_block_alloc::a_property_block_fetch_allocates_what_limits_states` through its shapes `a_refused_fetch_allocates_no_block_buffer`, `an_uncompressed_fetch_allocates_one_buffer` and `a_shuffled_fetch_allocates_at_most_three_buffers_and_keeps_none` |
 | *Header-only decode reads no property block* | `property_blocks::header_only_decode_reads_no_property_block` (a read-recording source, sequential and seekable, over a unit carrying an attached, an inline and an embedded property block), `property_blocks::a_prefix_cut_off_before_its_property_blocks_reports_a_complete_header` |
 
 The stored-block cap closes I4's one remaining hole — a declared `attachment:pos:size` that
@@ -85,7 +87,7 @@ no file length to fall back on.
 
 > **On the names in this file.** Most entries read `file::name` and select with
 > `cargo test name`. Some do not: `tests/header_alloc.rs`, `tests/bombs.rs`,
-> `tests/peak_memory.rs` and `tests/fuzz_replay.rs` install a `#[global_allocator]` and measure
+> `tests/peak_memory.rs`, `tests/property_block_alloc.rs` and `tests/fuzz_replay.rs` install a `#[global_allocator]` and measure
 > the whole process, so each holds **one** measuring `#[test]` that calls its shapes as plain
 > functions — the harness runs tests in parallel, and two of these racing on one counter
 > measure each other. An entry naming such a shape names a function, not a selectable test;

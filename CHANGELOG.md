@@ -41,6 +41,19 @@ unchanged. Compared: the suite before and after the change, `tests/normalization
 under `--all-features`, and the 32-combination feature powerset. `tests/property_blocks.rs`
 holds the hand-built fixtures.
 
+**The bytes of a block-valued property held in the header can be fetched,** listed under Added.
+The fetch shares the Base64 and Base16 decoders with the pixel path's `embedded` blocks, and
+those decoders read the text in place instead of from a copy with its white space removed. That
+changes which allocation holds the decoded bytes and nothing else: no decoded byte, no refusal
+and no error class moves. Compared: unit tests holding the in-place decoders to the
+stripped-copy decode they replace, byte for byte and refusal for refusal, over every length
+across three of the Base64 decoder's chunk boundaries, white space at five strides, every
+one-character change and deletion at the text's ends and chunk boundaries, and every Base16
+text of up to four characters over digits, refusals and white space; and the suite before and
+after the change, `tests/normalization.rs` included, under `--all-features` and under
+`read,write,fits,xisf`. The two property-block caps are new fields of `Limits` and govern
+nothing but the fetch.
+
 ### Changed
 
 - **A block-valued XISF property reports its description.** `PropertyValue::Unavailable` was a
@@ -82,6 +95,18 @@ holds the hand-built fixtures.
 - `PropertyType::as_str`, the §8.4.4 name of a property type, in every configuration: the
   primary name for a type the specification defines, whichever spelling the file used, and the
   carried text for `PropertyType::Other`.
+- `Reader::read_property_block`, under `read`: the bytes of a block-valued property one of the
+  reader's headers reported, as `BlockBytes`. They are the uncompressed block of XISF §10.4,
+  verified, decompressed and unshuffled as the file declares, with no byte swapped and no
+  number decoded. A block held in the header (`inline` or `embedded`) fetches from any source at
+  any time; an attached block is refused as `Unsupported`. A description from another reader is
+  `InvalidRequest`. The fetch validates in a fixed order: the request, the stored-form
+  attributes, the sizes, the per-block cap, the total, then the bytes.
+- `Limits::property_block_bytes` (64 MiB) and `Limits::property_blocks_total_bytes` (256 MiB),
+  with `with_property_block_bytes` and `with_property_blocks_total_bytes`. The first bounds one
+  block's stored and decoded sizes, each; the second bounds the sum of every fetch a reader
+  admits, each charged the larger of its two sizes when it is admitted, whether or not it then
+  succeeds. Neither image cap governs a property block.
 
 ## [0.4.1] — 2026-11-10
 
