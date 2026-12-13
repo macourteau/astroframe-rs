@@ -11,14 +11,16 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::fits::cards::{BLOCK, block_has_end, fold_cards, lex_logical};
+use crate::fits::cards::{BLOCK, block_has_end, fold_cards};
 use crate::fits::hdu::{
     Sizing, UnitSize, build_header, data_unit_size, is_image_position, keyword_value,
     structural_value,
 };
 use crate::header::{Header, RowOrder};
+use crate::keyword_text::lex_logical;
 use crate::limits::{Limits, narrow};
-use crate::metadata::{Keyword, KeywordOrigin};
+use crate::metadata::{BlockBytes, Keyword, KeywordOrigin, PropertyBlock};
+use crate::options::DecodeOptions;
 use crate::reader::{ChunkMeta, PixelPlan};
 use crate::samples::{SampleSlice, Samples, slice_samples};
 use crate::source::Source;
@@ -153,6 +155,20 @@ impl Decoder {
     /// FITS declares no `bounds`, so there is never any declared text to preserve.
     pub(crate) fn declared_bounds_text(&self) -> Option<String> {
         None
+    }
+
+    /// A FITS reader reports no property, so every description handed to it came from another
+    /// reader.
+    pub(crate) fn read_property_block<S: Source>(
+        &mut self,
+        _block: &PropertyBlock,
+        _src: &mut S,
+        _options: &DecodeOptions,
+    ) -> Result<BlockBytes> {
+        Err(Error::invalid_request(
+            "read_property_block: this description was reported by another reader; a FITS \
+             reader reports no property block",
+        ))
     }
 
     /// Advance to the next image position.

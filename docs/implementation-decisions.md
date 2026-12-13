@@ -222,9 +222,39 @@ leave, so `size_of::<Keyword>()` is 48 bytes with it and was 48 bytes without;
 distinguishes only what the parse distinguishes: §4.2.1's character string is separated from
 everything else because unquoting is where the fact would otherwise be lost, while §4.2.2's
 logical through §4.2.6's complex floating are a parse of the reported text and are reported as
-`Other` together. `Commentary` is the card with no value indicator at all, which is a third
+`Other` together. `Commentary` is the keyword with no value field at all, which is a third
 state rather than an empty value — a `COMMENT` card and a card carrying an empty value field
-are different cards.
+are different cards. The next entry says which keywords those are.
+
+### Commentary is the same keyword in both containers
+
+Three reporting rules, and each reports `ValueKind::Commentary` with an empty value and the
+text as the comment:
+
+- A FITS record named `COMMENT`, `HISTORY` or blank is commentary whatever follows the name,
+  `= ` in bytes 9 and 10 included. Its text is bytes 9 to 80 trimmed at the end, so
+  `COMMENT = 'x' / y` reports the text `= 'x' / y`.
+- An XISF `COMMENT` or `HISTORY` keyword with an empty value is commentary. Its text is the
+  `comment` attribute, and the empty text when the element has none.
+- An XISF keyword with an empty `name` and an empty `value` is commentary by the same rule. It
+  is the form a blank-named FITS record takes there.
+
+An empty value is one test for all three names: the `value` attribute is absent, empty, or
+ASCII blanks only. `value="''"` is the null string, which FITS 4.0 §4.2.1.1 keeps apart from an
+absent value, and it stays a valued keyword under these names as under every other.
+
+The reason is the one behind every rule about keywords here: a keyword means the same thing
+whichever container it came from. FITS 4.0 §4.4.2.4 gives the three names to commentary and
+gives such a record no value, so a card parser that asks about the value indicator before the
+name reports a value the standard says is not there. On the XISF side, reporting the same
+keywords as valued keywords with nothing in the value would give one thing two kinds. For
+commentary to cross from one format to the other, the two must agree on what a commentary
+keyword is.
+
+One predicate, `keyword_text::is_commentary_name`, names the three names for both decoders.
+`tests/commentary.rs` holds one hand-built fixture per rule and asserts the whole reported
+tuple. An assembled `CONTINUE` string is not part of this: it is not trimmed where its chain
+ends, and the same file pins that in each format.
 
 ### The five sizing keywords are read once per HDU, and the reasons stay separate
 
@@ -338,6 +368,142 @@ The stored bytes of a subblock held whole — a bare LZ4 subblock, or one attemp
 option — are read from the source before any codec sees them, so a source failing there is
 `Io`, as it is for an uncompressed block's rows, and never a codec's complaint about bytes it
 did not get.
+
+### The chunk order of `Normal` storage is a contract
+
+For XISF `Normal` storage with several channels, chunks arrive row-major across channels: each
+channel's part of row 0 in channel order, then each channel's part of row 1. A chunk never
+spans rows. The transposition produces that order because it stages one input row and every
+input row holds samples for all channels, so the order could be read as an accident of the
+implementation. It is a contract instead. A consumer that puts rows back together as they
+arrive holds one row and no more, and only because no part of row `r + 1` is delivered before
+every channel's part of row `r`. A decoder that delivered a channel at a time would still
+satisfy the chunk contract of § Streaming and would make that consumer hold the image.
+
+`pipeline::normal_storage_delivers_chunks_row_major_across_channels` asserts the order on each
+route a `Normal` block takes: read directly, through a codec that streams by rows, and through
+one decoded whole.
+
+### An external location is `External` whatever else the element declares
+
+A block-valued property is checked in one order: the location form, then `byteOrder`, then the
+dimensions its type needs. The first fault decides, and the two reasons only differ at the first
+step: a `url(…)` or `path(…)` location reports `PropertyUnavailable::External` even when the
+same element also carries an unreadable `byteOrder` or `length`. Nothing about such a block can
+be read from any source, and the reason a caller can act on is that it lives outside the file.
+
+### One description per element, memoized on `uid`
+
+Every occurrence of a block-valued `<Property>` reports the same `PropertyBlock`, including the
+two reports of a root property reached both from `<Metadata>` and from an image, which the
+property memo keys apart by scope. The block memo is therefore keyed on the node alone. It is
+gated on the element carrying a `uid` rather than on how the occurrence reached it, because only
+an element with a `uid` can be reached twice, and that keeps the map off the element-heavy
+shapes the other memos' gate protects.
+
+### `BlockBytes` is one pointer
+
+`BlockBytes` holds its dimensions, byte order and bytes behind one `Arc`. Every reported
+`Property` carries a `PropertyValue`, which is as wide as its widest variant, so three inline
+fields would widen every property by 16 bytes whether or not it holds bytes; one pointer keeps
+`PropertyValue` at 24 bytes, which `metadata::property_blocks::a_value_stays_as_narrow_as_its_text`
+pins.
+
+### The dimensions cross-check is checked, not saturating
+
+A vector or matrix block's decoded size must equal its dimensions times its item size. The
+product is computed with checked `u64` arithmetic, and an overflow matches no declared size.
+Saturating arithmetic would make dimensions whose product overflows equal to a declared
+uncompressed size of `u64::MAX`, which is a match where the rule wants a contradiction.
+
+### A property block's stored form is judged as a pixel block's, with one check fewer
+
+A `subblocks` attribute on a block with no `compression` is `Malformed` at the stored-form step,
+the pixel path's rule. The pixel path's other stored-form check, an `item-size` larger than the
+block, is not made for a property block: such a block has no complete item, §10.6.3 stores a
+trailing partial item unaltered, and the unshuffle returns the bytes as stored. A zero-length
+shuffled block is the case that makes the difference visible.
+
+### The fetches keep their own codec state, one per codec
+
+A reader keeps a codec state for its property-block fetches, built on the first fetch that
+decompresses with that codec and reused by every later fetch, through `read_property_block`
+and `read_property_blocks` alike. A fetch is an occurrence: a block reached through many
+`<Reference>` elements is fetched once per occurrence, twenty bytes of input apiece, and the
+total cap charges a one-byte block one byte, so it admits all of them. Built per fetch, the
+state was a per-occurrence allocation sized by a cap, 180 MB for zlib and 42 MB for zstd from
+82 KB of header. The state is not fetched bytes, so the reader still keeps no block, and both
+codecs reset it at the start of every pair, so no fetch's result depends on the one before it.
+
+It is not the pixel path's state. That one lives in the decoder's working set, which a
+streaming read holds mid-stream between chunks, and whose reuse rule decides what a read may
+keep by the block it read last; a fetch in between would reset a decompressor under a read and
+make that rule a function of which properties a caller asked for. And both codecs' states are
+kept, unlike the pixel path's, which releases the other codec's: references alternating
+between a zlib and a zstd block would otherwise build a state at every step. What a reader
+keeps after its fetches is therefore about 43 KB for zlib, nothing for LZ4, and for zstd the
+window the frame declares, which `zstd_window_bytes` caps, with one zstd block beside it. The
+format caps a block at the smaller of the window and 128 KiB (`Block_Maximum_Size`), and the
+decoder holds one beside the window it retains in order to decode it. Neither is charged
+against the total, which counts block buffers.
+
+That bound holds because a fetch pulls a zstd block 16 KiB at a time. `ruzstd`'s decode
+buffer holds whatever one pull asks for beside the window and never shrinks, so a block decoded
+in one pull leaves the decoder a buffer the block's size, which a kept decoder then keeps for
+the reader's lifetime. Measured with a declared 128 KiB window, a fetched 4 MiB block left
+4,465,997 bytes held where a 256 KiB block left 271,694. Pulled in pieces, both leave 271,694:
+the 128 KiB window, one 128 KiB block and the decoder's tables. `tests/property_block_alloc.rs`
+fetches both sizes and asserts that what the reader keeps is the same for each. Only the
+fetches' state pulls in pieces (`Codecs::pieced`). The pixel path's states ask for the whole
+destination in one pull.
+
+### The Base64 decoder works in chunks of 1024 characters
+
+The text decoders read from the header's text in place, skipping white space as they go, and the
+Base64 one hands the engine 1024 characters at a time from a stack array. Every chunk is whole
+quads, so every byte decodes as it would from the whole text. The engine accepts padding only at
+the end of what it is given, so a chunk that is not the last is refused if it holds any: decoded
+whole, the text would have been refused there. The length a text decodes to is counted in bytes
+of the text, so a character outside ASCII counts by its UTF-8 length; such a character is outside
+the alphabet and the decode refuses it in any case.
+
+### The skipped-block cap is judged with the source, at step 5
+
+On a sequential source, an attachment further ahead of the cursor than `skipped_block_bytes`
+allows discarding is `LimitExceeded` at step 5, beside the refusal of one behind the cursor, and
+not when the read moves the cursor at step 7. Both are what this source can reach, decided
+without reading, and both come after everything the file alone decides. Judged at step 7, the
+refusal would come after the total is charged, so a block the source could never deliver would
+spend the total of every fetch after it. The check is the one the sequential source's `seek_to`
+makes before it reads, called without moving the cursor, so the pixel path and the fetch refuse
+the same positions with the same messages.
+
+### `read_property_blocks` shares a description by identity
+
+Within one call, values are fetched once when they carry the same description: the one
+reference-counted description every occurrence of a referenced element shares, compared by
+address. Two elements that describe the same block the same way are two descriptions and two
+fetches, as they are through `read_property_block`. Equality would merge them, and since
+equality ignores which reader reported a description, it would also let another reader's
+description be served from this reader's bytes instead of refused as `InvalidRequest`. The
+order, blocks held in the header and then attachments by ascending position, is a stable sort,
+so held blocks keep list order and attachments at one position keep theirs.
+
+### The corpus tier counts stored forms from the header text
+
+The *Corpus tier* criterion reproduces counts the reader does not report: how many blocks are
+inline or attached, compressed, declaring `byteOrder` or declaring a checksum. Those attributes
+are the fetch's to parse, and no accessor exposes them, so
+`corpus::every_property_block_fetches_and_the_counts_hold` reads them from each header's text
+with a small scanner of its own rather than from the reader's `Debug` output, which is not API.
+The same scan counts each frame's block-valued elements, and the test fails when the reader
+reports a different number, which is what makes "every block-valued property fetches" a claim
+about the file rather than about what the reader chose to report. A `Metadata`-scope property
+belongs to every image, so it is counted and fetched at the first image only. The counts are
+asserted against the property-blocks design's § Problem figures. Its sizes, "6.85 MB" and
+"21 MB", name no unit, so a measurement agrees when it rounds to the figure in decimal megabytes
+or in mebibytes. A failure prints a frame's path, a property's index and an error's class, and
+never an identifier, a value or an error message, which can quote the header.
 
 ## Dependency policy: one reviewed exception
 

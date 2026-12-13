@@ -24,6 +24,9 @@
 //! one `#[test]`, and every fixture is built before the first `reset()`.** Nothing else in
 //! this binary allocates while a measurement is running.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 // No crate-level `forbid(unsafe_code)` here, and only here: `#[global_allocator]` requires an
 // `unsafe impl GlobalAlloc`, and the counting allocator this file links is that one carve-out.
 // It lives in `tests/common/alloc.rs` with its own `#[allow(unsafe_code)]` and its safety

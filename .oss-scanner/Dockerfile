@@ -29,7 +29,7 @@ RUN cargo fetch --locked \
 # examples included; `tests/checksum_feature_off.rs` only runs with the checksum feature off. A
 # step that fails here fails the image.
 RUN cargo test --locked --all-features --all-targets --no-run \
-    && cargo test --locked --no-default-features --features fits,xisf --no-run
+    && cargo test --locked --no-default-features --features read,write,fits,xisf --no-run
 
 # The fuzz targets, with AddressSanitizer. A nightly that cannot build them must not fail the
 # image: their dependencies are fetched above either way, and `tests/fuzz_replay.rs` replays the
@@ -40,8 +40,8 @@ RUN cargo +nightly fuzz build || echo "WARNING: the fuzz targets did not build"
 # abort it.
 RUN (timeout 1200 cargo test --locked --all-features \
         || echo "WARNING: cargo test --all-features reported failures") \
-    && (timeout 1200 cargo test --locked --no-default-features --features fits,xisf \
-        || echo "WARNING: cargo test --features fits,xisf reported failures")
+    && (timeout 1200 cargo test --locked --no-default-features --features read,write,fits,xisf \
+        || echo "WARNING: cargo test --features read,write,fits,xisf reported failures")
 
 # Everything is fetched. From here on cargo must not wait for a registry it cannot reach.
 ENV CARGO_NET_OFFLINE=true

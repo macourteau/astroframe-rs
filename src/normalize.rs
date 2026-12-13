@@ -42,7 +42,10 @@
 ///
 /// Sealed: the set is exactly what FITS and XISF can hold, which is what makes a complex
 /// sample format unrepresentable in this crate's output rather than merely unimplemented.
-pub trait Sample: Copy + sealed::Sealed {
+///
+/// The `'static` bound costs no implementor anything, each being a primitive, and is what lets
+/// a sample type be named where a value has to outlive every borrow.
+pub trait Sample: Copy + sealed::Sealed + 'static {
     /// Widen to `f64` for step 1.
     ///
     /// For `U64` and `I64` this is lossy above 2^53, which is inherent to doing the
@@ -52,23 +55,37 @@ pub trait Sample: Copy + sealed::Sealed {
 
 pub(crate) mod sealed {
     pub trait Sealed: Sized {
+        /// The [`SampleFormat`](crate::SampleFormat) whose native type this is.
+        const FORMAT: crate::samples::SampleFormat;
+
         /// The borrowed run of this width a [`SampleSlice`](crate::SampleSlice) holds, or
         /// `None` when it holds another. Backs
         /// [`SampleSlice::try_as`](crate::SampleSlice::try_as), and lives on the sealed trait
         /// so the projection cannot be implemented for a type the formats cannot store.
         fn from_slice(slice: crate::samples::SampleSlice<'_>) -> Option<&[Self]>;
+
+        /// The [`SampleSlice`](crate::SampleSlice) that borrows `run`: the projection
+        /// [`from_slice`](Sealed::from_slice) inverts.
+        fn to_slice(run: &[Self]) -> crate::samples::SampleSlice<'_>;
     }
 }
 
 macro_rules! impl_sample {
     ($($t:ty => $variant:ident),* $(,)?) => {$(
         impl sealed::Sealed for $t {
+            const FORMAT: crate::samples::SampleFormat = crate::samples::SampleFormat::$variant;
+
             #[inline]
             fn from_slice(slice: crate::samples::SampleSlice<'_>) -> Option<&[Self]> {
                 match slice {
                     crate::samples::SampleSlice::$variant(s) => Some(s),
                     _ => None,
                 }
+            }
+
+            #[inline]
+            fn to_slice(run: &[Self]) -> crate::samples::SampleSlice<'_> {
+                crate::samples::SampleSlice::$variant(run)
             }
         }
         impl Sample for $t {
@@ -223,7 +240,7 @@ impl Normalizer {
 
     /// The range in force.
     ///
-    /// A tier-3 caller holding the primitive [`Reader::normalizer`](crate::Reader::normalizer)
+    /// A tier-3 caller holding the primitive `Reader::normalizer`
     /// built for it reads the endpoints back here rather than re-deriving them from
     /// [`Header::bounds`](crate::Header::bounds) — which is the point, since the reader folds
     /// `set_bounds` in and the header a caller happens to be holding may predate that.
@@ -273,15 +290,7 @@ impl Normalizer {
     #[inline]
     pub fn normalize<T: Sample>(&self, raw: T) -> f32 {
         // step 1 — physical value, in f64.
-        //
-        // The two spellings differ on no observable output; the unscaled path is a genuine
-        // identity and writing it as `1.0 * x + 0.0` would invite someone to "simplify" the
-        // scaled path to match. No `mul_add`, and no fused helper of any kind: the contract
-        // needs the multiply and the add rounded separately.
-        let physical: f64 = match self.scaling {
-            Some(Scaling::Fits { bscale, bzero }) => bscale * raw.widen() + bzero,
-            None => raw.widen(),
-        };
+        let physical: f64 = physical(self.scaling, raw);
 
         // step 2 — shift to the range low, narrowing to f32 exactly here. An f32
         // subtraction differs from the f64-then-narrow one by a ULP for a float source
@@ -320,6 +329,24 @@ impl Normalizer {
     }
 }
 
+/// Step 1: the physical value of one native sample, in `f64`.
+///
+/// Its own function because it is the one definition of a sample's physical value in this
+/// crate: [`Normalizer::normalize`] calls it, and so does anything else that needs the value
+/// before the range map. A second copy of this arithmetic is the drift
+/// `docs/intentional-patterns.md` exists to prevent.
+#[inline]
+pub(crate) fn physical<T: Sample>(scaling: Option<Scaling>, raw: T) -> f64 {
+    // The two spellings differ on no observable output; the unscaled path is a genuine
+    // identity and writing it as `1.0 * x + 0.0` would invite someone to "simplify" the
+    // scaled path to match. No `mul_add`, and no fused helper of any kind: the contract
+    // needs the multiply and the add rounded separately.
+    match scaling {
+        Some(Scaling::Fits { bscale, bzero }) => bscale * raw.widen() + bzero,
+        None => raw.widen(),
+    }
+}
+
 /// Step 3's tail: a saturating clamp on ordered values, then zero normalization.
 ///
 /// Deliberately not a `min`/`max` pair — that folds NaN to a bound, which is the outcome
@@ -345,4 +372,71 @@ fn saturate(product: f32) -> f32 {
     // sign bit would trip the `to_bits()` comparisons the tests depend on. Preserve the
     // sign internally, normalize it at the boundary.
     if clamped == 0.0f32 { 0.0f32 } else { clamped }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sealed::Sealed;
+    use super::*;
+    use crate::samples::{SampleFormat, SampleSlice};
+
+    /// Step 1 is one function, and `Normalizer::normalize` is that function followed by steps
+    /// 2 and 3. Asserted on bits, over values where the scaled multiply and add each round.
+    #[test]
+    fn step_one_is_the_function_normalize_calls() {
+        let scaling = Some(Scaling::Fits {
+            bscale: 0.1,
+            bzero: 32768.3,
+        });
+        let range = SampleRange::new(-7.25, 70000.5).expect("a valid range");
+        let scaled = Normalizer::new(scaling, range);
+        let plain = Normalizer::new(None, range);
+        for raw in [i16::MIN, -12345, -1, 0, 1, 3, 12345, i16::MAX] {
+            let value = physical(scaling, raw);
+            assert_eq!(value.to_bits(), (0.1 * f64::from(raw) + 32768.3).to_bits());
+            let after = saturate(((value - range.lo()) as f32) * range.reciprocal());
+            assert_eq!(scaled.normalize(raw).to_bits(), after.to_bits());
+
+            let value = physical(None, raw);
+            assert_eq!(value.to_bits(), f64::from(raw).to_bits());
+            let after = saturate(((value - range.lo()) as f32) * range.reciprocal());
+            assert_eq!(plain.normalize(raw).to_bits(), after.to_bits());
+        }
+    }
+
+    /// What the sealed half of `Sample` says about one implementor: its format constant, and
+    /// that the two projections are inverses.
+    fn check<T: Sample + PartialEq + std::fmt::Debug>(run: &[T], format: SampleFormat) {
+        assert_eq!(T::FORMAT, format);
+        let slice = T::to_slice(run);
+        assert_eq!(slice.format(), format);
+        assert_eq!(T::from_slice(slice), Some(run));
+    }
+
+    #[test]
+    fn the_sealed_half_names_each_format_and_projects_back_to_a_slice() {
+        check::<u8>(&[0, 255], SampleFormat::U8);
+        check::<u16>(&[0, 65535], SampleFormat::U16);
+        check::<u32>(&[0, u32::MAX], SampleFormat::U32);
+        check::<u64>(&[0, u64::MAX], SampleFormat::U64);
+        check::<i16>(&[i16::MIN, i16::MAX], SampleFormat::I16);
+        check::<i32>(&[i32::MIN, i32::MAX], SampleFormat::I32);
+        check::<i64>(&[i64::MIN, i64::MAX], SampleFormat::I64);
+        check::<f32>(&[-1.5, 2.5], SampleFormat::F32);
+        check::<f64>(&[-1.5, 2.5], SampleFormat::F64);
+        // A projection that built the wrong variant would still round-trip through its own
+        // inverse, so one variant is named outright.
+        assert!(matches!(u16::to_slice(&[7]), SampleSlice::U16(&[7])));
+    }
+
+    /// `Sample` implies `'static`: a function generic over `Sample` alone can require it.
+    #[test]
+    fn every_sample_type_is_static() {
+        fn needs_static<T: 'static>() {}
+        fn through_sample<T: Sample>() {
+            needs_static::<T>();
+        }
+        through_sample::<u8>();
+        through_sample::<f64>();
+    }
 }

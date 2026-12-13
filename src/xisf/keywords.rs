@@ -9,8 +9,9 @@
 use std::borrow::Cow;
 
 use crate::error::{Error, Result};
+use crate::keyword_text::{hierarch, is_commentary_name, quoted_content, unquote, unquoted_shape};
 use crate::limits::Limits;
-use crate::metadata::{Keyword, KeywordOrigin, ValueKind, collapse_whitespace};
+use crate::metadata::{Keyword, KeywordOrigin, ValueKind};
 use crate::xisf::cache::{Cache, memoized};
 use crate::xisf::xml::Doc;
 
@@ -321,6 +322,22 @@ pub(super) fn fold_records<'a>(
         // Looked up **before** the unquoting below, which is the allocation being avoided: it
         // copies the value text, and copying it 49 000 times is the gigabyte.
         let keyword = memoized(&mut cache.keywords, record.node, referenced, || {
+            // A `COMMENT` or `HISTORY` element, or one with an empty name, that carries an
+            // empty value is commentary, with `comment` as its text: what FITS 4.0 §4.4.2.4
+            // makes of a record under those names, so the keyword is the same keyword read
+            // from either container. "Empty" is one test: the attribute is absent, empty, or
+            // ASCII blanks only, the blank being the space FITS pads a field with and no other
+            // white space. `value="''"` is the null string, which is a value, and stays a
+            // valued keyword here as under every other name.
+            if is_commentary_name(record.name) && record.value.bytes().all(|b| b == b' ') {
+                return Keyword::new(
+                    record.name,
+                    "",
+                    Some(record.comment),
+                    record.origin,
+                    ValueKind::Commentary,
+                );
+            }
             let (name, value_text) = hierarch(record.name, record.value);
             // XISF stores FITS keywords with their FITS quoting intact — the specification's
             // own example is `value="'2012-03-15T02:55:15'"` — so the unquoting rule applies
@@ -359,101 +376,6 @@ pub(super) fn fold_records<'a>(
         close_chain(&mut out, &closed, raw, cache);
     }
     Ok(out)
-}
-
-/// The multi-word name a `HIERARCH` record carries, in either of the two spellings an XISF
-/// writer can reach for.
-///
-/// `HIERARCH` appears nowhere in FITS 4.0; it is an ESO convention that carries the name in the
-/// card body, so a writer serializing one into §11.6.1's three attributes may put the whole
-/// name in `name` or the whole card body in `value`. Both resolve to the full multi-word name,
-/// never the bare `HIERARCH`.
-///
-/// The name is a [`Cow`] because the ordinary record — every record that is not a `HIERARCH`
-/// one — carries its name already collapsed, so the two `HIERARCH` spellings are the only ones
-/// that build anything. § Fuzzing's bound counts every allocation and not the peak, so a copy
-/// that dies inside [`fold_records`]'s `Keyword::new` call costs exactly what a kept one does.
-fn hierarch<'a>(name: &'a str, value: &'a str) -> (Cow<'a, str>, &'a str) {
-    if let Some(rest) = name.strip_prefix("HIERARCH")
-        && rest.starts_with(|c: char| c.is_ascii_whitespace())
-    {
-        let collapsed = collapse_whitespace(rest);
-        if !collapsed.is_empty() {
-            return (Cow::Owned(collapsed), value);
-        }
-    }
-    if name == "HIERARCH"
-        && let Some((multi_word, rest)) = value.split_once('=')
-        // A quote before the value indicator makes this a value rather than a name:
-        // `HIERARCH = 'x=y'` names nothing and is an ordinary keyword called `HIERARCH`.
-        && !multi_word.contains('\'')
-    {
-        let collapsed = collapse_whitespace(multi_word);
-        if !collapsed.is_empty() {
-            return (Cow::Owned(collapsed), rest);
-        }
-    }
-    (Cow::Borrowed(name), value)
-}
-
-/// A FITS character-string value's content (§4.2.1) **as the source spells it**: the text
-/// between the opening quote and the closing one, doubled quotes still doubled and trailing
-/// blanks still there. `None` if the text does not open with a quote or never closes one.
-///
-/// Split out of [`unquote`] because the fold has to decide whether a `CONTINUE` record
-/// continues the chain before it decides whether the chain is worth assembling at all, and
-/// that decision reads the tail rather than the text. Scanning is free; the copy is the cost,
-/// and this is the half that does not copy.
-fn quoted_content(text: &str) -> Option<&str> {
-    let body = text.trim_ascii_start().strip_prefix('\'')?;
-    let mut from = 0;
-    loop {
-        let quote = from + body[from..].find('\'')?;
-        // A doubled quote is one literal quote rather than the end of the value.
-        match body[quote + 1..].starts_with('\'') {
-            true => from = quote + 2,
-            false => return Some(&body[..quote]),
-        }
-    }
-}
-
-/// What [`unquote`] would return, measured rather than built: its length in bytes and its
-/// trailing run of `&`.
-///
-/// Both read off the source text directly. Collapsing `''` to `'` shortens the content by one
-/// byte a pair and introduces neither a blank nor an `&`, so it moves the length by the pair
-/// count and cannot move either trim boundary.
-fn unquoted_shape(content: &str) -> (usize, usize) {
-    // Trailing blanks are not significant; leading blanks are.
-    let trimmed = content.trim_ascii_end();
-    let len = trimmed.len() - trimmed.matches("''").count();
-    (len, trimmed.len() - trimmed.trim_end_matches('&').len())
-}
-
-/// Unquote a FITS character-string value (§4.2.1). `None` if the text does not open with a
-/// quote or never closes one.
-///
-/// A doubled quote is the only thing that makes the content differ from the span the source
-/// already holds, and the overwhelming majority of values carry none — so the return is a
-/// [`Cow`] that borrows the arena on that path and builds only when a pair is actually found.
-fn unquote(text: &str) -> Option<Cow<'_, str>> {
-    let trimmed = quoted_content(text)?.trim_ascii_end();
-    let Some(first) = trimmed.find("''") else {
-        return Some(Cow::Borrowed(trimmed));
-    };
-    let mut rest = trimmed;
-    let mut pair = first;
-    let mut content = String::with_capacity(trimmed.len());
-    loop {
-        content.push_str(&rest[..pair + 1]);
-        rest = &rest[pair + 2..];
-        match rest.find("''") {
-            Some(next) => pair = next,
-            None => break,
-        }
-    }
-    content.push_str(rest);
-    Some(Cow::Owned(content))
 }
 
 /// Rejoin a record's value and comment the way a card body writes them.

@@ -1,13 +1,17 @@
 //! The three-tier API. The user-facing prose lives on [`Reader`] itself, which is where a
 //! caller meets it.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::header::{Bounds, BoundsUnavailable, Format, Header};
+use crate::header::{Bounds, BoundsUnavailable, DeclineReason, Format, Geometry, Header};
 use crate::image::Image;
 use crate::limits::{Limits, narrow};
+use crate::metadata::{BlockBytes, Property, PropertyBlock, PropertyValue};
 use crate::normalize::{Normalizer, SampleRange};
 use crate::options::DecodeOptions;
 use crate::samples::{SampleSlice, Samples};
@@ -147,6 +151,41 @@ pub(crate) struct ChunkMeta {
     pub(crate) start: usize,
     /// How many samples.
     pub(crate) len: usize,
+}
+
+// Two helpers on shared types that only the reading direction calls, defined with their
+// callers so that a build without `read` carries no dead code for them.
+impl DeclineReason {
+    pub(crate) fn to_error(&self) -> Error {
+        Error::from(self)
+    }
+}
+
+impl Geometry {
+    /// The file's total sample count, saturating at `u64::MAX`.
+    ///
+    /// **`u64` is not wide enough for the product, and saturating is the point.** Three `u32`
+    /// axes reach `2⁹⁶`; a header declaring `4294967295` three times is about 400 bytes of
+    /// XISF, so the hostile case is cheap to write. Multiplying plainly panics wherever
+    /// overflow checks are on — every debug and test build, and `cargo-fuzz`, which § Fuzzing
+    /// makes a release blocker — and wraps everywhere else, which is worse: a product
+    /// congruent to something small modulo `2⁶⁴` passes the total-samples cap that exists to
+    /// reject exactly this declaration.
+    ///
+    /// Saturating does not by itself bound the answer: `Limits::total_samples` is a public
+    /// `u64`, and this repo's own tests set it to exactly `u64::MAX`, so the cap comparison
+    /// can pass at that setting. What actually stops a saturated `u64::MAX` total from
+    /// reaching an unchecked product downstream is the byte-extent gate right after the cap
+    /// in `check_total_samples` (`total.checked_mul(width)`). Both run in the **pixel**
+    /// phase, not the header phase — § Errors → Validation order names the total-samples
+    /// check as one of the two checks deliberately outside the header-phase order — which is
+    /// why it is `current_header_for_pixels` and `advance_chunk` that call it, not any
+    /// header-phase parser.
+    pub(crate) fn total_samples(&self) -> u64 {
+        u64::from(self.width)
+            .saturating_mul(u64::from(self.height))
+            .saturating_mul(u64::from(self.channels))
+    }
 }
 
 /// What the reader was configured to produce, handed to a format decoder when the pixel
@@ -761,6 +800,171 @@ impl<S: Source> Reader<S> {
             return Err(Error::invalid_request(format!(
                 "{what}: the pixel phase has begun; configuration is fixed from that point"
             )));
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------- property blocks
+
+    /// The bytes of a block-valued property this reader reported.
+    ///
+    /// `block` is the [`PropertyBlock`] a [`PropertyValue::Block`](crate::PropertyValue::Block)
+    /// of one of this reader's headers carries. The bytes returned are the uncompressed block of
+    /// XISF §10.4, byte for byte: the stored bytes, verified against the block's checksum,
+    /// decompressed and unshuffled as the file declares. Nothing is swapped, whatever
+    /// [`PropertyBlock::byte_order`] says, no number is decoded, and a `String` block is
+    /// returned as stored, valid UTF-8 or not. The one thing checked about the bytes is that a
+    /// vector or matrix is as long as its dimensions say.
+    ///
+    /// Legal whenever the reader can be borrowed, before or after the current image's pixels
+    /// are read, and for a description from any image of this reader, a root `Metadata`
+    /// property's included, across [`Reader::next_image`]. It changes nothing about when
+    /// [`Reader::set_bounds`] and [`Reader::select_channel`] are legal. Each call reads the block
+    /// again: the reader keeps none of the bytes, and the [`BlockBytes`] returned are the
+    /// caller's, usable after the reader is dropped.
+    ///
+    /// A block held in the header (an `inline` or `embedded` location) is available from any
+    /// source at any time. An attached block is read from the source, at
+    /// [`PropertyBlock::position`], through the cursor the pixel blocks use. A seekable source
+    /// reaches it at any time, in any order and repeatedly. A sequential source reaches one
+    /// ahead of its cursor by reading and discarding up to it, under
+    /// [`Limits::skipped_block_bytes`], and refuses one behind it: so on a pipe, fetch
+    /// attachments in ascending `position()`, and read the pixels before the attachments that
+    /// follow them. The header reports the block as
+    /// [`PropertyValue::Block`](crate::PropertyValue::Block) either way, since it does not
+    /// depend on the cursor. A fetch refused before its read leaves the cursor where it was.
+    ///
+    /// Each fetch is bounded by [`Limits::property_block_bytes`] and charged against
+    /// [`Limits::property_blocks_total_bytes`] once it is admitted, whether or not it then
+    /// succeeds.
+    ///
+    /// A failed fetch concerns this one property: the reader, the header, the pixels and every
+    /// other block stay readable.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidRequest`] when `block` was reported by another reader, even one over
+    ///   the same bytes.
+    /// - [`Error::Malformed`] when a `compression`, `subblocks` or `checksum` attribute does not
+    ///   parse, when the block's text is not Base64 or Base16, when an attachment starts inside
+    ///   the header region or runs past the end of a source of known length, when the source
+    ///   ends inside the block, when the subblock sums disagree with the block's sizes, when a
+    ///   vector or matrix decodes to a length other than its dimensions times its item size,
+    ///   and when decompression does not end at exactly the declared size.
+    /// - [`Error::Unsupported`] for an unknown codec or checksum algorithm, for a block that
+    ///   declares a checksum in a build without the `checksum` feature, and for an attachment
+    ///   behind a sequential source's cursor.
+    /// - [`Error::ChecksumMismatch`] when the digest of the stored bytes differs from the
+    ///   declared one. No byte of such a block is returned, and a compressed one is never
+    ///   decompressed.
+    /// - [`Error::LimitExceeded`] when the block's stored or decoded size is over
+    ///   [`Limits::property_block_bytes`], when admitting it would take this reader past
+    ///   [`Limits::property_blocks_total_bytes`], or when its `subblocks` list or a zstd frame
+    ///   trips [`Limits::subblock_count`] or [`Limits::zstd_window_bytes`], and when reaching
+    ///   an attachment on a sequential source would discard more than
+    ///   [`Limits::skipped_block_bytes`].
+    /// - [`Error::Io`] when the source fails.
+    ///
+    /// The checks run in a fixed order, so a block with two faults reports the first: the
+    /// request, the stored-form attributes, the sizes, the per-block cap, the source, the total,
+    /// then the bytes themselves. Everything the file alone decides comes before the source, so
+    /// one file fails the same way through either kind of source until that step.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn f(reader: &mut astroframe::Reader<impl astroframe::Source>) -> astroframe::Result<()> {
+    /// while reader.next_image()? {
+    ///     let header = reader.current_header()?;
+    ///     for property in header.properties() {
+    ///         if let Some(block) = property.value().as_block() {
+    ///             let bytes = reader.read_property_block(block)?;
+    ///             println!("{}: {} bytes", property.id(), bytes.as_slice().len());
+    ///         }
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn read_property_block(&mut self, block: &PropertyBlock) -> Result<BlockBytes> {
+        let src = &mut self.source;
+        let options = &self.options;
+        dispatch!(&mut self.inner, d => d.read_property_block(block, src, options), Result<BlockBytes>)
+    }
+
+    /// Fetch every block-valued property of a list in one call.
+    ///
+    /// `properties` is a list the caller owns, such as a copy of a header's properties. Each
+    /// [`PropertyValue::Block`] value in it is replaced by the [`PropertyValue::Bytes`] that
+    /// [`Reader::read_property_block`] returns for its description. A `Text`, `Bytes` or
+    /// `Unavailable` value is left as it is, and so are the identifier, type, format, comment
+    /// and scope of every property.
+    ///
+    /// The call is that fetch repeated and has no rule of its own: each fetch is validated,
+    /// capped, charged and read as a `read_property_block` call is. What it adds is the order
+    /// and the sharing:
+    ///
+    /// - The blocks held in the header are fetched first, in list order, then the attachments
+    ///   in ascending [`PropertyBlock::position`], whatever their order in the list. A
+    ///   sequential source can therefore serve a list whose attachments are out of order.
+    /// - Values that share one description, as the occurrences of one element reached through
+    ///   many `Reference` elements do, are fetched once and share the result: one read and one
+    ///   charge against [`Limits::property_blocks_total_bytes`]. That holds within one call. A
+    ///   description two lists share is fetched by each call whose list holds it, and on a
+    ///   sequential source the second fetch of an attachment lies behind the cursor.
+    ///
+    /// # Errors
+    ///
+    /// The first fetch that fails ends the call with its error, which is the one
+    /// [`Reader::read_property_block`] returns for that description, [`Error::InvalidRequest`]
+    /// for a description from another reader included. The values replaced before it stay
+    /// `Bytes` and the others stay `Block`, so a caller who wants to go on past a failed block
+    /// calls `read_property_block` for each of the rest.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn f(reader: &mut astroframe::Reader<impl astroframe::Source>) -> astroframe::Result<()> {
+    /// use astroframe::PropertyValue;
+    ///
+    /// if reader.next_image()? {
+    ///     let header = reader.current_header()?;
+    ///     let mut properties: Vec<_> = header.properties().iter().cloned().collect();
+    ///     reader.read_property_blocks(&mut properties)?;
+    ///     for property in &properties {
+    ///         if let PropertyValue::Bytes(bytes) = property.value() {
+    ///             println!("{}: {} bytes", property.id(), bytes.as_slice().len());
+    ///         }
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn read_property_blocks(&mut self, properties: &mut [Property]) -> Result<()> {
+        // One fetch per distinct description, with the list positions of every value sharing
+        // it. A description is one `Arc` however many occurrences carry it, so its address is
+        // its identity; equality would merge two elements that merely describe alike, and
+        // another reader's description with them.
+        let mut fetches: Vec<(PropertyBlock, Vec<usize>)> = Vec::new();
+        let mut seen: HashMap<*const _, usize> = HashMap::new();
+        for (i, property) in properties.iter().enumerate() {
+            let PropertyValue::Block(block) = &property.value else {
+                continue;
+            };
+            match seen.entry(Arc::as_ptr(&block.description)) {
+                Entry::Occupied(fetch) => fetches[*fetch.get()].1.push(i),
+                Entry::Vacant(slot) => {
+                    slot.insert(fetches.len());
+                    fetches.push((block.clone(), vec![i]));
+                }
+            }
+        }
+        // The order a forward-only source needs: `None`, a block held in the header, sorts
+        // before every position, and the sort is stable, so held blocks keep list order.
+        fetches.sort_by_key(|(block, _)| block.position());
+        for (block, sharing) in fetches {
+            let bytes = self.read_property_block(&block)?;
+            for i in sharing {
+                properties[i].value = PropertyValue::Bytes(bytes.clone());
+            }
         }
         Ok(())
     }

@@ -40,87 +40,24 @@
 //! **The decoded bits are part of the public API.** A release that changes one ULP of output
 //! for an input it previously decoded is a breaking change.
 //!
-//! # Three tiers
+//! # Features
 //!
-//! ```no_run
-//! use astroframe::Reader;
+//! `fits` and `xisf` say which formats are compiled, `read` and `write` which directions, and
+//! `checksum` adds XISF block verification. All five are on by default. A direction gates its
+//! public items: the reading API described below exists under `read`. A format gates none, and
+//! a file in a format this build lacks is refused with [`Error::Unsupported`] when it is met.
+//! With no direction a build is the shared types and the normalization primitive.
 //!
-//! # fn main() -> astroframe::Result<()> {
-//! let mut reader = Reader::open("frame.fits")?;
-//! while reader.next_image()? {
-//!     let header = reader.current_header()?;
-//!     if header.decline_reason().is_some() {
-//!         continue; // a position this version will not decode
-//!     }
-//!     let image = reader.read_image()?;
-//!     println!("{}x{}", image.width(), image.height());
-//! }
-//! # Ok(()) }
-//! ```
-//!
-//! Tier 1 is the header alone — constructing a `Reader` reads no pixel byte. Tier 2 decodes a
-//! whole image into a destination. Tier 3 is chunked delivery, and tier 2 is implemented on
-//! top of it, which makes "streamed and whole-buffer decode produce bit-identical buffers"
-//! true by construction rather than by two code paths agreeing — and a tier-3 caller reaches
-//! the same guarantee by handing [`Reader::normalizer`] to [`Chunk::normalize_into`].
-//!
-//! # Streaming is real, and the API says how real before you decode
-//!
-//! [`Header::granularity`] reports **how much of the input the decoder must hold before it
-//! can produce any sample** — not how large a chunk you receive, and not where in the
-//! destination those samples land. Conflating any of the three is the easy mistake.
-//!
-//! | Source | Granularity | Peak memory above the destination buffer |
-//! | --- | --- | --- |
-//! | FITS, any `BITPIX` | `Rows` | one I/O buffer (kilobytes) |
-//! | XISF, uncompressed, no checksum | `Rows` | one I/O buffer |
-//! | XISF, `zlib` or `zstd`, no shuffling, no checksum | `Rows` | I/O buffer + the codec's window |
-//! | XISF, `lz4`/`lz4hc` **+ `subblocks`**, no shuffling, no checksum | `Block` | one subblock, compressed and decompressed |
-//! | XISF, `zlib`/`zstd` **+ `subblocks`** holding a subblock of equal lengths, read under [`EqualLengthSubblocks::TryDecompress`] | `Block` | one subblock, compressed and decompressed |
-//! | XISF, `zlib` **+ `subblocks`**, no shuffling, no checksum | `Rows` | zlib's floor is already `Rows`; `subblocks` cannot lower it |
-//! | XISF, `subblocks` **+ shuffling** | `WholeImage` | the shuffle spans the whole pre-split block |
-//! | XISF, `subblocks` **+ checksum** | `WholeImage` | the digest covers the whole stored block |
-//! | XISF, `embedded` | `WholeImage` | the pixels were materialized during the header parse |
-//! | XISF, one `lz4`/`lz4hc` or checksummed block covering the image | `WholeImage` | the stored block plus its decompressed form |
-//!
-//! Each property of a block imposes a **floor**, and the granularity is the **worst** of
-//! them, not the first one found. A `Block` floor is promoted to `WholeImage` unless the
-//! block is split into subblocks; a `Rows` floor is never promoted. An uncompressed subblock —
-//! XISF Revision 2's name for a pair whose two lengths are equal — is read straight from the
-//! source and imposes no floor of its own.
-//!
-//! What that is worth, honestly: tier 1 is the big win and applies to every format and codec
-//! — a metadata sweep over a night's frames stops being a decode at all. FITS tier 2 is worth
-//! roughly half of peak. Real integrated masters are uncompressed and unchecksummed, so XISF
-//! streams by rows exactly as FITS does. For a compressed single-block frame streaming wins
-//! nothing, and the API says so before you decode.
-//!
-//! # Hardening
-//!
-//! Malformed input produces an `Err`, never a panic, a hang, or unbounded allocation. Every
-//! size the header declares is a cross-check rather than an allocation size, and [`Limits`]
-//! bounds the geometry that is not. The crate sets `#![forbid(unsafe_code)]`.
-//!
-//! A reader takes its caps inside [`DecodeOptions`], whose finishers stand in for the
-//! [`Reader`] constructors:
-//!
-//! ```no_run
-//! use astroframe::{DecodeOptions, Limits};
-//!
-//! # fn main() -> astroframe::Result<()> {
-//! let untrusted = Limits::default().with_total_samples(64 << 20);
-//! let mut reader = DecodeOptions::from(untrusted).open("upload.fits")?;
-//! # let _ = reader.next_image()?;
-//! # Ok(()) }
-//! ```
-
+// The reading chapter: it links to the reading API, which exists under `read` alone, and
+// rustdoc fails on a link to an item that is not compiled.
+#![cfg_attr(feature = "read", doc = include_str!("reading.md"))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
 // The README's example is compiled and run as a doctest, so a snippet that drifts from the API
 // fails the build rather than misleading a reader. `cfg(doctest)` is what keeps the README out
 // of the rendered crate documentation, which covers the same ground in its own words.
-#![cfg_attr(doctest, doc = include_str!("../README.md"))]
+#![cfg_attr(all(doctest, feature = "read"), doc = include_str!("../README.md"))]
 
 // Every public item has exactly one stable path: the modules are private and the root
 // re-exports them. Publishing both `astroframe::Error` and `astroframe::error::Error` would
@@ -129,34 +66,109 @@
 // maintainer-facing; the part a caller needs lives on the types, where it is met.
 pub(crate) mod error;
 pub(crate) mod header;
-pub(crate) mod image;
 pub(crate) mod limits;
 pub(crate) mod metadata;
 pub(crate) mod normalize;
-pub(crate) mod options;
-pub(crate) mod reader;
+// `macro_use`, so the XISF decoder's `impl Samples` block reaches `samples_dispatch!`.
+#[macro_use]
 pub(crate) mod samples;
+
+// The reading direction. A disabled direction removes its types: a `Reader` that can never be
+// built is dead surface.
+#[cfg(feature = "read")]
+pub(crate) mod image;
+#[cfg(feature = "read")]
+pub(crate) mod options;
+#[cfg(feature = "read")]
+pub(crate) mod reader;
+#[cfg(feature = "read")]
 pub(crate) mod source;
 
-#[cfg(feature = "fits")]
+// The three gates below are the only ones in the crate that name more than one feature. A
+// format module holds a format's code for whichever directions are compiled, so it needs its
+// format and a direction, and inside it every gate names one feature.
+#[cfg(all(feature = "fits", any(feature = "read", feature = "write")))]
 pub(crate) mod fits;
-#[cfg(feature = "xisf")]
+// With `read` off nothing calls the shared spelling and scalar code this module still
+// compiles, and the dead-code lint is on wherever the decoder is.
+#[cfg(all(feature = "xisf", any(feature = "read", feature = "write")))]
+#[cfg_attr(not(feature = "read"), allow(dead_code))]
 pub(crate) mod xisf;
+// Keyword text is format-independent, and `write` needs it with no format compiled. The
+// dead-code lint is on for it in a build that has the reader and both formats, which is where
+// every item in it has a caller: the FITS decoder alone calls the value lexers, and the XISF
+// decoder alone the text-level `HIERARCH` fold and unquoting.
+#[cfg(any(
+    feature = "write",
+    all(feature = "read", any(feature = "fits", feature = "xisf"))
+))]
+#[cfg_attr(
+    not(all(feature = "read", feature = "fits", feature = "xisf")),
+    allow(dead_code)
+)]
+pub(crate) mod keyword_text;
+
+/// The `read` gate, graded. A disabled direction removes its types, so with `read` off none of
+/// these lines compiles. Each item has its own block: a block fails as a whole, and one item
+/// left ungated would otherwise hide behind another.
+///
+/// ```compile_fail
+/// use astroframe::Reader;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Chunk;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Chunks;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::DecodeOptions;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::EqualLengthSubblocks;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Source;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Sequential;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Seekable;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Image;
+/// ```
+#[cfg(all(doctest, not(feature = "read")))]
+struct ReadGate;
 
 pub use error::{Error, Result};
 pub use header::{
     Bounds, BoundsUnavailable, ColorSpace, DeclineClass, DeclineReason, Format, Geometry,
     Granularity, Header, ImageType, Orientation, PixelStorage, RowOrder,
 };
+#[cfg(feature = "read")]
 pub use image::Image;
 pub use limits::Limits;
 pub use metadata::{
-    Cfa, DisplayChannels, DisplayFunction, Keyword, KeywordIter, KeywordOrigin, Keywords,
-    Properties, Property, PropertyIter, PropertyScope, PropertyType, PropertyValue, Resolution,
-    ResolutionUnit, ValueKind,
+    BlockBytes, BlockDimensions, ByteOrder, Cfa, DisplayChannels, DisplayFunction, Keyword,
+    KeywordIter, KeywordOrigin, Keywords, Properties, Property, PropertyBlock, PropertyIter,
+    PropertyScope, PropertyType, PropertyUnavailable, PropertyValue, Resolution, ResolutionUnit,
+    ValueKind,
 };
 pub use normalize::{Normalizer, Sample, SampleRange, Scaling};
+#[cfg(feature = "read")]
 pub use options::{DecodeOptions, EqualLengthSubblocks};
+#[cfg(feature = "read")]
 pub use reader::{Chunk, Chunks, Reader};
 pub use samples::{F64Iter, SampleFormat, SampleSlice, Samples};
+#[cfg(feature = "read")]
 pub use source::{Seekable, Sequential, Source};

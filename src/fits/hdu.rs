@@ -8,11 +8,12 @@
 
 use std::sync::Arc;
 
-use crate::fits::cards::{BLOCK, lex_integer, lex_logical, lex_number};
+use crate::fits::cards::BLOCK;
 use crate::header::{
     Bounds, BoundsUnavailable, DeclineClass, DeclineReason, Format, Geometry, Granularity, Header,
     PixelStorage, RowOrder,
 };
+use crate::keyword_text::{lex_integer, lex_logical, lex_number};
 use crate::metadata::{Keyword, KeywordSet, PropertySet, ValueKind};
 use crate::normalize::{SampleRange, Scaling};
 use crate::samples::SampleFormat;

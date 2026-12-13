@@ -68,15 +68,26 @@ is reported and never substituted), `fits_decisions::roworder_spellings_normaliz
 ## I4 — No allocation from an *unvalidated* declared size
 
 > Every pixel buffer is sized from validated geometry, and declared sizes are cross-checks
-> only. The one buffer that grows toward a declared length — the XML header — grows
-> incrementally under a cap, never pre-sized.
+> only. A property block's buffers are sized from sizes cross-checked against its declared
+> dimensions and capped. The one buffer that grows toward a declared length — the XML header —
+> grows incrementally under a cap, never pre-sized.
+
+Four of the rows below are criteria of
+[the property-blocks design](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-12-12-astroframe-property-blocks.md)
+that I4 owns: *Every fetch error has its class, in the stated order*, *Both caps trip, in both
+directions*, *Header-only decode reads no property block*, and its *Fuzzing*, which is the
+`xisf_property_blocks` lane of the row of that name. I5 owns its *Header allocation keeps its
+bound* and its *Fuzzing* too.
 
 | Criterion | Tests |
 | --- | --- |
 | *Adversarial suite* | `adversarial::compressed_usize_disagrees_with_geometry`, `adversarial::uncompressed_block_size_mismatch`, `adversarial::sample_block_byte_cap_exceeded` — the cases where a declared size is used as a cross-check instead of an allocation size — and the rest of the suite |
 | *Every cap has a test that trips it* | `fits_caps::*`, `xml_guards::the_stored_block_cap_trips_on_a_sequential_source`, `xml_guards::the_subblock_count_cap_trips`, `xml_guards::the_zstd_declared_window_cap_trips`, `xml_guards::a_declared_header_length_above_the_cap_is_rejected_before_the_read` |
 | *A decompression bomb is refused without materializing* | `bombs::a_decompression_bomb_is_refused_without_materializing` (zlib, LZ4 and the zstd declared window, with the allocation asserted) |
-| *Fuzzing* | `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound` — both seed sources, the synthetic ones and the committed corpus and crash artifacts — and the six `fuzz/fuzz_targets/*` under `cargo fuzz` |
+| *Fuzzing* | `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound` — both seed sources, the synthetic ones and the committed corpus and crash artifacts, the `xisf_property_blocks` lane (`property_blocks_lane`) among the lanes it replays them through — and the seven `fuzz/fuzz_targets/*` under `cargo fuzz`; the oracles' arithmetic and the fuzz caps in `fuzz/src/lib.rs`'s unit tests (`cargo test --manifest-path fuzz/Cargo.toml --lib`) |
+| *Every fetch error has its class, in the stated order* | for blocks held in the header: `property_block_fetch::every_fetch_error_has_its_class` (one fixture per cell, in each held form), `property_block_fetch::text_that_is_not_its_encoding_is_malformed`, `property_block_fetch::adjacent_validation_steps_fail_with_the_earlier_steps_class`, `property_block_fetch::the_stored_form_is_judged_compression_then_subblocks_then_checksum`, `property_block_fetch::encoded_text_over_the_cap_is_graded_in_both_encodings`, `property_block_fetch::a_description_is_good_for_its_own_reader_only`, `property_block_fetch::checksums_gate_the_bytes`, and without the `checksum` feature `checksum_feature_off::an_over_cap_checksummed_property_block_is_unsupported`; for attached blocks, the cells only an attachment reaches: `property_block_attachments::an_attachment_inside_the_header_region_is_malformed`, `property_block_attachments::an_attachment_past_the_end_of_the_source_is_malformed` (a known source length, and the source ending inside the block), `property_block_attachments::the_forward_only_rule` (behind a sequential cursor), `property_block_attachments::reaching_an_attachment_past_the_skipped_block_cap_is_limit_exceeded`, `property_block_attachments::a_failing_source_is_io`, the pairs `property_block_attachments::adjacent_validation_steps_fail_with_the_earlier_steps_class` (3-4, 4-5, 5-6, 6-7) and `property_block_attachments::the_file_decides_every_step_before_the_source`, and the checksum cells in the attachment form in `property_block_fetch::checksums_gate_the_bytes` |
+| *Both caps trip, in both directions* | `property_block_fetch::the_per_block_cap_trips_in_both_directions`, `property_block_fetch::the_image_caps_do_not_govern_a_property_block`, `property_block_fetch::the_total_trips_across_repeated_fetches_of_one_block`, `property_block_fetch::the_total_trips_across_fetches_through_references`, `property_block_fetch::the_total_counts_a_fetch_that_failed_after_admission`, `property_block_fetch::a_fetch_refused_before_admission_charges_nothing`, and the allocation half, `property_block_alloc::a_property_block_fetch_allocates_what_limits_states` through its shapes `a_refused_fetch_allocates_no_block_buffer`, `an_uncompressed_fetch_allocates_one_buffer`, `a_shuffled_fetch_allocates_at_most_three_buffers_and_keeps_none` and `an_attached_fetch_allocates_its_stored_buffer_or_nothing`; for attached blocks, `property_block_attachments::a_refusal_by_the_source_charges_nothing` |
+| *Header-only decode reads no property block* | `property_blocks::header_only_decode_reads_no_property_block` (a read-recording source, sequential and seekable, over a unit carrying an attached, an inline and an embedded property block), `property_blocks::a_prefix_cut_off_before_its_property_blocks_reports_a_complete_header`, and the fetch of an attached block from that prefix, `property_block_attachments::an_attached_block_of_a_unit_truncated_after_its_header_is_malformed` |
 
 The stored-block cap closes I4's one remaining hole — a declared `attachment:pos:size` that
 becomes an allocation — so it is deliberately tested on a **sequential** source, the shape with
@@ -84,7 +95,7 @@ no file length to fall back on.
 
 > **On the names in this file.** Most entries read `file::name` and select with
 > `cargo test name`. Some do not: `tests/header_alloc.rs`, `tests/bombs.rs`,
-> `tests/peak_memory.rs` and `tests/fuzz_replay.rs` install a `#[global_allocator]` and measure
+> `tests/peak_memory.rs`, `tests/property_block_alloc.rs` and `tests/fuzz_replay.rs` install a `#[global_allocator]` and measure
 > the whole process, so each holds **one** measuring `#[test]` that calls its shapes as plain
 > functions — the harness runs tests in parallel, and two of these racing on one counter
 > measure each other. An entry naming such a shape names a function, not a selectable test;
@@ -101,6 +112,7 @@ no file length to fall back on.
 | *Caller misuse is an error, not a panic* | `fits_declines::a_wrong_sized_destination_is_invalid_request`, `fits_declines::select_channel_beyond_the_channel_count_is_invalid_request`, `fits_declines::select_channel_where_the_channel_count_is_none_is_invalid_request`, `fits_declines::set_bounds_after_the_pixel_phase_is_invalid_request`, `fits_declines::read_samples_into_with_a_mismatched_variant_is_invalid_request`, `fits_declines::a_second_set_bounds_and_a_second_select_channel_are_last_wins`, `fits_declines::an_invalid_second_set_bounds_leaves_the_first_range_in_force` |
 | *The XML guards* | `xml_guards::*`, including `quick_xml_resolves_only_the_five_predefined_entities_and_does_not_recurse`, which pins a property of the *dependency* rather than of this crate |
 | *Fuzzing* | as I4 |
+| *Header allocation keeps its bound* | `header_alloc::header_parsing_stays_within_the_fuzz_oracles_allocation_bound`, through its shapes `the_smallest_block_valued_element_repeated`, `one_large_inline_block_reached_through_many_references` and `a_full_subblocks_list_on_a_referenced_property`, each inside the oracle's bound and a per-shape ratio, and `the_header_text_is_not_kept_after_construction` |
 | *the unbounded-allocation clause*, held per-shape rather than only by the fuzzer | `header_alloc::header_parsing_stays_within_the_fuzz_oracles_allocation_bound` — every multiplying header shape and three two-multiplier growth grids, each asserting the fuzz oracle's own bound **and** a per-shape ratio, because the bound's fixed 8 MiB term admits a hundredfold multiple at the input sizes these shapes reach |
 
 The **hang** clause is the one a fuzzer covers worst: a libFuzzer run reports a hang only as a
@@ -222,4 +234,8 @@ Recorded rather than left to be discovered:
   named by an environment variable, because the corpus carries observatory coordinates at full
   precision and is never committed. They have run green across the whole corpus, but only on a
   maintainer's machine and only when invoked by hand — so a regression there is caught by
-  whoever remembers to run it, not by a push.
+  whoever remembers to run it, not by a push. The property-blocks design's *Corpus tier*,
+  `corpus::every_property_block_fetches_and_the_counts_hold`, is one of them: it is the only
+  test that fetches property blocks PixInsight wrote, and its counts are that design's
+  § Problem figures, asserted, so a corpus that grows a block-valued property fails it until
+  the figures are updated.

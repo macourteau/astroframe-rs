@@ -3,13 +3,15 @@
 use crate::error::{Error, Result};
 use crate::header::{DeclineClass, DeclineReason, Granularity, Header, PixelStorage};
 use crate::limits::{Limits, narrow};
+use crate::metadata::{BlockBytes, PropertyBlock, ReaderId};
 use crate::options::DecodeOptions;
 use crate::reader::{ChunkMeta, PixelPlan};
-use crate::samples::{SampleSlice, Samples, slice_samples};
+use crate::samples::{SampleFormat, SampleSlice, Samples, slice_samples};
 use crate::source::Source;
 use crate::xisf::block::{self, Codec, Location, PairKind, unshuffled_byte};
 use crate::xisf::cache::decline_from;
 use crate::xisf::codec::{self, Opening, Stream, refit};
+use crate::xisf::fetch::Fetches;
 use crate::xisf::image::{BlockPlan, Occurrence, walk_occurrences};
 use crate::xisf::xml;
 
@@ -228,6 +230,39 @@ pub(crate) struct Decoder {
     /// Set once the current image's samples have been read, which is what makes a re-read
     /// need a seekable source.
     pixels_read: bool,
+    /// This reader's identity and what its property-block fetches have been charged.
+    fetches: Fetches,
+}
+
+// Defined here, beside their one caller: only this decoder keeps a spare sample buffer between
+// images.
+impl Samples {
+    /// [`Samples::zeroed`], reusing `spare`'s allocation where it is the same format and
+    /// already large enough.
+    ///
+    /// The buffer handed back is the one `zeroed` would have built, sample for sample; only
+    /// the allocation holding it differs. Anything else — another format, or too small — is
+    /// dropped *before* the replacement is allocated, so the two are never live together.
+    pub(crate) fn refit(spare: Option<Samples>, format: SampleFormat, len: usize) -> Samples {
+        match spare {
+            Some(mut s) if s.format() == format && s.capacity() >= len => {
+                samples_dispatch!(Samples, &mut s, v => {
+                    v.clear();
+                    v.resize(len, Default::default());
+                });
+                s
+            }
+            other => {
+                drop(other);
+                Samples::zeroed(format, len)
+            }
+        }
+    }
+
+    /// How many samples the buffer can hold without allocating.
+    pub(crate) fn capacity(&self) -> usize {
+        samples_dispatch!(Samples, self, v => v.capacity())
+    }
 }
 
 /// The working set one read builds and the next can reuse: the codec state and the buffers
@@ -366,6 +401,16 @@ impl Spare {
     }
 }
 
+/// A fresh identity for one reader's block descriptions.
+///
+/// A process-wide counter rather than anything derived from the source: two readers over the
+/// same bytes must tell their descriptions apart, and only something drawn per construction
+/// does that. It costs no allocation, and a `u64` drawn once per reader does not wrap.
+fn next_reader_id() -> ReaderId {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    ReaderId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 impl Decoder {
     /// Read the preamble and the XML header, and stop. No image is selected.
     pub(crate) fn new<S: Source>(src: &mut S, options: &DecodeOptions) -> Result<Decoder> {
@@ -411,8 +456,11 @@ impl Decoder {
             }
         }
 
-        let mut occurrences = walk_occurrences(&doc, limits, options.equal_length_subblocks)?;
-        refuse_attachments_inside_the_header(&mut occurrences, PREAMBLE + declared);
+        let reader = next_reader_id();
+        let mut occurrences =
+            walk_occurrences(&doc, limits, options.equal_length_subblocks, reader)?;
+        let header_end = PREAMBLE + declared;
+        refuse_attachments_inside_the_header(&mut occurrences, header_end);
         verify_materialized_blocks(&mut occurrences)?;
 
         Ok(Decoder {
@@ -422,7 +470,24 @@ impl Decoder {
             pixels: None,
             spare: Spare::default(),
             pixels_read: false,
+            fetches: Fetches::new(reader, header_end),
         })
+    }
+
+    /// The bytes of a block-valued property this reader reported, by [`Fetches::fetch`].
+    ///
+    /// Touches nothing of the pixel state: a fetch changes nothing about which read comes
+    /// next, nor about what a pixel read reuses. An attachment moves the cursor the pixel
+    /// blocks share, which is all a pixel read after it can see: on a sequential source a
+    /// pixel block the fetch passed lies behind the cursor.
+    pub(crate) fn read_property_block<S: Source>(
+        &mut self,
+        block: &PropertyBlock,
+        src: &mut S,
+        options: &DecodeOptions,
+    ) -> Result<BlockBytes> {
+        self.fetches
+            .fetch(block, src, &options.limits, options.equal_length_subblocks)
     }
 
     /// End the current read, keeping its working set for the next.

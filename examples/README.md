@@ -7,6 +7,11 @@ FITS and XISF — that is the point of most of them.
 cargo run --release --example 01_header -- /path/to/frame.fits
 ```
 
+The files are in `examples/read/`, one program each. Cargo discovers examples in `examples/`
+itself and not a level down, so every file has an `[[example]]` table in `Cargo.toml` naming
+its path and the direction it needs: these seven need the `read` feature, which is on by
+default. A file with no table would never be built, and a check fails on one.
+
 Build `--release` for anything that touches pixels. The debug profile decodes megapixel frames
 slowly enough to be misleading about this crate's speed.
 

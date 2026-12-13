@@ -9,6 +9,10 @@ repository = "https://github.com/macourteau/astroframe-rs"
 keywords = ["fits", "xisf", "astronomy", "astrophotography", "decoder"]
 categories = ["encoding", "parser-implementations", "science"]
 readme = "README.md"
+# Cargo discovers `examples/*.rs` and `examples/<name>/main.rs` only, and the examples live one
+# level down, by direction. Discovery is off so that a file with no `[[example]]` table below
+# is a failed check rather than a file nothing ever compiles.
+autoexamples = false
 # What a consumer unpacking the `.crate` can use, and nothing else. `CLAUDE.md` is an
 # instruction file for work in this repository rather than consumer documentation, and its
 # links point into `/docs`, which this same list excludes — so shipping it publishes a page
@@ -35,8 +39,15 @@ exclude = [
 [package.metadata.docs.rs]
 all-features = true
 
+# `fits` and `xisf` say which formats, `read` and `write` which directions. A direction gates
+# its public items; a format gates none and is a run-time answer.
 [features]
-default = ["fits", "xisf", "checksum"]
+default = ["read", "write", "fits", "xisf", "checksum"]
+read = []
+# A weak dependency feature: it turns `lz4_flex`'s safe encoder on only when `xisf` has brought
+# the crate in. `safe-encode` is the encode-side twin of `safe-decode`: the block compressor is
+# compiled whatever the features, and this is what applies `forbid(unsafe_code)` to it.
+write = ["lz4_flex?/safe-encode"]
 fits = []
 xisf = ["dep:quick-xml", "dep:lz4_flex", "dep:flate2", "dep:ruzstd", "dep:base64"]
 checksum = ["dep:sha1", "dep:sha2", "dep:sha3"]
@@ -70,6 +81,43 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 sha1 = "0.11"
 sha2 = "0.11"
 sha3 = "0.12"
+
+# One table per file under `examples/`. `required-features` names a direction and never a
+# format: a format that is compiled out is a run-time answer an example reports.
+[[example]]
+name = "01_header"
+path = "examples/read/01_header.rs"
+required-features = ["read"]
+
+[[example]]
+name = "02_read_image"
+path = "examples/read/02_read_image.rs"
+required-features = ["read"]
+
+[[example]]
+name = "03_native_samples"
+path = "examples/read/03_native_samples.rs"
+required-features = ["read"]
+
+[[example]]
+name = "04_metadata"
+path = "examples/read/04_metadata.rs"
+required-features = ["read"]
+
+[[example]]
+name = "05_streaming"
+path = "examples/read/05_streaming.rs"
+required-features = ["read"]
+
+[[example]]
+name = "06_untrusted"
+path = "examples/read/06_untrusted.rs"
+required-features = ["read"]
+
+[[example]]
+name = "07_channels_and_bounds"
+path = "examples/read/07_channels_and_bounds.rs"
+required-features = ["read"]
 
 [profile.test]
 opt-level = 2

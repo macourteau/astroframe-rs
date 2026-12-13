@@ -78,33 +78,70 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # The cargo features *are* the untested configuration unless CI covers their powerset.
-      # The empty set is not a curiosity: with both formats off the crate still compiles and
-      # still exposes the header types and the normalization primitive, and every constructor
-      # returns Unsupported. That is a documented, supported configuration.
-      #
-      # Clippy rather than `cargo build`, and `--all-targets`: a lint that fires in one feature
-      # configuration and not another is invisible to the all-features lane, and `cargo build`
-      # never compiles the tests, so a per-configuration fault in them is invisible to both.
+      # Every subset of the five features, generated from a bit mask so the count cannot drift
+      # from the list. The script says why none is pruned and why it is clippy with
+      # `--all-targets`.
       - name: Every feature combination
+        run: tools/feature-powerset.sh
+      # The powerset lane compiles the tests in every configuration and runs them in none, so
+      # a test whose whole subject is a non-default configuration executes nowhere. Three
+      # configurations have such tests.
+      #
+      # Without `checksum` a block declaring a checksum cannot be verified, and §7 governs
+      # what a decoder does then; `tests/checksum_feature_off.rs` grades it and compiles away
+      # in the default set.
+      - name: Tests without the checksum feature
+        run: cargo test --locked --no-default-features --features read,write,fits,xisf
+      # Without `read` the reading API is not part of the crate. The doctests on `ReadGate`
+      # in `src/lib.rs` grade that, and exist in this configuration alone.
+      - name: Tests without the read feature
+        run: cargo test --locked --no-default-features --features write,fits,xisf,checksum
+      # Without a format every reader constructor returns `Unsupported`. Run by name: the
+      # other test files build fixtures in a format and carry no gate for its absence.
+      - name: Tests without a format
+        run: |
+          cargo test --locked --no-default-features --features read,write \
+            --test build_without_a_format --test shared_types --test normalization
+      # Two checks no test makes. Documentation on an always-compiled item may link only to
+      # always-compiled items, and such a link breaks only with a direction off.
+      - name: Documentation with each direction off
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: |
           set -eu
-          failed=""
-          for f in "" fits xisf checksum fits,xisf fits,checksum xisf,checksum fits,xisf,checksum; do
-            echo "::group::features [$f]"
-            cargo clippy --locked --all-targets --no-default-features --features "$f" \
-              -- -D warnings || failed="${failed} [$f]"
-            echo "::endgroup::"
+          for direction in read write; do
+            cargo doc --locked --no-deps --no-default-features \
+              --features "$direction,fits,xisf,checksum"
           done
-          [ -z "$failed" ] || { echo "FAILED:${failed}" >&2; exit 1; }
-      # The powerset lane compiles the tests in every configuration and runs them in none, so
-      # a test whose whole subject is a non-default configuration executes nowhere. Without
-      # the `checksum` feature a block declaring a checksum cannot be verified, and §7 governs
-      # what a decoder does then; `tests/checksum_feature_off.rs` grades it and compiles away
-      # under `--all-features`.
-      - name: Tests without the checksum feature
-        run: cargo test --locked --no-default-features --features fits,xisf
-      - run: cargo build --locked --all-features --examples
+      # `write` turns `lz4_flex`'s safe encoder on through a weak dependency feature. The
+      # dev-dependency enables the same feature for every test build, so no test can see the
+      # manifest entry missing: only a tree without dev edges shows it.
+      - name: The write feature enables the safe LZ4 encoder
+        run: |
+          set -eu
+          tree() {
+            cargo tree --locked -e features,no-dev -i lz4_flex --no-default-features --features "$1"
+          }
+          tree write,xisf | grep -q 'lz4_flex feature "safe-encode"' \
+            || { echo "write,xisf does not enable lz4_flex/safe-encode" >&2; exit 1; }
+          if tree read,xisf | grep -q 'lz4_flex feature "safe-encode"'; then
+            echo "read,xisf enables lz4_flex/safe-encode, which only write should" >&2
+            exit 1
+          fi
+          echo "lz4_flex/safe-encode follows the write feature"
+      # Example discovery is off, so a table whose `required-features` can never be satisfied
+      # is a file nothing builds. After the build a binary must exist for each declared name.
+      - name: Every declared example builds
+        run: |
+          set -eu
+          cargo build --locked --all-features --examples
+          names="$(sed -n '/^\[\[example\]\]/,/^$/s/^name *= *"\(.*\)"/\1/p' Cargo.toml)"
+          [ -n "$names" ] || { echo "Cargo.toml declares no example" >&2; exit 1; }
+          for name in $names; do
+            test -x "target/debug/examples/$name" \
+              || { echo "example $name is declared and was not built" >&2; exit 1; }
+          done
+          echo "every declared example was built"
 
   msrv:
     name: MSRV
@@ -268,7 +305,7 @@ jobs:
                 if (depth <= 0) {
                   depth = 0
                   if (text ~ /(Samples|SampleSlice)::F(32|64)|\[f32\]|\[f64\]|Vec<f32>|Vec<f64>/ ||
-                      (text ~ /(into_samples\(\)|samples\(\)|channel\([^)])/ && text !~ /\.len\(\)/))
+                      (text ~ /(into_samples\(\)|samples\(\)|(^|[^_[:alnum:]])channel\([^)])/ && text !~ /\.len\(\)/))
                     print FILENAME ":" start ":" text
                 }
               }' || true)"
@@ -318,6 +355,17 @@ jobs:
           hits="$(git ls-files 'src/*' 'tests/*' 'docs/*' 'examples/*' '.github/*' 'tools/*' 'fuzz/*' '*.toml' '*.md' \
                   | xargs grep -nE '[A-Z]:\\|/[U]sers/|/[h]ome/[a-z]' || true)"
           [ -z "$hits" ] || { echo "$hits"; fail "a machine-local absolute path is committed"; }
+
+          # Every example file has a manifest table. Cargo discovers `examples/*.rs` only, the
+          # examples live one level down, and discovery is off: a file with no `[[example]]`
+          # table is never compiled, so the `-D warnings` contract stops covering it with no
+          # lane going red.
+          examples="$(git ls-files 'examples/*.rs')"
+          [ -n "$examples" ] || fail "no example file is tracked"
+          for file in $examples; do
+            grep -qF "path = \"$file\"" Cargo.toml \
+              || fail "$file has no [[example]] table in Cargo.toml"
+          done
 
           # The crate is written from the published specifications alone. Descriptive prose
           # naming PixInsight is fine and expected — the rule is about names.

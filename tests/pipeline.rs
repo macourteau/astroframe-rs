@@ -8,6 +8,8 @@
 //! Fixtures are built byte by byte through `tests/common`. Everything is synthetic: no real
 //! frame header, no observatory coordinate at real precision, no absolute path.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
 #![forbid(unsafe_code)]
 
 mod common;
@@ -132,6 +134,36 @@ fn xisf_lz4_subblocks(width: u32, height: u32, channels: u32, levels: &[u16]) ->
     );
     let template = format!(
         r#"<Image geometry="{width}:{height}:{channels}" sampleFormat="UInt16" compression="lz4:{}" subblocks="{subblocks}" {{loc}}/>"#,
+        raw.len()
+    );
+    Unit::new().attached(&template, stored).build()
+}
+
+/// [`xisf_interleaved`]'s image with its block compressed: `zlib`, which streams by rows,
+/// or `lz4`, which is decoded whole.
+fn xisf_interleaved_compressed(
+    codec: &str,
+    width: u32,
+    height: u32,
+    channels: u32,
+    planar_levels: &[u16],
+) -> Vec<u8> {
+    let plane = (width * height) as usize;
+    let channels = channels as usize;
+    let mut interleaved = vec![0u16; planar_levels.len()];
+    for c in 0..channels {
+        for i in 0..plane {
+            interleaved[i * channels + c] = planar_levels[c * plane + i];
+        }
+    }
+    let raw = xisf::le_u16(&interleaved);
+    let stored = match codec {
+        "zlib" => xisf::zlib(&raw),
+        "lz4" => xisf::lz4(&raw),
+        other => panic!("this suite builds no {other} fixture"),
+    };
+    let template = format!(
+        r#"<Image geometry="{width}:{height}:{channels}" sampleFormat="UInt16" colorSpace="RGB" pixelStorage="Normal" compression="{codec}:{}" {{loc}}/>"#,
         raw.len()
     );
     Unit::new().attached(&template, stored).build()
@@ -864,8 +896,9 @@ fn continue_and_hierarch_fold_on_both_surfaces() {
 
 // ================================================================== tier 1
 
-/// Criterion *Header-only decode reads no pixel bytes* — the check that tier 1 is real rather
-/// than nominal.
+/// Criterion *Header-only decode reads no block bytes, pixel or property* — the check that
+/// tier 1 is real rather than nominal. This is its pixel half; the property half is
+/// `property_blocks::header_only_decode_reads_no_property_block`.
 #[test]
 fn header_only_decode_reads_no_pixel_bytes() {
     let data = levels(32);
@@ -1534,4 +1567,57 @@ fn a_reused_working_set_changes_no_bits() {
     // the checksum cannot be verified.
     let declined = if cfg!(feature = "checksum") { 0 } else { 2 };
     assert_eq!(failed, 2 + declined);
+}
+
+// ------------------------------------------- the chunk order of `Normal` storage
+
+/// **For `Normal` storage with several channels, chunks arrive row-major across channels,
+/// and a chunk never spans rows.** That order is a contract and not an accident of the
+/// transposition: a consumer that re-interleaves rows as they arrive holds one row, and it can
+/// only because every channel's part of a row is delivered before any part of the next row.
+///
+/// Graded on each route a `Normal` block takes: read directly, through a codec that streams
+/// by rows, and through one that is decoded whole. The route changes what the reader holds
+/// and must not change the order.
+#[test]
+fn normal_storage_delivers_chunks_row_major_across_channels() {
+    let (width, height, channels) = (4usize, 3usize, 3usize);
+    let plane = width * height;
+    let cube: Vec<u16> = (0..(plane * channels) as u16).map(|i| i * 257).collect();
+    let (w, h, c) = (width as u32, height as u32, channels as u32);
+    let cases = [
+        ("uncompressed", xisf_interleaved(w, h, c, &cube)),
+        ("zlib", xisf_interleaved_compressed("zlib", w, h, c, &cube)),
+        ("lz4", xisf_interleaved_compressed("lz4", w, h, c, &cube)),
+    ];
+
+    for (what, bytes) in cases {
+        let mut reader = Reader::seekable(Cursor::new(bytes)).expect("construct");
+        first_image(&mut reader);
+
+        // Each chunk as (row, channel, column range), in arrival order.
+        let mut arrived = Vec::new();
+        let mut cursor = reader.chunks();
+        while let Some(chunk) = cursor.next_chunk().expect("a chunk") {
+            let channel = chunk.channel() as usize;
+            let range = chunk.range();
+            let in_plane = range.start - channel * plane..range.end - channel * plane;
+            let row = in_plane.start / width;
+            assert!(
+                !in_plane.is_empty() && in_plane.end <= (row + 1) * width,
+                "{what}: chunk {range:?} of channel {channel} spans rows"
+            );
+            arrived.push((
+                row,
+                channel,
+                in_plane.start % width..in_plane.end - row * width,
+            ));
+        }
+
+        // Row by row, and within a row channel by channel, each channel's part whole.
+        let expected: Vec<_> = (0..height)
+            .flat_map(|row| (0..channels).map(move |channel| (row, channel, 0..width)))
+            .collect();
+        assert_eq!(arrived, expected, "{what}");
+    }
 }

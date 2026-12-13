@@ -21,6 +21,8 @@
 //! the cap raised, so a fixture malformed for an unrelated reason cannot pass for the wrong
 //! reason.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
 #![forbid(unsafe_code)]
 
 mod common;

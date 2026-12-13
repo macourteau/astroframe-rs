@@ -400,26 +400,43 @@ pub(crate) fn parse_checksum(text: &str) -> Result<Checksum> {
 /// Decode lowercase Base16, ignoring XML white space.
 ///
 /// §10.3 says white space "is irrelevant and *must* be ignored" for both text encodings, and
-/// the specification's own embedded example is line-wrapped. Stripping happens **here**, at
-/// the decode site, and never at the XML reader: §11.1.6 says the opposite for a `String`
+/// the specification's own embedded example is line-wrapped. Skipping happens **here**, at the
+/// decode site, and never at the XML reader: §11.1.6 says the opposite for a `String`
 /// property's character data, whose white space "a compliant decoder must preserve", and both
 /// surfaces are read by the same parser.
+///
+/// The digits are read from `text` as it stands, white space skipped as they go, into one
+/// buffer allocated at [`hex_len`]: no copy of the text with its white space removed is made,
+/// which for Base16 would be twice the size of the bytes it spells.
 pub(crate) fn decode_hex(text: &str) -> std::result::Result<Vec<u8>, ()> {
-    let digits: Vec<u8> = text
+    let len = hex_len(text).ok_or(())?;
+    let mut out = Vec::with_capacity(len);
+    let mut high = None;
+    for b in text
         .bytes()
         .filter(|b| !crate::xisf::scalars::is_xml_space(*b))
-        .collect();
-    if !digits.len().is_multiple_of(2) {
-        return Err(());
-    }
-    let mut out = Vec::with_capacity(digits.len() / 2);
-    // The length is already known even, so the remainder `as_chunks` returns is empty.
-    for pair in digits.as_chunks::<2>().0 {
-        let hi = hex_digit(pair[0])?;
-        let lo = hex_digit(pair[1])?;
-        out.push(hi << 4 | lo);
+    {
+        let digit = hex_digit(b)?;
+        match high.take() {
+            None => high = Some(digit),
+            Some(hi) => out.push(hi << 4 | digit),
+        }
     }
     Ok(out)
+}
+
+/// The length Base16 `text` decodes to, from its count of characters that are not white
+/// space, or `None` when that count is odd and so spells no whole number of bytes.
+///
+/// Counted without decoding and without allocating, so a size can be judged against a cap
+/// before anything is sized from it. A digit outside the alphabet is not looked for here; the
+/// decode finds it.
+pub(crate) fn hex_len(text: &str) -> Option<usize> {
+    let digits = text
+        .bytes()
+        .filter(|b| !crate::xisf::scalars::is_xml_space(*b))
+        .count();
+    digits.is_multiple_of(2).then_some(digits / 2)
 }
 
 fn hex_digit(b: u8) -> std::result::Result<u8, ()> {
@@ -630,8 +647,63 @@ mod tests {
     #[test]
     fn base16_ignores_xml_white_space_and_rejects_uppercase() {
         assert_eq!(decode_hex("00ff\n 10").unwrap(), vec![0x00, 0xff, 0x10]);
+        // A pair split by white space is still one byte.
+        assert_eq!(decode_hex(" 0\t0f\r\nf ").unwrap(), vec![0x00, 0xff]);
+        assert_eq!(decode_hex("").unwrap(), Vec::<u8>::new());
         assert!(decode_hex("0F").is_err());
         assert!(decode_hex("abc").is_err());
         assert!(decode_hex("zz").is_err());
+    }
+
+    /// The decode reads the text in place as the white-space-stripped copy it replaces read: for
+    /// every text of up to four characters over an alphabet of digits, refusals and white
+    /// space, the same bytes or the same refusal.
+    #[test]
+    fn base16_decodes_in_place_as_the_stripped_copy_did() {
+        fn stripped_then_decoded(text: &str) -> Option<Vec<u8>> {
+            let digits: Vec<u8> = text
+                .bytes()
+                .filter(|b| !crate::xisf::scalars::is_xml_space(*b))
+                .collect();
+            if !digits.len().is_multiple_of(2) {
+                return None;
+            }
+            digits
+                .chunks(2)
+                .map(|p| Some(hex_digit(p[0]).ok()? << 4 | hex_digit(p[1]).ok()?))
+                .collect()
+        }
+        let alphabet = ['0', '9', 'a', 'f', 'A', 'g', ' ', '\n'];
+        let mut texts = vec![String::new()];
+        for _ in 0..4 {
+            let longer: Vec<String> = texts
+                .iter()
+                .flat_map(|t| alphabet.iter().map(move |c| format!("{t}{c}")))
+                .collect();
+            texts.extend(longer);
+        }
+        for text in texts {
+            assert_eq!(
+                decode_hex(&text).ok(),
+                stripped_then_decoded(&text),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// The length is the count of characters that are not white space, halved, and no
+    /// character is judged: only the count decides.
+    #[test]
+    fn the_base16_length_is_counted_without_decoding() {
+        assert_eq!(hex_len(""), Some(0));
+        assert_eq!(hex_len(" \t\r\n"), Some(0));
+        assert_eq!(hex_len("00ff\n 10"), Some(3));
+        assert_eq!(
+            hex_len("zz"),
+            Some(1),
+            "a character outside the alphabet is the decode's"
+        );
+        assert_eq!(hex_len("abc"), None);
+        assert_eq!(hex_len("a b c"), None);
     }
 }

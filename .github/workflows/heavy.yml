@@ -32,7 +32,7 @@ jobs:
     # the variable is set.
     if: vars.FUZZ_ENABLED == 'true'
     strategy:
-      # What keeps one target's crash from cancelling the other five. `continue-on-error`
+      # What keeps one target's crash from cancelling the other six. `continue-on-error`
       # is not the tool for that job and must not come back: at the job level it makes the
       # run conclude green whatever happens, so a crash — or a lane that fails to build at
       # all — reports as success and nobody hears about it.
@@ -45,6 +45,7 @@ jobs:
           - fits_header
           - xisf_block
           - xisf_header
+          - xisf_property_blocks
     steps:
       - uses: actions/checkout@v7
       # cargo-fuzz needs a nightly toolchain for its sanitizer flags while this crate's

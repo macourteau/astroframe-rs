@@ -59,20 +59,39 @@ cargo test --locked --all-features
 # `--all-features` never runs the tests whose subject is a configuration it does not build.
 # `tests/checksum_feature_off.rs` is one: §7 governs what a decoder does with a block whose
 # checksum it cannot verify, which is only reachable with the feature off.
-cargo test --locked --no-default-features --features fits,xisf
+cargo test --locked --no-default-features --features read,write,fits,xisf
+
+# With `read` off the reading API is not part of the crate, and the doctests on `ReadGate` in
+# `src/lib.rs` grade exactly that. With no format every reader constructor returns
+# `Unsupported`; that one runs by name, because the other test files build fixtures in a
+# format and carry no gate for its absence.
+cargo test --locked --no-default-features --features write,fits,xisf,checksum
+cargo test --locked --no-default-features --features read,write \
+  --test build_without_a_format --test shared_types --test normalization
 
 # `missing_docs` and broken intra-doc links are both errors in CI, and neither clippy nor the
 # doctests reach them — only rustdoc does. Specification citations are what break this: a
 # reference written `[23]` reads to rustdoc as a link to an item named `23`.
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
 
-# The feature powerset. The empty set is a supported configuration: with both formats off
-# the crate still compiles and exposes the header types and the normalization primitive,
-# and every constructor returns Unsupported.
-for f in "" fits xisf checksum fits,xisf fits,checksum xisf,checksum fits,xisf,checksum; do
-  cargo clippy --locked --all-targets --no-default-features --features "$f" \
-    -- -D warnings || echo "FAILED: [$f]"
+# Documentation on an always-compiled item may link only to always-compiled items, and such a
+# link breaks only with a direction off.
+for d in read write; do
+  RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --no-default-features \
+    --features "$d,fits,xisf,checksum" || echo "FAILED: [$d]"
 done
+
+# The feature powerset: every subset of `read write fits xisf checksum`, 32 combinations
+# generated from a bit mask, none pruned. The empty set is a supported configuration: with no
+# direction the crate is the shared types and the normalization primitive, and with `read`
+# and no format every reader constructor returns Unsupported.
+tools/feature-powerset.sh
+
+# `write` turns on `lz4_flex`'s safe encoder through a weak dependency feature, and the
+# dev-dependency hides a missing entry from every test build. The first command must list
+# `lz4_flex feature "safe-encode"` and the second must not.
+cargo tree --locked -e features,no-dev -i lz4_flex --no-default-features --features write,xisf
+cargo tree --locked -e features,no-dev -i lz4_flex --no-default-features --features read,xisf
 
 # The MSRV is reported, not targeted — the job exists so the declared number stays true.
 #
@@ -132,6 +151,28 @@ ASTROFRAME_CORPUS=/path/to/corpus cargo test --release -- --ignored
 # frame. This is the other half of that contract: it sweeps every example over a spread of
 # corpus frames and grades the exit status. Unset variable, and it skips and exits 0.
 ASTROFRAME_CORPUS=/path/to/corpus tools/run-examples.sh
+
+# The cross-revision half of "decoded output does not move". With `ASTROFRAME_DIGESTS` naming
+# a file, `tests/corpus_digests.rs` writes one line per image position: a digest of the native
+# and of the normalized samples, the granularity, and the class of anything refused. An XISF
+# file is walked under each `EqualLengthSubblocks` reading. With that variable unset the test
+# skips and says so, which is why the sweep above stays green on the corpus variable alone.
+ASTROFRAME_CORPUS=/path/to/corpus ASTROFRAME_DIGESTS=/path/to/candidate.txt \
+  cargo test --release --locked --test corpus_digests -- --ignored --nocapture
+
+# The same test at the released tag, in a worktree beside the checkout. The file uses the
+# reading API alone, so it compiles there; `sed` drops its `read` gate, because a release
+# that has no such feature would compile the file to nothing and report a pass.
+git worktree add --detach ../astroframe-released v0.4.1
+sed '/^#!\[cfg(feature = "read")\]$/d' tests/corpus_digests.rs \
+  > ../astroframe-released/tests/corpus_digests.rs
+(cd ../astroframe-released && \
+  ASTROFRAME_CORPUS=/path/to/corpus ASTROFRAME_DIGESTS=/path/to/released.txt \
+  cargo test --release --locked --test corpus_digests -- --ignored --nocapture)
+
+# An empty diff is the statement the changelog entry makes. `--nocapture` prints the file and
+# line counts, which is what tells a run that wrote from one that skipped.
+diff /path/to/released.txt /path/to/candidate.txt
 ```
 
 No CI lane may set that variable — the `build-test` job fails if it is set. The corpus carries

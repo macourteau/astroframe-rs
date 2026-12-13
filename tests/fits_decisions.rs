@@ -4,6 +4,9 @@
 //! why the criterion names them one by one rather than leaving "the decisions are covered" to
 //! a reader's judgement.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 mod common;
 
 use astroframe::{Bounds, KeywordOrigin, Reader, RowOrder, Samples, Scaling};

@@ -70,6 +70,11 @@ pub(crate) mod sealed {
         /// [`Error::Unsupported`](crate::Error::Unsupported) — the same file decodes through
         /// `Reader::open`.
         fn seek_to(&mut self, pos: u64, limits: &Limits) -> Result<()>;
+
+        /// Refuse, without moving the cursor, what [`Sealed::seek_to`] to `pos` would refuse
+        /// before transferring a byte: on a sequential source a position behind the cursor,
+        /// and one further ahead than [`Limits::skipped_block_bytes`] allows discarding.
+        fn reach(&self, pos: u64, limits: &Limits) -> Result<()>;
     }
 }
 
@@ -118,13 +123,7 @@ impl<R: Read> sealed::Sealed for Sequential<R> {
     }
 
     fn skip(&mut self, n: u64, limits: &Limits) -> Result<()> {
-        if n > limits.skipped_block_bytes {
-            return Err(Error::limit(format!(
-                "skipped block bytes: {n} exceeds the {} byte cap, and this source must read \
-                 in order to skip",
-                limits.skipped_block_bytes
-            )));
-        }
+        discard_allowed(n, limits)?;
         if self.scratch.is_empty() {
             self.scratch = vec![0u8; SKIP_CHUNK];
         }
@@ -144,8 +143,13 @@ impl<R: Read> sealed::Sealed for Sequential<R> {
     }
 
     fn seek_to(&mut self, pos: u64, limits: &Limits) -> Result<()> {
+        self.reach(pos, limits)?;
+        self.skip(pos - self.pos, limits)
+    }
+
+    fn reach(&self, pos: u64, limits: &Limits) -> Result<()> {
         match pos.checked_sub(self.pos) {
-            Some(forward) => self.skip(forward, limits),
+            Some(forward) => discard_allowed(forward, limits),
             None => Err(Error::unsupported(format!(
                 "block at offset {pos} lies behind this sequential source's cursor at {}; \
                  the same file decodes through a seekable source",
@@ -153,6 +157,18 @@ impl<R: Read> sealed::Sealed for Sequential<R> {
             ))),
         }
     }
+}
+
+/// Whether a sequential source may read and discard `n` bytes to move its cursor forward.
+fn discard_allowed(n: u64, limits: &Limits) -> Result<()> {
+    if n > limits.skipped_block_bytes {
+        return Err(Error::limit(format!(
+            "skipped block bytes: {n} exceeds the {} byte cap, and this source must read in \
+             order to skip",
+            limits.skipped_block_bytes
+        )));
+    }
+    Ok(())
 }
 
 /// Skipping is a seek; block order does not matter, and the length is known.
@@ -238,6 +254,11 @@ impl<R: Read + Seek> sealed::Sealed for Seekable<R> {
         // The cap bounds a read, not a seek: nothing is transferred here.
         self.inner.seek(SeekFrom::Start(target))?;
         self.pos = pos;
+        Ok(())
+    }
+
+    /// Any position is reachable: the cursor moves without transferring bytes.
+    fn reach(&self, _pos: u64, _limits: &Limits) -> Result<()> {
         Ok(())
     }
 }

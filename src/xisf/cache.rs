@@ -10,7 +10,8 @@
 use crate::error::Error;
 use crate::header::{DeclineClass, DeclineReason};
 use crate::metadata::{
-    Cfa, DisplayFunction, Keyword, KeywordOrigin, Property, PropertyScope, Resolution,
+    Cfa, DisplayFunction, Keyword, KeywordOrigin, Property, PropertyScope, PropertyValue, ReaderId,
+    Resolution,
 };
 use std::sync::Arc;
 
@@ -35,15 +36,25 @@ pub(super) type ChainKey = (KeywordOrigin, Vec<usize>);
 /// **Consulted only for reference-reached nodes.** A direct child appears once by
 /// construction, so memoizing those is pure overhead on the element-heavy shapes — 40 000
 /// distinct properties, 80 000 distinct keywords — and measurably so. Duplication is what
-/// `Reference` introduces, which is where the gate sits.
-#[derive(Default)]
+/// `Reference` introduces, which is where the gate sits. The one exception is
+/// [`Cache::property_blocks`].
 pub(super) struct Cache {
+    /// The reader this walk reports for, which every block description it builds carries. It
+    /// travels with the memo because every reader of an element already receives the memo.
+    pub(super) reader: ReaderId,
     pub(super) keywords: std::collections::HashMap<usize, Keyword>,
     /// Assembled `CONTINUE` chains, keyed on the records each one is assembled from — see
     /// [`close_chain`], which is where the reason a per-record memo does not cover this is
     /// written down.
     pub(super) chains: std::collections::HashMap<ChainKey, Keyword>,
     pub(super) properties: std::collections::HashMap<(usize, PropertyScope), Option<Property>>,
+    /// The value of a block-valued `<Property>`, keyed on the node alone and gated on the
+    /// element carrying a `uid` rather than on how this occurrence reached it. A description is
+    /// one per element: the scope a property is reported under is not part of the block, so the
+    /// reports of a root property reached from `<Metadata>` and from an image share one, as do
+    /// a direct occurrence and a referenced one. An element without a `uid` is reached once,
+    /// which keeps the map off the element-heavy shapes the gate above protects.
+    pub(super) property_blocks: std::collections::HashMap<usize, PropertyValue>,
     /// The three ancillary elements are memoized with the fault their read produced, not just
     /// with the value: a malformed element declines every image that reaches it, and a memo
     /// holding the value alone would decline only the first.
@@ -76,6 +87,21 @@ where
     let fresh = read();
     map.insert(key, fresh.clone());
     fresh
+}
+
+impl Cache {
+    pub(super) fn new(reader: ReaderId) -> Cache {
+        Cache {
+            reader,
+            keywords: Default::default(),
+            chains: Default::default(),
+            properties: Default::default(),
+            property_blocks: Default::default(),
+            cfa: Default::default(),
+            resolution: Default::default(),
+            display_function: Default::default(),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ decline plumbing

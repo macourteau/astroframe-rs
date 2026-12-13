@@ -1,12 +1,10 @@
 //! The caps. The user-facing prose lives on [`Limits`] itself, which is where a caller meets
 //! it.
 
-use crate::error::{Error, Result};
-
-/// Per-`Reader` caps, handed to a reader inside [`DecodeOptions`](crate::DecodeOptions). Tripping
-/// one is [`Error::LimitExceeded`].
+/// Per-`Reader` caps, handed to a reader inside `DecodeOptions`. Tripping
+/// one is [`Error::LimitExceeded`](crate::Error::LimitExceeded).
 ///
-/// A per-[`Reader`](crate::Reader) parameter rather than a compile-time constant or a global,
+/// A per-`Reader` parameter rather than a compile-time constant or a global,
 /// because **both directions are real**. A service accepting uploads wants them tighter than
 /// the defaults; a workstation tool wants the output-byte cap raised, since 2³⁰ bytes is 268
 /// megapixels at `f32` and an ordinary 3× drizzle of a 61 MP frame is refused by the default.
@@ -29,7 +27,7 @@ use crate::error::{Error, Result};
 ///
 /// Built from [`Limits::default()`] — `#[non_exhaustive]` so a later cap is an addition
 /// rather than a break — and then either mutated field by field or chained through the
-/// `with_*` setters, which exist for the four caps a caller actually moves:
+/// `with_*` setters, which exist for the six caps a caller actually moves:
 ///
 /// ```
 /// use astroframe::Limits;
@@ -96,6 +94,27 @@ pub struct Limits {
     /// size". zlib is discharged by its fixed ~32 KiB window and LZ4 has none, so `zstd` is
     /// the only codec carrying one.
     pub zstd_window_bytes: u64,
+    /// One XISF property block: its stored size and its decoded size, each. Default 64 MiB.
+    ///
+    /// A fetch through `Reader::read_property_block` whose block stores or decodes to more is refused before anything is allocated, and a
+    /// block at exactly the cap is admitted. For a vector or matrix the declared sizes are also
+    /// cross-checked against the dimensions; a `String` block, or one of a type the
+    /// specification does not define, has no such ceiling, and this cap is its whole bound.
+    ///
+    /// Separate from the image caps on purpose: [`Limits::materialized_bytes`] and
+    /// [`Limits::decoded_output_bytes`] are sized for images, and raising one for a drizzle
+    /// output does not admit a gigabyte of metadata. Neither governs a property block.
+    /// [`Limits::zstd_window_bytes`] and [`Limits::subblock_count`] apply to it unchanged.
+    pub property_block_bytes: u64,
+    /// The sum over every property-block fetch one reader admits, each charged the larger of
+    /// its stored and decoded sizes. Default 256 MiB.
+    ///
+    /// Caps multiply: a header may hold `xml_elements` properties that all point at one block,
+    /// and a loop fetching each is otherwise bounded only by the per-block cap times the element
+    /// cap. A fetch is charged when it is admitted, immediately before its first allocation, and
+    /// stays charged whether or not it then succeeds, so fetching one block twice charges twice.
+    /// A fetch refused before admission charges nothing.
+    pub property_blocks_total_bytes: u64,
 
     // ---- FITS ----
     /// FITS header length — 2880-byte blocks read while looking for `END`. Default 8 MiB.
@@ -175,6 +194,20 @@ impl Limits {
         self.images_per_source = images;
         self
     }
+
+    /// [`Limits::property_block_bytes`], chained.
+    #[must_use]
+    pub fn with_property_block_bytes(mut self, bytes: u64) -> Self {
+        self.property_block_bytes = bytes;
+        self
+    }
+
+    /// [`Limits::property_blocks_total_bytes`], chained.
+    #[must_use]
+    pub fn with_property_blocks_total_bytes(mut self, bytes: u64) -> Self {
+        self.property_blocks_total_bytes = bytes;
+        self
+    }
 }
 
 impl Default for Limits {
@@ -190,6 +223,8 @@ impl Default for Limits {
             stored_block_multiple: 2,
             stored_block_floor_bytes: 1 << 20,
             zstd_window_bytes: 8 << 20,
+            property_block_bytes: 1 << 26,
+            property_blocks_total_bytes: 1 << 28,
 
             fits_header_bytes: 8 << 20,
             fits_header_cards: 4096,
@@ -209,11 +244,14 @@ impl Default for Limits {
 ///
 /// Checked rather than infallible, because a caller may raise a cap past what a 32-bit target
 /// can address: 549 megapixels of `f32` is 2.2 GB and fits no 32-bit `usize`. A `u64` that
-/// does not fit is [`Error::LimitExceeded`], the same class the cap itself raises. The
-/// defaults keep it unreachable, which is what their sub-`i32::MAX` values buy.
-pub(crate) fn narrow(bytes: u64, what: &str) -> Result<usize> {
+/// does not fit is [`Error::LimitExceeded`](crate::Error::LimitExceeded), the same class the
+/// cap itself raises. The defaults keep it unreachable, which is what their sub-`i32::MAX`
+/// values buy.
+// The reading direction's: every caller is the reader or a decoder.
+#[cfg(feature = "read")]
+pub(crate) fn narrow(bytes: u64, what: &str) -> crate::error::Result<usize> {
     usize::try_from(bytes).map_err(|_| {
-        Error::limit(format!(
+        crate::error::Error::limit(format!(
             "{what}: {bytes} bytes does not fit this target's usize"
         ))
     })
@@ -258,6 +296,16 @@ mod tests {
             "stored block floor: 1 MiB"
         );
         assert_eq!(d.zstd_window_bytes, 8 << 20, "zstd decoder window: 8 MiB");
+        assert_eq!(
+            d.property_block_bytes,
+            1 << 26,
+            "property block bytes: 64 MiB"
+        );
+        assert_eq!(
+            d.property_blocks_total_bytes,
+            1 << 28,
+            "property block bytes, total: 256 MiB"
+        );
 
         // FITS
         assert_eq!(d.fits_header_bytes, 8 << 20, "FITS header length: 8 MiB");
@@ -290,12 +338,13 @@ mod tests {
 
     /// The narrowing is checked rather than infallible, and refuses with the same class the
     /// cap itself raises.
+    #[cfg(feature = "read")]
     #[test]
     fn narrowing_a_size_beyond_usize_is_limit_exceeded() {
         assert!(narrow(1024, "probe").is_ok());
         if usize::BITS < 64 {
             let err = narrow(u64::MAX, "probe").expect_err("cannot fit a 32-bit usize");
-            assert!(matches!(err, Error::LimitExceeded(_)));
+            assert!(matches!(err, crate::error::Error::LimitExceeded(_)));
         }
     }
 }

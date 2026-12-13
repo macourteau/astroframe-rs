@@ -17,12 +17,22 @@ use std::io::Read;
 
 use crate::error::{Error, Result};
 use crate::limits::Limits;
+use crate::metadata::HeldForm;
 use crate::options::EqualLengthSubblocks;
 use crate::source::Source;
-use crate::xisf::block::{Codec, Compression, PairKind, Subblock, classify};
+use crate::xisf::block::{Codec, Compression, Encoding, PairKind, Subblock, classify};
 
 #[cfg(feature = "checksum")]
 use crate::xisf::block::{Algorithm, Checksum};
+
+// Defined here, beside its one caller: FITS verifies no digest, so only this module raises the
+// class, and only in a build that can compute one.
+#[cfg(feature = "checksum")]
+impl Error {
+    fn checksum(reason: impl Into<String>) -> Self {
+        Error::ChecksumMismatch(reason.into())
+    }
+}
 
 /// Verify a stored block against its declared digest.
 ///
@@ -228,9 +238,31 @@ fn copy_stored(stored: &[u8], dst: &mut [u8]) {
 pub(crate) struct Codecs {
     zlib: Option<flate2::Decompress>,
     zstd: Option<Box<ruzstd::decoding::FrameDecoder>>,
+    /// Whether a resident zstd pair is pulled [`ZSTD_PIECE`] bytes at a time rather than whole.
+    /// Off for the pixel path's states, on for the fetches' ([`Codecs::pieced`]).
+    pieced: bool,
 }
 
+/// What one pull from a [`Codecs::pieced`] zstd decoder asks for.
+///
+/// `ruzstd`'s decode buffer holds what a pull asks for beside the window it retains, and
+/// never shrinks, so a decoder that decoded a pair in one pull keeps a buffer the pair's size
+/// for as long as the decoder lives. Asked a piece at a time, it holds at most the window, this
+/// piece and the one zstd block it is decoding, which `Block_Maximum_Size` caps at 128 KiB: a
+/// size the codec and the frame's declared window bound, whatever the pair's.
+const ZSTD_PIECE: usize = 16 << 10;
+
 impl Codecs {
+    /// The states a reader's property-block fetches decode with, which the reader keeps for its
+    /// lifetime: a zstd pair is pulled in pieces, so what the decoder keeps is bounded by its
+    /// declared window and not by the largest block fetched.
+    pub(crate) fn pieced() -> Codecs {
+        Codecs {
+            pieced: true,
+            ..Codecs::default()
+        }
+    }
+
     /// Release every state but `codec`'s, before a read of a block that declares `codec`.
     pub(crate) fn keep_only(&mut self, codec: Option<Codec>) {
         if codec != Some(Codec::Zlib) {
@@ -359,13 +391,21 @@ fn decompress_one(
         // unvalidated declared size" -- so the cap is set on the decoder before the frame is
         // read, and the read checks it before the allocation.
         Codec::Zstd => {
+            let piece = if codecs.pieced {
+                ZSTD_PIECE
+            } else {
+                usize::MAX
+            };
             let fd = codecs.zstd();
             fd.set_max_window_size(limits.zstd_window_bytes);
             let mut input = stored;
             fd.reset(&mut input)
                 .map_err(|e| zstd_header_fault(e, limits))?;
             exact(
-                |buf| zstd_pull(fd, &mut input, buf).map_err(Corrupt::Zstd),
+                |buf| {
+                    let n = buf.len().min(piece);
+                    zstd_pull(fd, &mut input, &mut buf[..n]).map_err(Corrupt::Zstd)
+                },
                 out,
             )
         }
@@ -462,29 +502,141 @@ fn zstd_pull(
         .map_err(FrameDecoderError::FailedToDrainDecodebuffer)
 }
 
-/// Decode an `embedded` or `inline` block's text.
+/// Decode an `embedded` or `inline` block's text, held in the header as the location `form`.
 ///
 /// §10.3 says white space "is irrelevant and *must* be ignored" for both encodings and the
 /// specification's own embedded example is line-wrapped — but §11.1.6 says the opposite for a
 /// `String` property's character data, whose white space "a compliant decoder must preserve".
-/// Both surfaces are read by the same parser, so stripping happens **here**, at the decode
+/// Both surfaces are read by the same parser, so skipping happens **here**, at the decode
 /// site, and never at the reader.
-pub(crate) fn decode_text(text: &str, encoding: crate::xisf::block::Encoding) -> Result<Vec<u8>> {
-    use crate::xisf::block::Encoding;
+///
+/// One buffer is allocated, at the length [`text_len`] gives, and filled from `text` as it
+/// stands: no copy of the text with its white space removed is made. Every failure is
+/// `Malformed`, and the message names `form`.
+pub(crate) fn decode_text(text: &str, encoding: Encoding, form: HeldForm) -> Result<Vec<u8>> {
+    let form = form_name(form);
     match encoding {
         Encoding::Hex => crate::xisf::block::decode_hex(text)
-            .map_err(|()| Error::malformed("embedded block is not lowercase Base16")),
-        Encoding::Base64 => {
-            use base64::Engine as _;
-            let stripped: Vec<u8> = text
-                .bytes()
-                .filter(|b| !crate::xisf::scalars::is_xml_space(*b))
-                .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(stripped)
-                .map_err(|e| Error::malformed(format!("embedded block is not Base64: {e}")))
+            .map_err(|()| Error::malformed(format!("{form} block is not lowercase Base16"))),
+        Encoding::Base64 => decode_base64(text)
+            .map_err(|e| Error::malformed(format!("{form} block is not Base64: {e}"))),
+    }
+}
+
+/// The length an `embedded` or `inline` block's text decodes to, counted without decoding and
+/// without allocating, or `None` for text whose count of characters that are not white space
+/// spells no whole number of bytes: an odd count in Base16, or one that is not a multiple of
+/// four in Base64.
+///
+/// Only the count is judged. A character outside the alphabet, or padding out of place, is
+/// found by [`decode_text`], and for such text the length here is an upper bound rather than
+/// the length of anything.
+pub(crate) fn text_len(text: &str, encoding: Encoding) -> Option<usize> {
+    match encoding {
+        Encoding::Hex => crate::xisf::block::hex_len(text),
+        Encoding::Base64 => base64_len(text),
+    }
+}
+
+/// The location form a message names.
+pub(crate) fn form_name(form: HeldForm) -> &'static str {
+    match form {
+        HeldForm::Inline => "inline",
+        HeldForm::Embedded => "embedded",
+    }
+}
+
+/// The length Base64 `text` decodes to: three bytes for every four characters that are not
+/// white space, less the padding at the end.
+fn base64_len(text: &str) -> Option<usize> {
+    let mut count = 0usize;
+    // The last two characters that are not white space, the latest in `last.1`.
+    let mut last = (0u8, 0u8);
+    for b in text
+        .bytes()
+        .filter(|b| !crate::xisf::scalars::is_xml_space(*b))
+    {
+        count += 1;
+        last = (last.1, b);
+    }
+    if !count.is_multiple_of(4) {
+        return None;
+    }
+    let padding = match last {
+        (b'=', b'=') => 2,
+        (_, b'=') => 1,
+        _ => 0,
+    };
+    // A count of four or more, if any padding was seen, so this cannot go below zero.
+    Some(count / 4 * 3 - padding)
+}
+
+/// How many characters of Base64 are decoded at a time: a multiple of four, so every chunk is
+/// whole quads, and a fixed stack array, so skipping white space allocates nothing.
+const BASE64_CHUNK: usize = 1024;
+
+/// Why Base64 text did not decode.
+enum Base64Fault {
+    /// The count of characters that are not white space is not a multiple of four.
+    Length,
+    /// The engine refused a chunk.
+    Engine(base64::DecodeSliceError),
+    /// Padding before the end of the text.
+    Padding,
+}
+
+impl std::fmt::Display for Base64Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Base64Fault::Length => f.write_str(
+                "its length in characters that are not white space is not a multiple of four",
+            ),
+            Base64Fault::Engine(e) => write!(f, "{e}"),
+            Base64Fault::Padding => f.write_str("padding appears before the end of the text"),
         }
     }
+}
+
+/// Decode Base64 from `text` as it stands, skipping white space through a fixed-size chunk.
+///
+/// The standard engine accepts padding only at the end of what it is given, so each chunk but
+/// the last is refused if it holds any: decoded whole, the text would have been refused there.
+/// The chunks are whole quads, so every byte decodes as it would from the whole text, and the
+/// last chunk is the one whose trailing bits the engine requires to be canonical.
+fn decode_base64(text: &str) -> std::result::Result<Vec<u8>, Base64Fault> {
+    use base64::Engine as _;
+    let engine = &base64::engine::general_purpose::STANDARD;
+    let len = base64_len(text).ok_or(Base64Fault::Length)?;
+    let mut out = vec![0u8; len];
+    let mut written = 0usize;
+    let mut chunk = [0u8; BASE64_CHUNK];
+    let mut filled = 0usize;
+    for b in text
+        .bytes()
+        .filter(|b| !crate::xisf::scalars::is_xml_space(*b))
+    {
+        if filled == BASE64_CHUNK {
+            // Another character follows, so this chunk is not the last.
+            if chunk.contains(&b'=') {
+                return Err(Base64Fault::Padding);
+            }
+            written += engine
+                .decode_slice(chunk, &mut out[written..])
+                .map_err(Base64Fault::Engine)?;
+            filled = 0;
+        }
+        chunk[filled] = b;
+        filled += 1;
+    }
+    written += engine
+        .decode_slice(&chunk[..filled], &mut out[written..])
+        .map_err(Base64Fault::Engine)?;
+    // `len` is exact for text the engine accepts; it is checked rather than trusted so that a
+    // shorter decode can never hand back a zeroed tail.
+    if written != len {
+        return Err(Base64Fault::Padding);
+    }
+    Ok(out)
 }
 
 /// Reads the stored block **straight from the source**, bounded by what is left of it.
@@ -1088,5 +1240,143 @@ impl ZstdOutput {
             }
         }
         Ok(filled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// What the pixel path decoded before the text decoders lost their white-space-stripped
+    /// copy: strip, then hand the whole to the engine. Kept here as the oracle the decoders are
+    /// held to, byte for byte and refusal for refusal.
+    fn stripped_then_decoded(text: &str) -> Option<Vec<u8>> {
+        let stripped: Vec<u8> = text
+            .bytes()
+            .filter(|b| !crate::xisf::scalars::is_xml_space(*b))
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(stripped)
+            .ok()
+    }
+
+    /// Insert XML white space into `text` at a stride, so that chunk boundaries fall at every
+    /// offset into the characters that are not white space.
+    fn spaced(text: &str, stride: usize) -> String {
+        let mut out = String::new();
+        for (i, c) in text.chars().enumerate() {
+            if stride > 0 && i % stride == 0 {
+                out.push_str([" ", "\n", "\t", "\r\n"][i / stride % 4]);
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    /// The chunked decode is the whole-text decode, for every length across three chunk
+    /// boundaries and white space at several strides, and its length is the decoded length.
+    #[test]
+    fn the_chunked_base64_decode_is_the_whole_text_decode() {
+        let engine = &base64::engine::general_purpose::STANDARD;
+        for len in (0..40).chain([766, 767, 768, 769, 770, 1535, 1536, 1537, 2303, 2304, 2305]) {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
+            let text = engine.encode(&bytes);
+            for stride in [0, 1, 3, 1024, 1025] {
+                let text = spaced(&text, stride);
+                assert_eq!(base64_len(&text), Some(len), "len {len}, stride {stride}");
+                let got = decode_text(&text, Encoding::Base64, HeldForm::Embedded)
+                    .unwrap_or_else(|e| panic!("len {len}, stride {stride}: {e}"));
+                assert_eq!(got, bytes, "len {len}, stride {stride}");
+            }
+        }
+    }
+
+    /// Every refusal the whole-text decode makes, the chunked decode makes, and nothing else:
+    /// each one-character change of a valid text, at its start, its end and a chunk boundary, is
+    /// accepted or refused alike and accepted to the same bytes.
+    #[test]
+    fn the_chunked_base64_decode_refuses_what_the_whole_text_decode_refuses() {
+        let engine = &base64::engine::general_purpose::STANDARD;
+        for len in [1usize, 2, 3, 4, 767, 768, 769] {
+            let text = engine.encode((0..len).map(|i| i as u8).collect::<Vec<u8>>());
+            let n = text.len();
+            let mut sites = vec![0, n - 1, n.saturating_sub(2), n / 2];
+            sites.extend([1023, 1024, 1025].into_iter().filter(|&k| k < n));
+            for at in sites {
+                for c in *b"=*A/- " {
+                    let mut changed = text.clone().into_bytes();
+                    changed[at] = c;
+                    let changed = String::from_utf8(changed).expect("ASCII");
+                    let mut ours = decode_text(&changed, Encoding::Base64, HeldForm::Inline).ok();
+                    let theirs = stripped_then_decoded(&changed);
+                    assert_eq!(ours, theirs, "len {len}, {:?} at {at}", c as char);
+                    // Removing the character instead.
+                    let mut removed = changed.clone().into_bytes();
+                    removed.remove(at);
+                    let removed = String::from_utf8(removed).expect("ASCII");
+                    ours = decode_text(&removed, Encoding::Base64, HeldForm::Inline).ok();
+                    assert_eq!(
+                        ours,
+                        stripped_then_decoded(&removed),
+                        "len {len}, cut at {at}"
+                    );
+                }
+            }
+        }
+        // Padding before the end of the text, inside one chunk and at a chunk boundary.
+        for text in [
+            "QQ==QUJD".to_owned(),
+            "QUJD".repeat(256) + "QQ==",
+            "QUJD".repeat(255) + "QQ==QUJD",
+        ] {
+            assert_eq!(
+                stripped_then_decoded(&text).is_some(),
+                text.ends_with("QQ==")
+            );
+            assert_eq!(
+                decode_text(&text, Encoding::Base64, HeldForm::Inline).ok(),
+                stripped_then_decoded(&text),
+                "{} characters",
+                text.len()
+            );
+        }
+    }
+
+    /// The length is counted from the characters that are not white space, less the padding at
+    /// the end, and refused only for a count that is not a multiple of four.
+    #[test]
+    fn the_base64_length_is_counted_without_decoding() {
+        assert_eq!(base64_len(""), Some(0));
+        assert_eq!(base64_len("\n \t"), Some(0));
+        assert_eq!(base64_len("QUJD"), Some(3));
+        assert_eq!(base64_len("QUI="), Some(2));
+        assert_eq!(base64_len("QQ=="), Some(1));
+        assert_eq!(base64_len("Q Q\n=\t="), Some(1));
+        assert_eq!(
+            base64_len("QU*D"),
+            Some(3),
+            "a character outside the alphabet is the decode's"
+        );
+        assert_eq!(base64_len("QUJ"), None);
+        assert_eq!(base64_len("QUJDQ"), None);
+        assert_eq!(text_len("abc", Encoding::Hex), None);
+        assert_eq!(text_len("ab cd", Encoding::Hex), Some(2));
+    }
+
+    /// The messages name the location form the text was held in.
+    #[test]
+    fn a_text_decoders_message_names_its_location_form() {
+        for (encoding, text) in [(Encoding::Base64, "QU*D"), (Encoding::Hex, "zz")] {
+            for (form, name) in [
+                (HeldForm::Inline, "inline"),
+                (HeldForm::Embedded, "embedded"),
+            ] {
+                let message = decode_text(text, encoding, form)
+                    .expect_err(text)
+                    .to_string();
+                assert!(message.contains(name), "{message}");
+            }
+        }
     }
 }

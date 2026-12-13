@@ -6,6 +6,9 @@
 //! constructor's own header parse is subject to it: an option that reached the reader only
 //! after construction would let this fixture through.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 mod common;
 
 use std::io::Cursor;

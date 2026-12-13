@@ -12,7 +12,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use astroframe::{DecodeOptions, EqualLengthSubblocks, Limits};
+use astroframe::{DecodeOptions, EqualLengthSubblocks, Limits, Reader, Source};
 
 /// Where the general allocation bound comes from.
 ///
@@ -153,11 +153,20 @@ impl AllocationRun {
 /// window had it reserved outright when the reused decoder was reset, and everything else on
 /// top pushed the run over the bound. 2²⁰ is the decoded-output cap again —
 /// no window the fuzz reader could legitimately need is larger than the output it may produce.
+///
+/// **The two property-block caps move for the reason the geometry caps do**, and by the same
+/// cut: 2¹⁸ bytes for one block is the geometry pair's 2¹⁸ samples, and the total is two such
+/// blocks. `xisf_property_blocks` is allowed three times the total on top of the general bound
+/// ([`property_blocks_bound`]), so at the shipped 256 MiB its allowance would be 768 MiB and
+/// assert nothing. At 2¹⁹ the term is 1.5 MiB, small beside the 8 MiB header-cap term. Neither
+/// cap governs a pixel buffer, so no other target's bound moves with them.
 pub fn limits() -> Limits {
     let mut limits = Limits::default();
     limits.total_samples = 1 << 18;
     limits.decoded_output_bytes = 1 << 20;
     limits.zstd_window_bytes = 1 << 20;
+    limits.property_block_bytes = 1 << 18;
+    limits.property_blocks_total_bytes = 1 << 19;
     limits
 }
 
@@ -186,6 +195,39 @@ pub fn bound(input_len: usize) -> usize {
     ALLOC_MULTIPLE
         .saturating_mul(input_len)
         .saturating_add(limits().xml_header_bytes as usize)
+}
+
+/// `xisf_property_blocks`'s bound: the general [`bound`] plus three times the
+/// `property_blocks_total_bytes` cap in force.
+///
+/// Three times the total is what one reader's lifetime of fetches may allocate: a fetch holds
+/// at most three buffers (stored, decompressed, unshuffled), each no larger than the charge it
+/// was admitted under, and the charges of every admitted fetch sum to at most the total. The
+/// header walk is the general bound's, unchanged. The bound is **per reader**: the target
+/// measures its seekable walk and its forward-only walk separately, each parsing the header
+/// once, as every other target's one walk does.
+pub fn property_blocks_bound(input_len: usize) -> usize {
+    let total = usize::try_from(limits().property_blocks_total_bytes).unwrap_or(usize::MAX);
+    bound(input_len).saturating_add(total.saturating_mul(3))
+}
+
+/// Fetch every block-valued property each image's header reports, in document order.
+///
+/// Every `Block` value is fetched, a description reached through several `<Reference>`
+/// elements once per occurrence, since that repetition is what the total cap exists to bound.
+/// The result is dropped at once: the oracle counts what was allocated, not what is held.
+/// Errors are outcomes, as in [`walk_headers`], and a failed fetch does not end the walk.
+pub fn fetch_every_block<S: Source>(reader: &mut Reader<S>) {
+    while matches!(reader.next_image(), Ok(true)) {
+        let Ok(header) = reader.current_header() else {
+            break;
+        };
+        for property in header.properties().iter() {
+            if let Some(block) = property.value().as_block() {
+                let _ = reader.read_property_block(block);
+            }
+        }
+    }
 }
 
 /// Fold one image occurrence's declared geometry onto `decode_alloc`'s geometry-implied term.
@@ -260,6 +302,35 @@ pub fn walk_headers(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The general bound carries no property-block term: `xisf_header` and the `decode_*`
+    /// targets keep the bound they had before `xisf_property_blocks` existed.
+    #[test]
+    fn the_general_bound_carries_no_property_block_term() {
+        let header = limits().xml_header_bytes as usize;
+        assert_eq!(bound(0), header);
+        assert_eq!(bound(1000), ALLOC_MULTIPLE * 1000 + header);
+    }
+
+    /// `xisf_property_blocks`'s bound is the general one plus three times the total cap.
+    #[test]
+    fn the_property_blocks_bound_adds_three_times_the_total_cap() {
+        let total = limits().property_blocks_total_bytes as usize;
+        assert_eq!(property_blocks_bound(1000), bound(1000) + 3 * total);
+    }
+
+    /// Both property-block caps are tightened, and the term they set stays small beside the
+    /// header-cap term, so the target's oracle is still dominated by what it shares with the
+    /// others.
+    #[test]
+    fn both_property_block_caps_are_tightened_below_the_header_term() {
+        let shipped = Limits::default();
+        let fuzz = limits();
+        assert!(fuzz.property_block_bytes < shipped.property_block_bytes);
+        assert!(fuzz.property_blocks_total_bytes < shipped.property_blocks_total_bytes);
+        assert!(fuzz.property_block_bytes <= fuzz.property_blocks_total_bytes);
+        assert!(3 * fuzz.property_blocks_total_bytes <= fuzz.xml_header_bytes / 4);
+    }
 
     /// One occurrence is charged at most the decoded-output cap, since `read_image()` refuses a
     /// larger destination before allocating it.

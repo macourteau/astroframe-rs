@@ -16,6 +16,142 @@ A *decline* is not a decode: a position the crate refuses with a stated reason h
 output to move. Entries that change what is declined say so, because that is visible to a
 caller even though no sample changes.
 
+## [Unreleased]
+
+**Decoded output does not move.** The reader's files are regrouped behind a feature and no
+arithmetic, cap, error class or validation order changed: step 1 of the normalization is one
+crate-private function with the body it had, and the FITS value lexers, the keyword packing and
+the text-level `HIERARCH` fold moved to `src/keyword_text.rs` with their bodies unchanged.
+Compared: the 0.4.1 suite, unchanged in what it asserts, under the default set, under
+`read,write,fits,xisf`, and under `read,fits,xisf,checksum`, the exhaustive
+`tests/normalization.rs` included, which also runs with no feature at all.
+
+**Reported keywords move for three shapes of commentary,** listed under Breaking. No sample, no
+geometry, no decline and no error class moves with them, except that a FITS header whose
+`COMMENT`, `HISTORY` or blank-named record held `= ` followed by text no value parser accepts
+was `Malformed` and is read. `tests/commentary.rs` holds one hand-built fixture per rule.
+
+**Reported properties move for block-valued XISF properties,** listed under Breaking: a
+`<Property>` whose value is a data block was `PropertyValue::Unavailable` and is
+`PropertyValue::Block` or `PropertyValue::Unavailable(reason)`. That is a breaking change to
+reported metadata. The header phase reads no byte of a property block and parses none of its
+stored-form attributes, so no sample, no geometry, no decline and no error class moves with it:
+the pixel path's `byteOrder` grammar is the function the property path calls, with its body
+unchanged. Compared: the suite before and after the change, `tests/normalization.rs` included,
+under `--all-features`, and the 32-combination feature powerset. `tests/property_blocks.rs`
+holds the hand-built fixtures.
+
+**The bytes of a block-valued property held in the header can be fetched,** listed under Added.
+The fetch shares the Base64 and Base16 decoders with the pixel path's `embedded` blocks, and
+those decoders read the text in place instead of from a copy with its white space removed. That
+changes which allocation holds the decoded bytes and nothing else: no decoded byte, no refusal
+and no error class moves. Compared: unit tests holding the in-place decoders to the
+stripped-copy decode they replace, byte for byte and refusal for refusal, over every length
+across three of the Base64 decoder's chunk boundaries, white space at five strides, every
+one-character change and deletion at the text's ends and chunk boundaries, and every Base16
+text of up to four characters over digits, refusals and white space; and the suite before and
+after the change, `tests/normalization.rs` included, under `--all-features` and under
+`read,write,fits,xisf`. The two property-block caps are new fields of `Limits` and govern
+nothing but the fetch.
+
+**The bytes of an attached property block can be fetched, and a list of them in one call,**
+listed under Added. The fetch reads an attachment through the cursor the pixel blocks use, so on
+a sequential source the order of pixel reads and fetches is the caller's, and a pixel block a
+fetch has passed is `Unsupported` as any block behind the cursor is. The pixel path itself reads
+as it did: the sequential source's check of a target position (behind the cursor, or further
+ahead than `skipped_block_bytes`) is one function that `seek_to` and the fetch both call, with
+the refusals, their classes and their messages unchanged. Compared: the suite before and after
+the change, `tests/normalization.rs` included, under `--all-features` and under
+`read,write,fits,xisf`.
+
+**Across the property-block work, no decoded sample moves.** It moves reported metadata only.
+The exhaustive `tests/normalization.rs` is unchanged and passes, and the corpus comparison is
+unchanged: `tests/corpus_digests.rs`, run over the corpus at 0.4.1 and at the head of each
+property-block step, wrote 5,910 lines each, and every diff against 0.4.1 is empty. The
+documented `--ignored` corpus sweep passed, its XISF-against-FITS and `fitsrs` differentials
+included.
+
+**What moves is breaking, and the 0.5.0 bump carries it,** listed under Breaking: the
+`read` gate, the three commentary rules and the report of a block-valued property, the shape of
+`PropertyValue::Unavailable` among it. None of this is released on its own: 0.5.0 is the
+release that ships the writer, and the version stays 0.4.1 until then.
+
+### Breaking
+
+- **A block-valued XISF property reports its description.** `PropertyValue::Unavailable` was a
+  unit variant for every `<Property>` with a `location` and no `value`. It carries a
+  `PropertyUnavailable` reason, and it is reported only for a block this crate does not read:
+  `External` for a `url(…)` or `path(…)` location, `InvalidDeclared` for a declaration that
+  cannot be read (a `location` that is not a §10.3 form, an inline encoding other than `base64`
+  or `hex`, `embedded` with no `Data` child or no readable `encoding`, a `byteOrder` other than
+  `little` or `big`, a vector type without a readable `length`, a matrix type without readable
+  `rows` and `columns`). Every other block-valued property is `PropertyValue::Block`, a
+  `PropertyBlock` reporting its `dimensions()`, `byte_order()` and attachment `position()`. A
+  match on `PropertyValue::Unavailable` no longer compiles and becomes
+  `PropertyValue::Unavailable(_)`, and `as_str()` answers `None` as before for both.
+- **A FITS record named `COMMENT`, `HISTORY` or blank is commentary whatever follows the name**
+  (FITS 4.0 §4.4.2.4). `COMMENT = 'x' / y` was a keyword with the value `x` and the comment `y`.
+  It is `ValueKind::Commentary` with an empty value and the text `= 'x' / y`: bytes 9 to 80,
+  trimmed at the end.
+- **An XISF `COMMENT` or `HISTORY` keyword with an empty value is `ValueKind::Commentary`,** and
+  so is a keyword with an empty `name` and an empty value. Each was `ValueKind::Other`. The
+  value stays empty and the text stays in `comment`, the empty text when the element has no
+  such attribute. An empty value is a `value` attribute that is absent, empty or ASCII blanks
+  only. `value="''"` is the null string and stays a valued keyword.
+- **The reading API sits behind a `read` feature, on by default.** `Reader`, `Chunk`, `Chunks`,
+  `DecodeOptions`, `EqualLengthSubblocks`, `Source`, `Sequential`, `Seekable` and `Image` exist
+  under it. A build with `default-features = false, features = ["fits"]` has no `Reader` until
+  it adds `"read"`: a compile error naming `Reader`, fixed by one word. `fits` and `xisf` gate
+  no public item, as before, and a file in a format the build lacks is `Unsupported`.
+
+### Changed
+
+- **A `write` feature exists, on by default.** It enables `lz4_flex`'s `safe-encode` when `xisf`
+  has brought that crate in, and gates no item of this version.
+- **The examples live in `examples/read/`** under the names they had, each declared in
+  `Cargo.toml`. `cargo run --example 01_header` is unchanged.
+
+### Added
+
+- `PropertyValue::Block`, `PropertyValue::Bytes`, `PropertyValue::as_block` and
+  `PropertyValue::as_bytes`, and the types `PropertyBlock`, `BlockBytes`, `BlockDimensions`,
+  `ByteOrder` and `PropertyUnavailable`, in every configuration. A header never holds `Bytes`.
+- `PropertyType::as_str`, the §8.4.4 name of a property type, in every configuration: the
+  primary name for a type the specification defines, whichever spelling the file used, and the
+  carried text for `PropertyType::Other`.
+- `Reader::read_property_block`, under `read`: the bytes of a block-valued property one of the
+  reader's headers reported, as `BlockBytes`. They are the uncompressed block of XISF §10.4,
+  verified, decompressed and unshuffled as the file declares, with no byte swapped and no
+  number decoded. A block held in the header (`inline` or `embedded`) fetches from any source at
+  any time. An attached block is read at its `position()`: a seekable source reaches it at any
+  time, and a sequential one reaches it ahead of the cursor by read-and-discard, under
+  `skipped_block_bytes`, and refuses it behind the cursor as `Unsupported`. A description from
+  another reader is `InvalidRequest`. The fetch validates in a fixed order: the request, the
+  stored-form attributes, the sizes, the per-block cap, the source, the total, then the bytes.
+- `Reader::read_property_blocks`, under `read`: every `Block` value of a list the caller owns
+  replaced by the `Bytes` `read_property_block` returns for it, every other value and field left
+  as it was. Blocks held in the header are fetched first, in list order, then attachments in
+  ascending `position()`, so a sequential source serves a list whose attachments are out of
+  order. Values sharing one description are fetched once, one read and one charge. The first
+  failing fetch ends the call with that fetch's error, the values before it replaced.
+- `Limits::property_block_bytes` (64 MiB) and `Limits::property_blocks_total_bytes` (256 MiB),
+  with `with_property_block_bytes` and `with_property_blocks_total_bytes`. The first bounds one
+  block's stored and decoded sizes, each; the second bounds the sum of every fetch a reader
+  admits, each charged the larger of its two sizes when it is admitted, whether or not it then
+  succeeds. Neither image cap governs a property block.
+
+### Documentation
+
+- The library design states the property-block amendments the property-blocks design records:
+  the fetches in the API diagram, the forward-only rule for property blocks, block-stored values
+  in the format support matrix, the two caps, the seventh fuzz target and its oracle term, I4
+  for property-block buffers, and the deferred entries on raw block bytes and on decoding block
+  values.
+- The README and the crate documentation describe block-valued properties, the two fetches and
+  the two caps.
+- The corpus tier fetches every property block in the corpus, reproducing the counts of the
+  property-blocks design's § Problem: `corpus::every_property_block_fetches_and_the_counts_hold`.
+
 ## [0.4.1] — 2026-11-10
 
 **Decoded output does not move.** The one library change reuses buffers across reads. Every

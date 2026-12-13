@@ -22,6 +22,9 @@
 //! harness runs `#[test]`s on parallel threads, so a second test building its fixture lands in
 //! the counter this one just reset.
 
+// The reading API exists under `read`; without it this file compiles to nothing.
+#![cfg(feature = "read")]
+
 #[path = "common/alloc.rs"]
 mod alloc;
 mod common;
@@ -65,6 +68,12 @@ fn header_parsing_stays_within_the_fuzz_oracles_allocation_bound() {
     one_large_property_reached_through_many_in_image_references();
     an_unrecognized_property_type_reached_through_many_in_image_references();
     large_attributes_on_a_shared_image();
+
+    // Criterion *Header allocation keeps its bound*, for block-valued properties.
+    the_smallest_block_valued_element_repeated();
+    one_large_inline_block_reached_through_many_references();
+    a_full_subblocks_list_on_a_referenced_property();
+    the_header_text_is_not_kept_after_construction();
 
     // The property, not the list. See the section at the end of this file.
     growth_along_root_references();
@@ -184,6 +193,105 @@ fn an_unrecognized_property_type_reached_through_many_in_image_references() {
         "4k in-image references to a 48 KB property type",
         &property_reached_by_references(&format!(r#"type="{}" value="v""#, "T".repeat(48_000))),
         32.0,
+    );
+}
+
+/// Criterion *Header allocation keeps its bound*: **the smallest block-valued element,
+/// repeated to the element cap.**
+///
+/// The per-element shape of the family, with a block description added to each element: a
+/// `location` whose form reads and a type with no dimensions to state, so every one of 99 000
+/// elements is reported as a `Block`, each with its own small shared description and an empty
+/// held text. What is asserted is that the description is small beside the element it
+/// describes: the shape stays inside the oracle's bound, as its `<A/>` sibling does.
+fn the_smallest_block_valued_element_repeated() {
+    let element = r#"<Property id="a" type="b" location="inline:hex"/>"#;
+    let images = format!(
+        r#"<Image geometry="1:1:1" sampleFormat="UInt16" location="embedded"><Data encoding="base64">AAA=</Data>{}</Image>"#,
+        element.repeat(99_000)
+    );
+    measure_multiplied(
+        "99k smallest block-valued properties",
+        &Unit::new().xml(&images).build(),
+        24.0,
+    );
+}
+
+/// Criterion *Header allocation keeps its bound*: **one large inline block reached through
+/// 4096 in-image references.**
+///
+/// The block twin of `one_large_property_reached_through_many_in_image_references`, and it
+/// measures what that one does: the encoded text of a block held in the header is kept for the
+/// fetch, once per element, and the occurrences share the one description that holds it.
+/// Copied per occurrence it would be 4096 copies of 48 KB.
+fn one_large_inline_block_reached_through_many_references() {
+    measure_multiplied(
+        "4k in-image references to one 48 KB inline block",
+        &inline_block_reached_by_references(),
+        26.0,
+    );
+}
+
+/// One root-level inline `UI8Vector` of 48 000 Base64 characters, reached by 4096 in-image
+/// references.
+fn inline_block_reached_by_references() -> Vec<u8> {
+    let refs = r#"<Reference ref="p"/>"#.repeat(4096);
+    Unit::new()
+        .xml(&format!(
+            r#"<Property uid="p" id="P" type="UI8Vector" length="36000" location="inline:base64">{}</Property><Image geometry="1:1:1" sampleFormat="UInt16" location="embedded"><Data encoding="base64">AAA=</Data>{refs}</Image>"#,
+            "A".repeat(48_000)
+        ))
+        .build()
+}
+
+/// Criterion *Header allocation keeps its bound*: **a `subblocks` attribute at the
+/// `Subblock count` cap, on a property reached through 4096 references.**
+///
+/// The property twin of `a_full_subblocks_list_on_a_shared_image`. The header phase keeps the
+/// attribute as verbatim shared text for the fetch to parse, so neither a parsed list nor a
+/// copy of the text is made per occurrence.
+fn a_full_subblocks_list_on_a_referenced_property() {
+    let list = vec!["1,1"; 4096].join(":");
+    measure_multiplied(
+        "4096 subblocks on a property x 4096 references",
+        &property_reached_by_references(&format!(
+            r#"type="UI8Vector" length="4096" compression="zlib:4096" subblocks="{list}" location="attachment:1048576:4096""#
+        )),
+        32.0,
+    );
+}
+
+/// **A constructed reader keeps no header text** beyond what it reports.
+///
+/// The fetch of a block held in the header decodes the element's own text, which the
+/// description keeps; nothing else of the header survives construction. The fixture carries a
+/// mebibyte of character data in an element this crate does not read, beside block-valued
+/// properties in each location form, and what the reader still holds once it is built is a
+/// small fraction of that mebibyte. A reader that kept the header to serve fetches would hold
+/// all of it.
+fn the_header_text_is_not_kept_after_construction() {
+    let unread = "n".repeat(1 << 20);
+    let unit = Unit::new()
+        .xml(&format!("<Notes>{unread}</Notes>"))
+        .attached(
+            r#"<Image geometry="1:1:1" sampleFormat="UInt16" {loc}><Property id="A" type="String" location="attachment:1048576:16"/><Property id="I" type="String" location="inline:hex">00ff</Property><Property id="E" type="String" location="embedded"><Data encoding="base64">AAA=</Data></Property></Image>"#,
+            vec![0u8; 2],
+        )
+        .build();
+    let cursor = Cursor::new(unit.clone());
+    alloc::reset();
+    let reader = Reader::seekable(cursor).expect("the unit constructs");
+    let retained = alloc::live();
+    drop(reader);
+    println!(
+        "header text kept after construction: input {} retained {retained}",
+        unit.len()
+    );
+    assert!(
+        retained < 64 << 10,
+        "a reader over a {}-byte header retains {retained} bytes after construction: the \
+         header text is being kept",
+        unit.len()
     );
 }
 
