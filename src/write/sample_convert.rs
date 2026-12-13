@@ -287,7 +287,6 @@ impl Function {
     /// Replaces the contents of `out` with the function of each sample of `run`, in order.
     /// `false`, with `out` untouched, when `run` is not of the input format or `out` not of the
     /// output format.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn convert(&self, run: SampleSlice<'_>, out: &mut Samples) -> bool {
         self.0.convert(run, out)
     }
@@ -306,14 +305,12 @@ impl fmt::Debug for Function {
 trait Stage: Send + Sync {
     fn input(&self) -> SampleFormat;
     fn output(&self) -> SampleFormat;
-    #[cfg_attr(not(test), allow(dead_code))]
     fn convert(&self, run: SampleSlice<'_>, out: &mut Samples) -> bool;
 }
 
 /// `convert`, from `I` to `O`. The loop over a run is here, monomorphized around the function,
 /// and the function sees one sample at a time.
 struct Elementwise<I, O, F> {
-    #[cfg_attr(not(test), allow(dead_code))]
     convert: F,
     types: PhantomData<fn(I) -> O>,
 }
@@ -338,7 +335,6 @@ impl<I: Sample, O: Sample, F: Fn(I) -> O + Send + Sync> Stage for Elementwise<I,
 }
 
 /// The buffer inside `samples`, when it holds samples of `O`.
-#[cfg_attr(not(test), allow(dead_code))]
 fn buffer<O: Sample>(samples: &mut Samples) -> Option<&mut Vec<O>> {
     let any: &mut dyn Any = match samples {
         Samples::U8(v) => v,

@@ -323,6 +323,7 @@ pub use spec::{Document, FeedOrder, ImageSpec};
 #[cfg(feature = "write")]
 pub use write::{
     BlockLocation, Cause, Change, Checksum, Codec, Compression, Conformance, Conversion,
-    ConvertContext, Effect, Finding, FitsLayout, FitsStringPadding, ImageReport, Residency,
-    SampleConverter, SinkKind, Subblocks, Subject, Supply, WriteOptions, WritePlan, WriteReport,
+    ConvertContext, Effect, Finding, FitsLayout, FitsStringPadding, ImageReport, NoObserver,
+    Residency, SampleConverter, SampleObserver, SinkKind, Subblocks, Subject, Supply, WriteOptions,
+    WritePlan, WriteReport, Writer,
 };

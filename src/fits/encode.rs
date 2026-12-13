@@ -431,6 +431,39 @@ fn commentary(name: &str, text: &str, spans: bool) -> Result<Layout, Unfit> {
     })
 }
 
+/// The `END` record: the name, then blanks in bytes 9 to 80 (§4.4.1.1).
+const END: Record = {
+    let mut end = [b' '; RECORD];
+    end[0] = b'E';
+    end[1] = b'N';
+    end[2] = b'D';
+    end
+};
+
+/// One header block (§3.1).
+const BLOCK: usize = 2880;
+
+/// Header steps 1 to 3 and 5 into `out`: each card's records, in order, as [`lay_out`] gives
+/// them, then `END` and ASCII spaces to the 2880-byte boundary (§3.3.1). Returns the records
+/// written, `END` included. A card no record holds adds none: the plan kept only cards that
+/// lay out, and the caller compares the count with the plan's.
+pub(crate) fn header<'a>(cards: impl IntoIterator<Item = Card<'a>>, out: &mut Vec<u8>) -> u64 {
+    let start = out.len();
+    let mut records = 0u64;
+    for card in cards {
+        if let Ok(layout) = lay_out(&card) {
+            for record in &layout.records {
+                out.extend_from_slice(record);
+                records += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&END);
+    let fill = (BLOCK - (out.len() - start) % BLOCK) % BLOCK;
+    out.resize(out.len() + fill, b' ');
+    records + 1
+}
+
 /// The bytes `trim_ascii_end` removes: space, tab, line feed, form feed, carriage return.
 pub(crate) fn is_trimmed(b: u8) -> bool {
     b.is_ascii_whitespace()

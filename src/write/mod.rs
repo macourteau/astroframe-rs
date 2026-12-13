@@ -6,15 +6,20 @@
 //! what it is given, and the plan reports what it cannot carry out.
 
 mod convert;
+mod observe;
 mod plan;
 mod sample_convert;
+mod samples;
+mod writer;
 
 pub use convert::ConvertContext;
+pub use observe::{NoObserver, SampleObserver};
 pub use plan::{
     Cause, Change, Effect, Finding, ImageReport, Residency, SinkKind, Subject, Supply, WritePlan,
     WriteReport,
 };
 pub use sample_convert::{Conversion, SampleConverter};
+pub use writer::Writer;
 
 use std::fmt;
 use std::sync::Arc;

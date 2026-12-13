@@ -1,0 +1,1274 @@
+//! The writer: [`Writer`], the three openers on [`WritePlan`] that are its only constructors,
+//! the two one-call forms on [`WriteOptions`], station 3 of the write validation order, and the
+//! writer's internal checks.
+//!
+//! The writer executes the plan. It holds no rule that can refuse: every decision about what is
+//! written, and in which card, was made in `plan.rs`, and what is checked here is only what
+//! depends on the samples supplied (station 3) and the writer's own arithmetic (the internal
+//! checks, which no correct build fails).
+
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use super::observe::{NoObserver, SampleObserver};
+use super::plan::{
+    CONVERSION_SCRATCH, FITS_BLOCK, FitsHeader, RUN_BUFFER, SinkKind, Supply, WritePlan,
+    WriteReport,
+};
+use super::samples::{part, store};
+use super::{
+    BlockLocation, Checksum, Compression, Conformance, FitsLayout, FitsStringPadding, WriteOptions,
+};
+use crate::error::{Error, Result};
+use crate::header::{Format, PixelStorage};
+use crate::metadata::ByteOrder;
+use crate::samples::{SampleFormat, SampleSlice, Samples};
+use crate::spec::{Document, FeedOrder};
+
+// ------------------------------------------------------------------ the one-call forms
+
+impl WriteOptions {
+    /// Writes a document of one image to `sink`, forward-only, from its samples held whole:
+    /// [`plan`](Self::plan), then [`WritePlan::sequential`], [`Writer::write_image`] and
+    /// [`Writer::finish`].
+    ///
+    /// It returns the sink and the final report. A sink that is a file the caller created
+    /// exists afterwards whatever the outcome.
+    ///
+    /// # Errors
+    ///
+    /// A refused plan, with the class of its first [`Effect::Refused`](crate::Effect::Refused)
+    /// finding, before the sink is touched. Then [`Error::InvalidRequest`] for a document of more
+    /// than one image, also before the sink is touched. After that, the errors of
+    /// [`WritePlan::sequential`], [`Writer::write_image`] and [`Writer::finish`]:
+    /// [`Error::InvalidRequest`] for samples of the wrong format or length, and [`Error::Io`]
+    /// when the sink fails, an allocation is refused or an internal check fails.
+    pub fn write<W: Write>(
+        &self,
+        sink: W,
+        document: &Document,
+        samples: SampleSlice<'_>,
+    ) -> Result<(W, WriteReport)> {
+        let plan = self.plan(document);
+        plan.admit()?;
+        one_image("WriteOptions::write", &plan)?;
+        let mut writer = plan.sequential(sink)?;
+        writer.write_image(samples)?;
+        writer.finish()
+    }
+
+    /// Writes a document of one image to a file at `path`, from its samples held whole: the same
+    /// as [`write`](Self::write), through [`WritePlan::create`]. It returns the `File`, which
+    /// `finish` has flushed and not synced.
+    ///
+    /// # Errors
+    ///
+    /// A refused plan, with the class of its first [`Effect::Refused`](crate::Effect::Refused)
+    /// finding, then [`Error::InvalidRequest`] for a document of more than one image: both
+    /// before anything is created, so neither leaves a file at `path`. After that, the errors of
+    /// [`WritePlan::create`], [`Writer::write_image`] and [`Writer::finish`].
+    pub fn write_file(
+        &self,
+        path: impl AsRef<Path>,
+        document: &Document,
+        samples: SampleSlice<'_>,
+    ) -> Result<(File, WriteReport)> {
+        let plan = self.plan(document);
+        plan.admit()?;
+        one_image("WriteOptions::write_file", &plan)?;
+        let mut writer = plan.create(path)?;
+        writer.write_image(samples)?;
+        writer.finish()
+    }
+}
+
+/// The one-call forms take one image: a writer of several needs a call per image.
+fn one_image(call: &str, plan: &WritePlan) -> Result<()> {
+    let count = plan.document.images().len();
+    if count == 1 {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{call}: the document holds {count} images; expected exactly one (open a writer with \
+         `WritePlan::sequential`, `seekable` or `create` for several)"
+    )))
+}
+
+// ------------------------------------------------------------------ the openers
+
+impl WritePlan {
+    /// A writer over `sink`, used forward-only: it never seeks.
+    ///
+    /// For a FITS target the opener writes the first header, and a data-less primary, before
+    /// it returns.
+    ///
+    /// # Errors
+    ///
+    /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
+    /// finding, as [`require_lossless`](Self::require_lossless) gives it, before the sink is
+    /// touched: no byte written and no other call made. Then [`Error::Unsupported`] for an XISF
+    /// target, which this version plans and does not yet write, also before the sink is
+    /// touched. Then [`Error::Io`] when an allocation is refused, the bytes written at opening
+    /// fail, or an internal check fails; the sink then holds an unspecified prefix.
+    pub fn sequential<W: Write>(self, sink: W) -> Result<Writer<W>> {
+        self.admit()?;
+        Writer::open(self, sink, None, 0)
+    }
+
+    /// A writer over a sink that can also seek. The positions it writes are relative to where
+    /// the sink stands now, and bytes the sink holds past the end of the written unit are left
+    /// as they are.
+    ///
+    /// A FITS target without `fits_checksum` is written exactly as
+    /// [`sequential`](Self::sequential) writes it, and no seek happens.
+    ///
+    /// # Errors
+    ///
+    /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
+    /// finding, before the sink is touched: no byte written and no seek made. Then
+    /// [`Error::Unsupported`] for an XISF target, which this version plans and does not yet
+    /// write. Then [`Error::Io`] when `stream_position` fails; [`Error::InvalidRequest`] when the
+    /// sink stands where the unit's length does not fit in a `u64` after it; and
+    /// [`Error::Io`] when an allocation is refused, the bytes written at opening fail, or an
+    /// internal check fails.
+    pub fn seekable<W: Write + Seek>(self, mut sink: W) -> Result<Writer<W>> {
+        self.admit()?;
+        let start = sink.stream_position()?;
+        let seek: SeekFn<W> = <W as Seek>::seek;
+        Writer::open(self, sink, Some(seek), start)
+    }
+
+    /// A writer over a file created at `path`: [`seekable`](Self::seekable) over
+    /// [`File::create`]. An existing file is truncated. No temporary name and no rename: those
+    /// are the caller's policy, as is syncing the file `finish` returns. The file is not
+    /// wrapped in a `BufWriter`, since the writer hands it whole buffers.
+    ///
+    /// # Errors
+    ///
+    /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
+    /// finding, before anything is opened: a refused plan leaves no file at `path` and does not
+    /// truncate one there. Then [`Error::Unsupported`] for an XISF target, which this version
+    /// plans and does not yet write, also before anything is opened. Then [`Error::Io`] when the
+    /// file cannot be created, and the errors of [`seekable`](Self::seekable).
+    pub fn create(self, path: impl AsRef<Path>) -> Result<Writer<File>> {
+        self.admit()?;
+        let file = File::create(path)?;
+        self.seekable(file)
+    }
+
+    /// What every opener checks before it touches a sink: the plan is not refused, and its
+    /// target is one this version writes.
+    fn admit(&self) -> Result<()> {
+        if let Some(error) = self.report.refusal() {
+            return Err(error);
+        }
+        match self.report.target() {
+            Format::Fits => Ok(()),
+            Format::Xisf => Err(Error::Unsupported(
+                "cannot write XISF: this version of astroframe plans an XISF write and writes \
+                 FITS only"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the writer
+
+/// `<W as Seek>::seek`, stored beside the sink by `seekable`: how a writer whose `W` is bound
+/// by `Write` alone can seek.
+type SeekFn<W> = fn(&mut W, SeekFrom) -> io::Result<u64>;
+
+/// A caller error on the write path: the call is wrong, and the corrected one succeeds.
+fn invalid(reason: impl Into<String>) -> Error {
+    Error::InvalidRequest(reason.into())
+}
+
+/// The fixed text of every call on a writer that failed earlier.
+const POISONED: &str = "this writer failed earlier and cannot continue";
+
+/// Puts the bytes of a planned document into a sink.
+///
+/// A writer is built by one of the openers of [`WritePlan`] and by nothing else, so every write
+/// is the write a plan described. It owns the sink and the plan. It accepts the samples of each
+/// image in document order, as a whole image with [`write_image`](Self::write_image) or as
+/// runs with [`write_at`](Self::write_at), and advances to the next image by itself when an
+/// image's last sample arrives. [`finish`](Self::finish) is the only way a file is completed,
+/// and returns the sink.
+///
+/// Every misuse is an [`Error::InvalidRequest`] checked before a byte moves, after which the
+/// writer is as it was and the corrected call succeeds. An [`Error::Io`], a failed internal
+/// check, or a panic in a conversion function the plan runs leaves the writer poisoned: every
+/// later call, `finish` included, is [`Error::InvalidRequest`].
+///
+/// Dropping a writer writes nothing to the sink, so a file whose writer is dropped before
+/// `finish` holds what was written up to then.
+#[must_use]
+pub struct Writer<W: Write, O: SampleObserver = NoObserver> {
+    out: Out<W>,
+    plan: WritePlan,
+    #[allow(dead_code)]
+    observer: O,
+    /// Each HDU of the file, in file order.
+    hdus: Vec<Hdu>,
+    /// The image the next samples belong to; the image count once every image is complete.
+    image: usize,
+    /// The samples of `image` accepted so far.
+    done: usize,
+    /// The headers written so far.
+    headers: usize,
+    /// Set by a failed call, and around each call into attached code.
+    poisoned: bool,
+    /// How samples have arrived so far, for the message of a failed internal check.
+    supply: Option<Supply>,
+    /// `S`: an image fed in an order its storage does not have, accumulated in stored bytes.
+    held: Vec<u8>,
+    /// `K`: what one call of a conversion function returns.
+    scratch: Option<Samples>,
+}
+
+/// The sink, where it stood when the writer was built, and what has been handed to it.
+struct Out<W> {
+    sink: W,
+    seek: Option<SeekFn<W>>,
+    start: u64,
+    /// Bytes handed to the sink, from `start`.
+    written: u64,
+    /// The unit's length, which the plan bounded: no write goes past it.
+    bound: u64,
+    /// `R`: stored bytes not yet handed to the sink.
+    buffer: Vec<u8>,
+}
+
+/// One HDU as the writer places it.
+struct Hdu {
+    /// Its header's length, as the plan counted it.
+    header: u64,
+    /// The bytes of its samples at the stored width, before the fill.
+    samples: u64,
+    /// Where its data unit ends, or its header for a data-less primary, from `start`.
+    end: u64,
+}
+
+/// Why a write into the sink did not happen.
+enum Fault {
+    Io(io::Error),
+    Check(Observed),
+}
+
+impl From<io::Error> for Fault {
+    fn from(error: io::Error) -> Fault {
+        Fault::Io(error)
+    }
+}
+
+impl<W: Write> Writer<W> {
+    /// Every opener ends here, the plan checked: lays out the HDUs, allocates the run buffer,
+    /// and writes what goes out at open.
+    fn open(plan: WritePlan, sink: W, seek: Option<SeekFn<W>>, start: u64) -> Result<Writer<W>> {
+        let mut writer = Writer::from_plan(plan, sink, seek, start)?;
+        writer.at_open()?;
+        Ok(writer)
+    }
+
+    /// The writer of `plan`, nothing written yet. The unit tests build their writers here and
+    /// overwrite one field before the first write.
+    fn from_plan(
+        plan: WritePlan,
+        sink: W,
+        seek: Option<SeekFn<W>>,
+        start: u64,
+    ) -> Result<Writer<W>> {
+        let kind = if seek.is_some() {
+            SinkKind::Seekable
+        } else {
+            SinkKind::Sequential
+        };
+        let hdus = match layout(&plan) {
+            Some(hdus) => hdus,
+            None => {
+                let failure = Failure::new(&plan, kind, None, false, Observed::UnitSize);
+                return Err(failure.into_error());
+            }
+        };
+        let bound = hdus.last().map_or(0, |h| h.end);
+        if start.checked_add(bound).is_none() {
+            return Err(invalid(format!(
+                "WritePlan::seekable: the sink stands at byte {start}, and the unit's {bound} \
+                 bytes from there do not fit in 64 bits; expected a position of at most {}",
+                u64::MAX - bound
+            )));
+        }
+        let buffer = allocate(RUN_BUFFER, "the run buffer")?;
+        Ok(Writer {
+            out: Out {
+                sink,
+                seek,
+                start,
+                written: 0,
+                bound,
+                buffer,
+            },
+            plan,
+            observer: NoObserver,
+            hdus,
+            image: 0,
+            done: 0,
+            headers: 0,
+            poisoned: false,
+            supply: None,
+            held: Vec::new(),
+            scratch: None,
+        })
+    }
+}
+
+impl<W: Write, O: SampleObserver> Writer<W, O> {
+    /// The plan's report. [`WriteReport::bytes_written`] is `None` until
+    /// [`finish`](Self::finish).
+    pub fn report(&self) -> &WriteReport {
+        &self.plan.report
+    }
+
+    /// Whether [`WritePlan::seekable`] or [`WritePlan::create`] built this writer, rather than
+    /// [`WritePlan::sequential`].
+    pub fn is_seekable(&self) -> bool {
+        self.out.seek.is_some()
+    }
+
+    /// The image the next samples belong to, an index into [`Document::images`] in document
+    /// order; `None` once every image is complete.
+    pub fn image_index(&self) -> Option<usize> {
+        (self.image < self.count()).then_some(self.image)
+    }
+
+    /// The samples the current image still needs; `0` once every image is complete. A caller
+    /// that may be short of samples asks this before [`finish`](Self::finish), which consumes
+    /// the writer.
+    pub fn remaining(&self) -> usize {
+        self.plan
+            .document
+            .images()
+            .get(self.image)
+            .map_or(0, |image| image.sample_count() - self.done)
+    }
+
+    /// The current image, whole, in channel-planar order whatever its
+    /// [`FeedOrder`]: exactly [`ImageSpec::sample_count`](crate::ImageSpec::sample_count)
+    /// samples of the format the image was described with. Legal only before any sample of the
+    /// image has been written.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`], with nothing written, in this order: the writer failed
+    /// earlier; every image is complete; the samples are not of the image's supplied format;
+    /// `write_at` has begun the image, or the length is not its sample count. [`Error::Io`] when
+    /// the sink fails, an allocation is refused or an internal check fails, after which the
+    /// writer is poisoned and the sink holds an unspecified prefix.
+    pub fn write_image(&mut self, samples: SampleSlice<'_>) -> Result<()> {
+        self.station_3("write_image", samples)?;
+        let count = self.sample_count();
+        if self.done > 0 {
+            return Err(invalid(format!(
+                "write_image: image {} is partly written, {} of its {count} samples are still \
+                 owed; expected write_at at offset {}",
+                self.image,
+                count - self.done,
+                self.next().0
+            )));
+        }
+        if samples.len() != count {
+            return Err(invalid(format!(
+                "write_image: {} samples; expected {count}, the sample count of image {}",
+                samples.len(),
+                self.image
+            )));
+        }
+        self.supply = Some(Supply::Whole);
+        let result = self.accept(0, samples, false);
+        self.poison_on(result)
+    }
+
+    /// A run of the current image: consecutive samples in channel-planar order, at `offset`
+    /// samples in channel-planar coordinates (those of `Chunk::range`), which must be the next
+    /// run in the image's [`FeedOrder`]. Under [`FeedOrder::Planar`] a run may be any length up
+    /// to [`remaining`](Self::remaining) and may cross from one channel into the next; under
+    /// [`FeedOrder::RowInterleaved`] the sequence is row 0 of each channel in turn, then row 1,
+    /// and a run ends at the latest at the end of its row. An empty run at the expected offset
+    /// does nothing.
+    ///
+    /// `Ok` means the run was accepted, not that it reached the sink: a sink failure for it
+    /// surfaces at the latest from the call that completes the image.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`], with nothing written, in this order: the writer failed
+    /// earlier; every image is complete; the samples are not of the image's supplied format;
+    /// `offset` is not the next one in the feed order, or the run goes past the end of the
+    /// image or of its row. [`Error::Io`] when the sink fails, an allocation is refused or an
+    /// internal check fails, after which the writer is poisoned.
+    pub fn write_at(&mut self, offset: usize, samples: SampleSlice<'_>) -> Result<()> {
+        self.station_3("write_at", samples)?;
+        let (expected, room) = self.next();
+        let order = self.feed();
+        if offset != expected {
+            return Err(invalid(format!(
+                "write_at: offset {offset} is not the next sample of image {} in {order:?} \
+                 order; expected {expected}",
+                self.image
+            )));
+        }
+        let length = samples.len();
+        if length > room {
+            let image = self.image;
+            return Err(invalid(match order {
+                FeedOrder::RowInterleaved => {
+                    let (row, channel) = self.row_and_channel();
+                    format!(
+                        "write_at: a run of {length} samples at offset {offset} goes past the end \
+                         of row {row} of channel {channel} of image {image} in RowInterleaved \
+                         order; expected at most {room}"
+                    )
+                }
+                FeedOrder::Planar => format!(
+                    "write_at: a run of {length} samples at offset {offset} goes past the end of \
+                     image {image}; expected at most {room}"
+                ),
+            }));
+        }
+        if length == 0 {
+            return Ok(());
+        }
+        self.supply = Some(Supply::Runs);
+        let accumulate = order == FeedOrder::RowInterleaved && self.channels() > 1;
+        let result = self.accept(offset, samples, accumulate);
+        self.poison_on(result)
+    }
+
+    /// Completes the write: checks that every image is complete, flushes the sink once, and
+    /// returns it with the final report, whose [`WriteReport::bytes_written`] is the length of
+    /// the unit from where the sink stood when the writer was built. A FITS file is whole in
+    /// the sink when the last image's last sample has been accepted, so `finish` writes nothing
+    /// to it. It never syncs a file: durability is the caller's, through the `File` it returns.
+    ///
+    /// A caller that may be short of samples asks [`remaining`](Self::remaining) first: the
+    /// call consumes the writer whatever its outcome, and a failed one returns neither the sink
+    /// nor a report. A caller that wants the sink back after a failure passes `&mut` its sink
+    /// to the opener.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequest`] when the writer failed earlier, and when an image is
+    /// incomplete, naming it and the samples still owed, with nothing written.
+    /// [`Error::Io`] when the flush fails.
+    pub fn finish(mut self) -> Result<(W, WriteReport)> {
+        if self.poisoned {
+            return Err(invalid(POISONED));
+        }
+        if let Some(image) = self.image_index() {
+            return Err(invalid(format!(
+                "finish: image {image} is incomplete, {} of its {} samples are still owed; \
+                 expected every image complete",
+                self.remaining(),
+                self.sample_count()
+            )));
+        }
+        self.out.sink.flush()?;
+        let mut report = self.plan.report;
+        report.bytes_written = Some(self.out.written);
+        Ok((self.out.sink, report))
+    }
+
+    // -------------------------------------------------------------- station 3
+
+    /// Checks 1 to 3 of station 3, which both write calls share.
+    fn station_3(&self, call: &str, samples: SampleSlice<'_>) -> Result<()> {
+        if self.poisoned {
+            return Err(invalid(POISONED));
+        }
+        let Some(image) = self.image_index() else {
+            return Err(invalid(format!(
+                "{call}: every image is complete; expected no more samples"
+            )));
+        };
+        let report = &self.plan.report.images()[image];
+        let supplied = report.supplied_format();
+        if samples.format() != supplied {
+            let (written, stored) = (report.written_format(), report.stored_format());
+            let encoding = if written != supplied || stored != supplied {
+                format!(" (written as {written:?} and stored as {stored:?})")
+            } else {
+                String::new()
+            };
+            return Err(invalid(format!(
+                "{call}: samples of {:?}; expected {supplied:?}, the format image {image} was \
+                 described with{encoding}",
+                samples.format()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The next channel-planar offset in the feed order, and how long a run there may be.
+    ///
+    /// Every product here is at most the image's sample count, which station 1 fitted in a
+    /// `usize`.
+    fn next(&self) -> (usize, usize) {
+        let Some(spec) = self.plan.document.images().get(self.image) else {
+            return (0, 0);
+        };
+        let left = spec.sample_count() - self.done;
+        match spec.feed_order() {
+            FeedOrder::Planar => (self.done, left),
+            FeedOrder::RowInterleaved => {
+                let width = spec.width() as usize;
+                let plane = width * spec.height() as usize;
+                let (row, channel) = self.row_and_channel();
+                let column = self.done % width;
+                (channel * plane + row * width + column, width - column)
+            }
+        }
+    }
+
+    /// The row and the channel the next sample is in, in row-interleaved order.
+    fn row_and_channel(&self) -> (usize, usize) {
+        let Some(spec) = self.plan.document.images().get(self.image) else {
+            return (0, 0);
+        };
+        let width = spec.width() as usize;
+        let rows = width * spec.channels() as usize;
+        (self.done / rows, (self.done % rows) / width)
+    }
+
+    fn count(&self) -> usize {
+        self.plan.document.images().len()
+    }
+
+    fn sample_count(&self) -> usize {
+        self.plan
+            .document
+            .images()
+            .get(self.image)
+            .map_or(0, |i| i.sample_count())
+    }
+
+    fn feed(&self) -> FeedOrder {
+        self.plan
+            .document
+            .images()
+            .get(self.image)
+            .map_or(FeedOrder::Planar, |i| i.feed_order())
+    }
+
+    fn channels(&self) -> u32 {
+        self.plan
+            .document
+            .images()
+            .get(self.image)
+            .map_or(1, |i| i.channels())
+    }
+
+    // -------------------------------------------------------------- the bytes
+
+    /// A failure after station 3 poisons the writer.
+    fn poison_on(&mut self, result: Result<()>) -> Result<()> {
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    /// What every opener writes: a data-less primary, and the first image's header.
+    fn at_open(&mut self) -> Result<()> {
+        if self.plan.fits.first().is_some_and(|h| h.image.is_none()) {
+            self.write_header()?;
+        }
+        if !self.plan.fits.is_empty() {
+            self.write_header()?;
+        }
+        Ok(())
+    }
+
+    /// The next header, rendered from the plan into one buffer and handed to the sink whole.
+    fn write_header(&mut self) -> Result<()> {
+        let h = self.headers;
+        let (Some(planned), Some(hdu)) = (self.plan.fits.get(h), self.hdus.get(h)) else {
+            return Ok(());
+        };
+        let mut buffer = allocate(hdu.header, "a FITS header")?;
+        let records = render_fits(planned, &mut buffer);
+        if records != planned.records {
+            let observed = Observed::HeaderRecords {
+                hdu: h,
+                rendered: records,
+                planned: planned.records,
+            };
+            return Err(self.failed(observed));
+        }
+        self.out.flush().map_err(|f| self.fault(f))?;
+        self.out.write(&buffer).map_err(|f| self.fault(f))?;
+        self.headers += 1;
+        if planned.image.is_none() {
+            self.check_end(h)?;
+        }
+        Ok(())
+    }
+
+    /// Accepts samples of the current image at channel-planar `offset`, checked by station 3:
+    /// the header first when they are its first, then the samples through the conversion the
+    /// plan holds for the image, if any, into stored bytes, and the image completed when they
+    /// are its last.
+    fn accept(&mut self, offset: usize, samples: SampleSlice<'_>, accumulate: bool) -> Result<()> {
+        let image = self.image;
+        let dataless = usize::from(self.plan.fits.first().is_some_and(|h| h.image.is_none()));
+        // A header goes out when its image's first samples arrive; the first went out at open.
+        if self.done == 0 && self.headers == image + dataless {
+            self.write_header()?;
+        }
+        let report = &self.plan.report.images()[image];
+        let (flip, stored) = (report.unsigned_offset(), report.stored_format());
+        if accumulate && self.held.is_empty() {
+            let bytes = self.hdus.get(image + dataless).map_or(0, |h| h.samples);
+            let mut held = allocate(bytes, &format!("the accumulated samples of image {image}"))?;
+            // `allocate` reserved exactly this many bytes, so the length narrows.
+            held.resize(usize::try_from(bytes).unwrap_or(0), 0);
+            self.held = held;
+        }
+        let place = Place {
+            flip,
+            width: stored.bytes() as usize,
+            accumulate,
+        };
+        match self.plan.conversions.get(image).and_then(Option::as_ref) {
+            None => {
+                place
+                    .samples(&mut self.out, &mut self.held, offset, samples)
+                    .map_err(|f| self.fault(f))?;
+            }
+            Some(function) => {
+                let output = function.output();
+                let per_call = (CONVERSION_SCRATCH / u64::from(output.bytes())) as usize;
+                if self.scratch.as_ref().is_none_or(|s| s.format() != output) {
+                    self.scratch = Some(scratch(output, per_call)?);
+                }
+                let mut at = 0;
+                while at < samples.len() {
+                    let to = samples.len().min(at + per_call);
+                    let Some(out) = self.scratch.as_mut() else {
+                        break;
+                    };
+                    // A panic in the caller's function unwinds with the writer poisoned.
+                    self.poisoned = true;
+                    let converted = function.convert(part(samples, at, to), out);
+                    self.poisoned = false;
+                    if converted {
+                        place
+                            .samples(&mut self.out, &mut self.held, offset + at, out.as_slice())
+                            .map_err(|f| fault(&self.plan, &self.out, self.supply, f))?;
+                    }
+                    at = to;
+                }
+            }
+        }
+        self.done += samples.len();
+        if self.done == self.sample_count() {
+            self.complete(image + dataless)?;
+        }
+        Ok(())
+    }
+
+    /// The last sample of the current image has arrived: what is held goes to the sink, then
+    /// the zero fill to the 2880-byte boundary, and the writer moves to the next image.
+    fn complete(&mut self, h: usize) -> Result<()> {
+        if !self.held.is_empty() {
+            let held = std::mem::take(&mut self.held);
+            self.out.flush().map_err(|f| self.fault(f))?;
+            self.out.write(&held).map_err(|f| self.fault(f))?;
+        }
+        let fill = self.hdus.get(h).map_or(0, |hdu| {
+            (FITS_BLOCK - hdu.samples % FITS_BLOCK) % FITS_BLOCK
+        });
+        match self.out.buffered(fill as usize) {
+            Ok(into) => into.fill(0),
+            Err(f) => return Err(self.fault(f)),
+        }
+        self.out.flush().map_err(|f| self.fault(f))?;
+        self.check_end(h)?;
+        self.image += 1;
+        self.done = 0;
+        Ok(())
+    }
+
+    /// The HDU ends where the plan placed its end.
+    fn check_end(&self, h: usize) -> Result<()> {
+        let planned = self.hdus.get(h).map_or(0, |hdu| hdu.end);
+        if self.out.written != planned {
+            return Err(self.failed(Observed::HduEnd {
+                hdu: h,
+                at: self.out.written,
+                planned,
+            }));
+        }
+        Ok(())
+    }
+
+    fn fault(&self, f: Fault) -> Error {
+        fault(&self.plan, &self.out, self.supply, f)
+    }
+
+    /// A failed internal check, reported with the facts of this write.
+    fn failed(&self, observed: Observed) -> Error {
+        Failure::new(&self.plan, self.out.kind(), self.supply, false, observed).into_error()
+    }
+}
+
+/// A fault in the sink, or of a check its writes made, as the error it is. A free function, so
+/// that a call holding a borrow of the writer's plan can make one.
+fn fault<W: Write>(plan: &WritePlan, out: &Out<W>, supply: Option<Supply>, fault: Fault) -> Error {
+    match fault {
+        Fault::Io(error) => Error::Io(error),
+        Fault::Check(observed) => {
+            Failure::new(plan, out.kind(), supply, false, observed).into_error()
+        }
+    }
+}
+
+/// Where the stored bytes of one image go.
+#[derive(Clone, Copy)]
+struct Place {
+    flip: bool,
+    width: usize,
+    /// Into the accumulated image, at the run's offset; otherwise through the run buffer.
+    accumulate: bool,
+}
+
+impl Place {
+    /// The stored bytes of `samples`, which start at channel-planar `offset`.
+    fn samples<W: Write>(
+        self,
+        out: &mut Out<W>,
+        held: &mut [u8],
+        offset: usize,
+        samples: SampleSlice<'_>,
+    ) -> std::result::Result<(), Fault> {
+        if self.accumulate {
+            // Station 3 put the run inside the image, whose bytes `held` is.
+            let from = offset * self.width;
+            let to = from + samples.len() * self.width;
+            if let Some(into) = held.get_mut(from..to) {
+                store(samples, self.flip, ByteOrder::Big, into);
+            }
+            return Ok(());
+        }
+        let per_buffer = out.buffer.capacity() / self.width;
+        let mut at = 0;
+        while at < samples.len() {
+            let to = samples.len().min(at + per_buffer);
+            let piece = part(samples, at, to);
+            let into = out.buffered(piece.len() * self.width)?;
+            store(piece, self.flip, ByteOrder::Big, into);
+            at = to;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Out<W> {
+    fn kind(&self) -> SinkKind {
+        if self.seek.is_some() {
+            SinkKind::Seekable
+        } else {
+            SinkKind::Sequential
+        }
+    }
+
+    /// `n` bytes at the end of the run buffer, which is handed to the sink first if they do not
+    /// fit; `n` is at most its capacity.
+    fn buffered(&mut self, n: usize) -> std::result::Result<&mut [u8], Fault> {
+        if self.buffer.len() + n > self.buffer.capacity() {
+            self.flush()?;
+        }
+        let at = self.buffer.len();
+        self.buffer.resize(at + n, 0);
+        Ok(&mut self.buffer[at..])
+    }
+
+    /// Hands the run buffer to the sink, and empties it.
+    fn flush(&mut self) -> std::result::Result<(), Fault> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let buffer = std::mem::take(&mut self.buffer);
+        let result = self.write(&buffer);
+        self.buffer = buffer;
+        self.buffer.clear();
+        result
+    }
+
+    /// One `write_all`, after the position it ends at is checked against the unit's bound.
+    fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), Fault> {
+        let end = self
+            .written
+            .checked_add(bytes.len() as u64)
+            .filter(|&end| end <= self.bound && self.start.checked_add(end).is_some());
+        let Some(end) = end else {
+            return Err(Fault::Check(Observed::Bound {
+                at: self.written,
+                length: bytes.len() as u64,
+                bound: self.bound,
+            }));
+        };
+        self.sink.write_all(bytes)?;
+        self.written = end;
+        Ok(())
+    }
+}
+
+/// The HDUs of the file in order, with their sizes and where each ends; `None` when a size does
+/// not compute, which the plan's step 6a refused.
+fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
+    let mut end: u64 = 0;
+    let mut hdus = Vec::with_capacity(plan.fits.len());
+    for header in &plan.fits {
+        let bytes = header
+            .records
+            .checked_mul(80)?
+            .checked_next_multiple_of(FITS_BLOCK)?;
+        let (samples, data) = match header.image {
+            None => (0, 0),
+            Some(i) => {
+                let spec = plan.document.images().get(i)?;
+                let report = plan.report.images().get(i)?;
+                let samples = (spec.sample_count() as u64)
+                    .checked_mul(u64::from(report.stored_format().bytes()))?;
+                (samples, samples.checked_next_multiple_of(FITS_BLOCK)?)
+            }
+        };
+        end = end.checked_add(bytes)?.checked_add(data)?;
+        hdus.push(Hdu {
+            header: bytes,
+            samples,
+            end,
+        });
+    }
+    Some(hdus)
+}
+
+/// A buffer of `bytes` bytes' capacity, allocated fallibly: a refusal is [`Error::Io`] with
+/// [`io::ErrorKind::OutOfMemory`], naming the size and what it was for.
+fn allocate(bytes: u64, what: &str) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let reserved = usize::try_from(bytes)
+        .ok()
+        .and_then(|n| buffer.try_reserve_exact(n).ok());
+    match reserved {
+        Some(()) => Ok(buffer),
+        None => Err(out_of_memory(bytes, what)),
+    }
+}
+
+/// The conversion scratch `K`: `samples` samples of `format`, allocated fallibly.
+fn scratch(format: SampleFormat, samples: usize) -> Result<Samples> {
+    let mut buffer = Samples::zeroed(format, 0);
+    macro_rules! reserve {
+        ($($variant:ident),*) => {
+            match &mut buffer {
+                $(Samples::$variant(v) => v.try_reserve_exact(samples).is_ok(),)*
+            }
+        };
+    }
+    if reserve!(U8, U16, U32, U64, I16, I32, I64, F32, F64) {
+        Ok(buffer)
+    } else {
+        Err(out_of_memory(CONVERSION_SCRATCH, "the conversion scratch"))
+    }
+}
+
+fn out_of_memory(bytes: u64, what: &str) -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        format!("{bytes} bytes for {what} could not be allocated"),
+    ))
+}
+
+/// The header's cards through the layout function the plan judged them with, then `END` and
+/// the fill. Returns the records written.
+#[cfg(feature = "fits")]
+fn render_fits(header: &FitsHeader, out: &mut Vec<u8>) -> u64 {
+    use super::plan::{CardForm, CardText, Formatted};
+    use crate::fits::encode::{self, Card, Name, Value, real};
+    use std::borrow::Cow;
+    // Every card's name, value and comment first, the writer's own spelled, so that each card
+    // can borrow its text.
+    let texts: Vec<(Cow<'_, str>, Cow<'_, str>, Option<&str>)> = header
+        .cards
+        .iter()
+        .map(|card| match &card.text {
+            CardText::Keyword(keyword) => (
+                Cow::Borrowed(keyword.name()),
+                Cow::Borrowed(keyword.value()),
+                keyword.comment(),
+            ),
+            CardText::Formatted { name, value, copy } => {
+                let value = match *value {
+                    Formatted::Logical(true) => "T".to_owned(),
+                    Formatted::Logical(false) => "F".to_owned(),
+                    Formatted::Count(n) => n.to_string(),
+                    Formatted::Integer(n) => n.to_string(),
+                    Formatted::Real(v) => real(v),
+                    Formatted::Image => "IMAGE".to_owned(),
+                };
+                let comment = copy.as_ref().and_then(|k| k.comment());
+                (name.name(), Cow::Owned(value), comment)
+            }
+        })
+        .collect();
+    let cards = header
+        .cards
+        .iter()
+        .zip(&texts)
+        .map(|(card, (name, value, comment))| {
+            let comment = *comment;
+            Card {
+                name: if card.hierarch {
+                    Name::Hierarch(name)
+                } else {
+                    Name::Field(name)
+                },
+                value: match card.form {
+                    CardForm::String => Value::String(value),
+                    CardForm::Bare => Value::Bare(value),
+                    CardForm::Commentary => Value::Commentary(comment.unwrap_or("")),
+                },
+                comment: comment.filter(|_| card.comment),
+                mandatory: card.mandatory,
+                pad: card.pad,
+                spans: card.spans,
+            }
+        });
+    encode::header(cards, out)
+}
+
+/// A build without the `fits` feature refuses a FITS target at step 1b, so no writer renders a
+/// FITS header in it.
+#[cfg(not(feature = "fits"))]
+fn render_fits(_header: &FitsHeader, _out: &mut Vec<u8>) -> u64 {
+    0
+}
+
+impl<W: Write, O: SampleObserver> fmt::Debug for Writer<W, O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Writer")
+            .field("sink", &self.out.kind())
+            .field("image", &self.image_index())
+            .field("remaining", &self.remaining())
+            .finish()
+    }
+}
+
+// ------------------------------------------------------------------ a failed internal check
+
+/// The options, as a failed internal check reports them: every field that is an enumeration, a
+/// number or a flag, and of the rest whether it is set. It holds no text and no time, so none
+/// can reach the message.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Settings {
+    pub(super) format: Format,
+    pub(super) conformance: Conformance,
+    pub(super) limits_default: bool,
+    pub(super) compression: Option<Compression>,
+    pub(super) checksum: Option<Checksum>,
+    pub(super) byte_order: ByteOrder,
+    pub(super) location: BlockLocation,
+    pub(super) block_alignment: u16,
+    pub(super) max_inline_block_bytes: u16,
+    pub(super) creator_application: bool,
+    pub(super) creator_os: bool,
+    pub(super) creation_time: bool,
+    pub(super) fits_layout: FitsLayout,
+    pub(super) fits_string_padding: FitsStringPadding,
+    pub(super) fits_checksum: bool,
+    pub(super) metadata_converters: usize,
+    pub(super) sample_converters: usize,
+}
+
+/// The fixed name of an internal check, which a report can be searched by.
+#[derive(Clone, Copy, Debug)]
+enum Check {
+    /// A position or size the plan bounded computes without overflow, before the bytes at it
+    /// are written.
+    PositionOverflow,
+}
+
+impl fmt::Display for Check {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Check::PositionOverflow => "position-overflow",
+        })
+    }
+}
+
+/// The numbers a check compared, and nothing else.
+#[derive(Clone, Copy, Debug)]
+enum Observed {
+    /// A write of `length` bytes at `at` would pass the unit's `bound`.
+    Bound { at: u64, length: u64, bound: u64 },
+    /// A rendered header holds another number of records than the plan placed.
+    HeaderRecords {
+        hdu: usize,
+        rendered: u64,
+        planned: u64,
+    },
+    /// An HDU ends elsewhere than the plan placed its end.
+    HduEnd { hdu: usize, at: u64, planned: u64 },
+    /// The unit's size does not compute in 64 bits.
+    UnitSize,
+}
+
+impl Observed {
+    fn check(self) -> Check {
+        Check::PositionOverflow
+    }
+}
+
+impl fmt::Display for Observed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Observed::Bound { at, length, bound } => write!(
+                f,
+                "a write of {length} bytes at byte {at} passes the unit's {bound} bytes"
+            ),
+            Observed::HeaderRecords {
+                hdu,
+                rendered,
+                planned,
+            } => write!(
+                f,
+                "the header of HDU {hdu} renders {rendered} records and the plan placed {planned}"
+            ),
+            Observed::HduEnd { hdu, at, planned } => write!(
+                f,
+                "HDU {hdu} ends at byte {at} and the plan placed its end at byte {planned}"
+            ),
+            Observed::UnitSize => f.write_str("the unit's size does not compute in 64 bits"),
+        }
+    }
+}
+
+/// One image, as a failed internal check reports it: sizes, formats and counts.
+#[derive(Clone, Copy, Debug)]
+struct ImageFacts {
+    width: u32,
+    height: u32,
+    channels: u32,
+    supplied: SampleFormat,
+    stored: SampleFormat,
+    storage: Option<PixelStorage>,
+    feed: FeedOrder,
+    keywords: usize,
+    properties: usize,
+}
+
+/// The images a failed internal check describes, at most; then a count of the rest.
+const DESCRIBED_IMAGES: usize = 16;
+
+/// A failed internal check: the one value its message is formatted from. It holds integers and
+/// enumerations and no field of text, so no keyword, property, attribute, path or converter
+/// name can reach the message.
+#[derive(Clone, Debug)]
+struct Failure {
+    check: Check,
+    observed: Observed,
+    settings: Settings,
+    observer: bool,
+    sink: SinkKind,
+    supply: Option<Supply>,
+    images: usize,
+    described: Vec<ImageFacts>,
+}
+
+impl Failure {
+    fn new(
+        plan: &WritePlan,
+        sink: SinkKind,
+        supply: Option<Supply>,
+        observer: bool,
+        observed: Observed,
+    ) -> Failure {
+        let described = plan
+            .document
+            .images()
+            .iter()
+            .zip(plan.report.images())
+            .take(DESCRIBED_IMAGES)
+            .map(|(spec, report)| ImageFacts {
+                width: spec.width(),
+                height: spec.height(),
+                channels: spec.channels(),
+                supplied: report.supplied_format(),
+                stored: report.stored_format(),
+                storage: spec.pixel_storage,
+                feed: spec.feed_order(),
+                keywords: spec.keywords().len(),
+                properties: spec.properties().len(),
+            })
+            .collect();
+        Failure {
+            check: observed.check(),
+            observed,
+            settings: plan.settings,
+            observer,
+            sink,
+            supply,
+            images: plan.document.images().len(),
+            described,
+        }
+    }
+
+    fn into_error(self) -> Error {
+        Error::Io(io::Error::other(self.to_string()))
+    }
+}
+
+/// The features of this build, in manifest order.
+fn features() -> String {
+    let all = [
+        ("read", cfg!(feature = "read")),
+        ("write", cfg!(feature = "write")),
+        ("fits", cfg!(feature = "fits")),
+        ("xisf", cfg!(feature = "xisf")),
+        ("checksum", cfg!(feature = "checksum")),
+    ];
+    let on: Vec<&str> = all.iter().filter(|(_, on)| *on).map(|(n, _)| *n).collect();
+    if on.is_empty() {
+        "none".to_owned()
+    } else {
+        on.join(",")
+    }
+}
+
+impl fmt::Display for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set = |on: bool| if on { "set" } else { "unset" };
+        write!(
+            f,
+            "format={:?} conformance={:?}",
+            self.format, self.conformance
+        )?;
+        let limits = if self.limits_default {
+            "default"
+        } else {
+            "custom"
+        };
+        write!(f, " limits={limits}")?;
+        match self.compression {
+            None => f.write_str(" compression=none")?,
+            Some(c) => {
+                write!(f, " compression={:?}(level=", c.codec)?;
+                match c.level {
+                    Some(level) => write!(f, "{level}")?,
+                    None => f.write_str("default")?,
+                }
+                write!(f, ",shuffle={},subblocks={:?})", c.shuffle, c.subblocks)?;
+            }
+        }
+        match self.checksum {
+            None => f.write_str(" checksum=none")?,
+            Some(c) => write!(f, " checksum={c:?}")?,
+        }
+        write!(
+            f,
+            " byte_order={:?} location={:?} block_alignment={} max_inline_block_bytes={} \
+             creator_application={} creator_os={} creation_time={} fits_layout={:?} \
+             fits_string_padding={:?} fits_checksum={} metadata-converters={} \
+             sample-converters={}",
+            self.byte_order,
+            self.location,
+            self.block_alignment,
+            self.max_inline_block_bytes,
+            set(self.creator_application),
+            set(self.creator_os),
+            set(self.creation_time),
+            self.fits_layout,
+            self.fits_string_padding,
+            self.fits_checksum,
+            self.metadata_converters,
+            self.sample_converters,
+        )
+    }
+}
+
+impl fmt::Display for ImageFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let storage = match self.storage {
+            Some(PixelStorage::Normal) => "normal",
+            _ => "planar",
+        };
+        let feed = match self.feed {
+            FeedOrder::Planar => "planar",
+            FeedOrder::RowInterleaved => "row-interleaved",
+        };
+        write!(
+            f,
+            "{}x{}x{} {:?}>{:?} {storage} {feed} {}kw {}pr",
+            self.width,
+            self.height,
+            self.channels,
+            self.supplied,
+            self.stored,
+            self.keywords,
+            self.properties
+        )
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let target = match self.settings.format {
+            Format::Fits => "FITS",
+            Format::Xisf => "XISF",
+        };
+        let sink = match self.sink {
+            SinkKind::Sequential => "sequential",
+            SinkKind::Seekable => "seekable",
+        };
+        let supply = match self.supply {
+            None => "not started",
+            Some(Supply::Whole) => "whole",
+            Some(Supply::Runs) => "runs",
+        };
+        let observer = if self.observer { "attached" } else { "none" };
+        write!(
+            f,
+            "astroframe internal check failed: {}: {}. This is a defect in astroframe, not in \
+             the calling program, its data or the sink. The output is incomplete and must be \
+             discarded. Please report it at {}/issues and paste this message whole. It carries \
+             what the report needs: astroframe {}; features {}; {}-{}, {}-bit; target {target}; \
+             options {} observer={observer}; sink {sink}, supply {supply}; images {}",
+            self.check,
+            self.observed,
+            env!("CARGO_PKG_REPOSITORY"),
+            env!("CARGO_PKG_VERSION"),
+            features(),
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            usize::BITS,
+            self.settings,
+            self.images,
+        )?;
+        for (i, image) in self.described.iter().enumerate() {
+            let separator = if i == 0 { ": " } else { "; " };
+            write!(f, "{separator}{image}")?;
+        }
+        let rest = self.images - self.described.len();
+        if rest > 0 {
+            write!(f, "; and {rest} more")?;
+        }
+        f.write_str(
+            ". Do not add pixel data, the input or output file, or any keyword, property or \
+             attribute text: they can carry observatory coordinates.",
+        )
+    }
+}

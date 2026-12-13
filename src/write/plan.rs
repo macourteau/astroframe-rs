@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use super::convert::{self, ConvertContext, MetadataConverter, ShapeFault};
 use super::sample_convert::{Answer, Function, SampleConverter};
+use super::writer::Settings;
 use super::{
     BlockLocation, Checksum, Codec, Compression, Conformance, FitsLayout, FitsStringPadding,
     Subblocks, WriteOptions,
@@ -185,16 +186,16 @@ impl On<'_> {
 #[derive(Debug)]
 #[must_use]
 pub struct WritePlan {
-    document: Document,
-    report: WriteReport,
+    pub(super) document: Document,
+    pub(super) report: WriteReport,
     unit: Unit,
     /// Per image, the function its conversion runs, `None` for an image no conversion applies
     /// to: what the report states and what the writer runs are one object.
-    #[cfg_attr(
-        not(all(test, any(feature = "fits", feature = "xisf"))),
-        allow(dead_code)
-    )]
-    conversions: Vec<Option<Function>>,
+    pub(super) conversions: Vec<Option<Function>>,
+    /// On a FITS target, every header as laid out, in file order; empty on XISF.
+    pub(super) fits: Vec<FitsHeader>,
+    /// The options, as a failed internal check of the writer reports them.
+    pub(super) settings: Settings,
 }
 
 impl WritePlan {
@@ -294,7 +295,8 @@ pub struct WriteReport {
     target: Format,
     findings: Vec<Finding>,
     images: Vec<ImageReport>,
-    bytes_written: Option<u64>,
+    /// `None` until `Writer::finish` fills it in.
+    pub(super) bytes_written: Option<u64>,
 }
 
 impl WriteReport {
@@ -1101,6 +1103,26 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
         string_padding: *fits_string_padding,
         checksum: *fits_checksum,
     };
+    // What a failed internal check of the writer reports of the options: no text, no time.
+    let settings = Settings {
+        format: target,
+        conformance: rules,
+        limits_default: reader == Limits::default(),
+        compression: coding,
+        checksum: digest,
+        byte_order: order,
+        location: place.location,
+        block_alignment: place.block_alignment,
+        max_inline_block_bytes: place.max_inline_block_bytes,
+        creator_application: creator.application.is_some(),
+        creator_os: creator.os.is_some(),
+        creation_time: creator.time.is_some(),
+        fits_layout: fits.layout,
+        fits_string_padding: fits.string_padding,
+        fits_checksum: fits.checksum,
+        metadata_converters: metadata_converters.len(),
+        sample_converters: sample_converters.len(),
+    };
 
     let mut findings = Vec::new();
     let walked = step_1(target, document, &mut findings);
@@ -1139,13 +1161,14 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
         refusals.push(refusal);
     }
     let mut header = 0;
+    let mut fits_headers = Vec::new();
     if walked {
         // The record of a left-out primary list is read from the caller's document, so no
         // metadata converter clears it.
         step_4a(document, &mut findings);
         match target {
             Format::Fits => {
-                header = steps_fits(
+                (header, fits_headers) = steps_fits(
                     rules,
                     reader,
                     fits,
@@ -1184,6 +1207,8 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
         },
         unit,
         conversions,
+        fits: fits_headers,
+        settings,
     }
 }
 
@@ -2000,7 +2025,7 @@ impl ImageReport {
 }
 
 /// The FITS block every data unit is padded to.
-const FITS_BLOCK: u64 = 2880;
+pub(super) const FITS_BLOCK: u64 = 2880;
 
 /// The image's samples at the stored width, in bytes: `S`. Station 1 checked that it fits.
 fn block_bytes(image: &ImageSpec, stored: SampleFormat) -> u64 {
@@ -2068,11 +2093,11 @@ fn resolve_subblocks(subblocks: Subblocks, shuffled: bool, bytes: u64) -> Subblo
 // ------------------------------------------------------------------ residency
 
 /// The run buffer, `R`: what the writer converts runs into on their way to the sink.
-const RUN_BUFFER: u64 = 256 << 10;
+pub(super) const RUN_BUFFER: u64 = 256 << 10;
 
 /// The conversion scratch, `K`: what a sample converter's output is written into, once per
 /// writer.
-const CONVERSION_SCRATCH: u64 = 256 << 10;
+pub(super) const CONVERSION_SCRATCH: u64 = 256 << 10;
 
 /// What the writer's buffers are sized from, kept from planning for
 /// [`WritePlan::residency`].
@@ -2635,6 +2660,106 @@ struct Headers {
     images: Vec<Vec<Finding>>,
     /// Each HDU, in file order.
     hdus: Vec<HduSize>,
+    /// Each HDU's cards as laid out, in file order: what the writer renders.
+    cards: Vec<FitsHeader>,
+}
+
+/// One FITS header as the plan laid it out: the cards in the order they are written, and the
+/// records the plan counted for it. The writer renders it with the layout function the plan
+/// judged each card with, and decides nothing.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "fits"), allow(dead_code))]
+pub(super) struct FitsHeader {
+    /// The image whose data unit follows the header; `None` for a data-less primary.
+    pub(super) image: Option<usize>,
+    /// Header steps 1 to 3, in order. Step 5, `END` and the fill, is the renderer's.
+    pub(super) cards: Vec<FitsCard>,
+    /// The records the plan counted, `END` included.
+    pub(super) records: u64,
+}
+
+/// One card as the plan resolved it: the text it carries, and every input of the layout
+/// function.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "fits"), allow(dead_code))]
+pub(super) struct FitsCard {
+    pub(super) text: CardText,
+    pub(super) form: CardForm,
+    /// The name is written in a `HIERARCH` record.
+    pub(super) hierarch: bool,
+    /// The comment is in the records.
+    pub(super) comment: bool,
+    pub(super) mandatory: bool,
+    pub(super) pad: bool,
+    pub(super) spans: bool,
+}
+
+/// Where a card's name, value and comment come from.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "fits"), allow(dead_code))]
+pub(super) enum CardText {
+    /// The caller's keyword, as given.
+    Keyword(Keyword),
+    /// A card the writer formats (a mandatory card, `EXTEND`, a scaling card, or an agreeing
+    /// copy in the writer's spelling): an owned name and a value the writer spells, with the
+    /// comment of `copy` when there is one. Numbers, not text, so a plan of a large image holds
+    /// what a plan of a small one does.
+    Formatted {
+        name: Owned,
+        value: Formatted,
+        copy: Option<Keyword>,
+    },
+}
+
+/// A value the writer spells itself (§ Writer-owned keywords).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(feature = "fits"), allow(dead_code))]
+pub(super) enum Formatted {
+    /// `T` or `F`.
+    Logical(bool),
+    /// Decimal, without sign or leading zeros.
+    Count(u64),
+    /// Decimal, a minus sign when negative.
+    Integer(i64),
+    /// A scaling value, spelled by `fits::encode::real`.
+    Real(f64),
+    /// `XTENSION`'s string, `IMAGE`.
+    Image,
+}
+
+impl Owned {
+    /// The keyword's name, as the card spells it.
+    #[cfg_attr(not(feature = "fits"), allow(dead_code))]
+    pub(super) fn name(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            Owned::Simple => "SIMPLE",
+            Owned::Xtension => "XTENSION",
+            Owned::Bitpix => "BITPIX",
+            Owned::Naxis => "NAXIS",
+            Owned::NaxisN(n) => return Cow::Owned(format!("NAXIS{n}")),
+            Owned::Pcount => "PCOUNT",
+            Owned::Gcount => "GCOUNT",
+            Owned::Extend => "EXTEND",
+            Owned::Bscale => "BSCALE",
+            Owned::Bzero => "BZERO",
+            Owned::Inherit => "INHERIT",
+            Owned::Sum => "CHECKSUM",
+            Owned::End => "END",
+            Owned::Continue => "CONTINUE",
+        })
+    }
+}
+
+/// The layout a card's value takes, which its kind chose when the plan judged it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "fits"), allow(dead_code))]
+pub(super) enum CardForm {
+    /// A quoted string: the keyword's value.
+    String,
+    /// A value as given: the keyword's value.
+    Bare,
+    /// No value field: the keyword's comment is the text.
+    Commentary,
 }
 
 /// One header's size, as the reader will measure it.
@@ -2658,12 +2783,13 @@ fn steps_fits(
     reports: &[ImageReport],
     refusals: Vec<Option<Finding>>,
     findings: &mut Vec<Finding>,
-) -> u64 {
+) -> (u64, Vec<FitsHeader>) {
     step_4a_fits(document, fits, findings);
     let Headers {
         document: keywords,
         images,
         hdus,
+        cards,
     } = fits_headers(rules, fits, document, reports);
     findings.extend(keywords);
     fits_properties(None, document.properties(), findings);
@@ -2683,10 +2809,12 @@ fn steps_fits(
     findings.extend(step_6a_fits(document, reports, &hdus));
     let dataless = dataless_primary(fits.layout, document);
     step_6c_fits(reader, document, reports, &hdus, dataless, findings);
-    hdus.iter()
+    let largest = hdus
+        .iter()
         .map(|h| header_bytes(h.records))
         .max()
-        .unwrap_or(0)
+        .unwrap_or(0);
+    (largest, cards)
 }
 
 // ------------------------------------------------------------------ XISF: steps 4 to 6
@@ -2938,7 +3066,7 @@ struct Hdu {
 
 /// A keyword the writer owns on a FITS target, by exact name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Owned {
+pub(super) enum Owned {
     Simple,
     Xtension,
     Bitpix,
@@ -4856,9 +4984,9 @@ mod fits_cards {
     use std::collections::HashSet;
 
     use super::{
-        Cause, Conformance, Document, Effect, Finding, FitsLayout, FitsStringPadding, FitsUnit,
-        Hdu, HduSize, Headers, ImageReport, On, Owned, Rule, Scaling, TABLE_8, dataless_primary,
-        lexed, owned, printable,
+        CardForm, CardText, Cause, Conformance, Document, Effect, Finding, FitsCard, FitsHeader,
+        FitsLayout, FitsStringPadding, FitsUnit, Formatted, Hdu, HduSize, Headers, ImageReport, On,
+        Owned, Rule, Scaling, TABLE_8, dataless_primary, lexed, owned, printable,
     };
     use crate::fits::encode::{COMMENTARY, Card, Layout, Name, Value, is_trimmed, lay_out, real};
     use crate::keyword_text::{
@@ -5047,6 +5175,8 @@ mod fits_cards {
         chain_bytes: u64,
         /// Whether the last record leaves a string the reader continues with a `CONTINUE`.
         open: bool,
+        /// The card written at the keyword's place, when `records` is not zero.
+        card: Option<FitsCard>,
     }
 
     impl Judged {
@@ -5073,6 +5203,79 @@ mod fits_cards {
     }
 
     impl Hdu {
+        /// The mandatory keywords of header step 1, in their mandated order.
+        fn mandatory_names(&self) -> Vec<Owned> {
+            let mut names = vec![
+                if self.primary {
+                    Owned::Simple
+                } else {
+                    Owned::Xtension
+                },
+                Owned::Bitpix,
+                Owned::Naxis,
+            ];
+            names.extend(
+                (1..=self.axes.len()).filter_map(|n| u16::try_from(n).ok().map(Owned::NaxisN)),
+            );
+            if !self.primary {
+                names.extend([Owned::Pcount, Owned::Gcount]);
+            }
+            names
+        }
+
+        /// The card the writer formats itself for `owned`, with no comment (§ Writer-owned
+        /// keywords). `None` for a name the writer never formats.
+        fn writer_card(&self, owned: Owned, pad: bool) -> Option<FitsCard> {
+            let value = match owned {
+                Owned::Simple | Owned::Extend => Formatted::Logical(true),
+                Owned::Xtension => Formatted::Image,
+                Owned::Bitpix => Formatted::Integer(self.bitpix),
+                Owned::Naxis => Formatted::Count(self.axes.len() as u64),
+                Owned::NaxisN(n) => Formatted::Count(
+                    self.axes
+                        .get(usize::from(n).saturating_sub(1))
+                        .copied()
+                        .unwrap_or(1),
+                ),
+                Owned::Pcount => Formatted::Count(0),
+                Owned::Gcount => Formatted::Count(1),
+                Owned::Bscale => Formatted::Real(self.pair.0),
+                Owned::Bzero => Formatted::Real(self.pair.1),
+                Owned::Inherit | Owned::Sum | Owned::End | Owned::Continue => return None,
+            };
+            Some(FitsCard {
+                text: CardText::Formatted {
+                    name: owned,
+                    value,
+                    copy: None,
+                },
+                form: if owned == Owned::Xtension {
+                    CardForm::String
+                } else {
+                    CardForm::Bare
+                },
+                hierarch: false,
+                comment: false,
+                mandatory: Hdu::mandatory(owned),
+                pad,
+                spans: false,
+            })
+        }
+
+        /// The fact an agreeing copy states, as the writer spells it: what
+        /// [`rendering`](Self::rendering) gives as text.
+        fn formatted(&self, owned: Owned, keyword: &Keyword) -> Formatted {
+            let text = keyword.value().trim_ascii();
+            match owned {
+                Owned::Bscale => Formatted::Real(self.pair.0),
+                Owned::Bzero => Formatted::Real(self.pair.1),
+                Owned::Extend | Owned::Simple | Owned::Inherit => {
+                    Formatted::Logical(lex_logical(text) != Some(false))
+                }
+                _ => Formatted::Integer(lex_integer(text).unwrap_or_default()),
+            }
+        }
+
         /// The writer's spelling of the value an agreeing copy states.
         fn rendering(&self, owned: Owned, keyword: &Keyword) -> String {
             let text = keyword.value().trim_ascii();
@@ -5128,6 +5331,8 @@ mod fits_cards {
         bscale_card: bool,
         bzero_card: bool,
         roworder: bool,
+        /// The cards in the order they are written.
+        cards: Vec<FitsCard>,
     }
 
     /// Every header of the file, laid out in file order.
@@ -5168,6 +5373,11 @@ mod fits_cards {
                 });
             out.document = own;
             out.hdus.push(laid.size);
+            out.cards.push(FitsHeader {
+                image: None,
+                cards: laid.cards,
+                records: laid.size.records,
+            });
             reached = Behind::Dataless;
         }
         let guests = if fits.layout == FitsLayout::PrimaryImage {
@@ -5240,6 +5450,11 @@ mod fits_cards {
                 });
             }
             out.hdus.push(laid.size);
+            out.cards.push(FitsHeader {
+                image: Some(i),
+                cards: laid.cards,
+                records: laid.size.records,
+            });
         }
         out
     }
@@ -5287,6 +5502,9 @@ mod fits_cards {
         let mut chain_bytes = 0;
         let mut open = false;
         let mut roworder = false;
+        // The agreeing copies that go to a mandated position, and the cards of header step 3.
+        let mut placed: Vec<(Owned, FitsCard)> = Vec::new();
+        let mut listed: Vec<FitsCard> = Vec::new();
         let mut judged: Vec<Option<Vec<Finding>>> = Vec::with_capacity(own.len());
         for (at, keyword) in own.iter().enumerate() {
             let on = On { scope, at, keyword };
@@ -5295,12 +5513,16 @@ mod fits_cards {
                 Some(o) => {
                     let has_card = cards.contains(&o) || hdu.writer_formats(o);
                     let findings = if card_at[at] {
-                        if !Hdu::mandatory(o) {
+                        let (findings, card) = owned_card(on, o, hdu, lenient, pad);
+                        if Hdu::mandatory(o) {
+                            placed.push((o, card));
+                        } else {
                             // `EXTEND`, `BSCALE` and `BZERO` stay where the list has them.
                             records += 1;
                             open = false;
+                            listed.push(card);
                         }
-                        owned_card(on, o, hdu, lenient, pad)
+                        findings
                     } else {
                         owned_copy(on, o, hdu.agrees(o, keyword, false), has_card)
                     };
@@ -5313,6 +5535,7 @@ mod fits_cards {
                         open = verdict.open;
                         roworder |= keyword.name() == "ROWORDER";
                     }
+                    listed.extend(verdict.card);
                     chain_bytes = chain_bytes.max(verdict.chain_bytes);
                     judged.push(Some(verdict.findings));
                 }
@@ -5358,15 +5581,18 @@ mod fits_cards {
                         // reaches an extension as the first image's own would.
                         roworder |= keyword.name() == "ROWORDER";
                     }
+                    listed.extend(verdict.card);
                     chain_bytes = chain_bytes.max(verdict.chain_bytes);
                     guest_findings.extend(verdict.findings);
                 }
             }
         }
         // Header step 2: the cards the writer formats because no copy agrees.
+        let mut formatted = Vec::new();
         for o in [Owned::Extend, Owned::Bscale, Owned::Bzero] {
             if hdu.writer_formats(o) && !cards.contains(&o) {
                 records += 1;
+                formatted.extend(hdu.writer_card(o, pad));
             }
         }
         let bscale_card = cards.contains(&Owned::Bscale) || hdu.writer_formats(Owned::Bscale);
@@ -5379,9 +5605,11 @@ mod fits_cards {
             bscale_card,
             bzero_card,
             roworder,
+            cards: Vec::new(),
         };
         let carry = decide(&laid);
         let mut first = true;
+        let mut inherit = None;
         for (at, keyword) in own.iter().enumerate() {
             if owned(keyword) != Some(Owned::Inherit) {
                 continue;
@@ -5391,7 +5619,9 @@ mod fits_cards {
                 Carry::Yes if first => {
                     // Directly after the mandatory cards.
                     laid.size.records += 1;
-                    owned_card(on, Owned::Inherit, hdu, lenient, pad)
+                    let (findings, card) = owned_card(on, Owned::Inherit, hdu, lenient, pad);
+                    inherit = Some(card);
+                    findings
                 }
                 Carry::Yes => owned_copy(on, Owned::Inherit, inherit_t(keyword), true),
                 Carry::Strict if inherit_t(keyword) => on.lost(Cause::Conformance, INHERIT_STRICT),
@@ -5406,6 +5636,20 @@ mod fits_cards {
             first = false;
         }
         laid.size.records += if checksum { 2 } else { 0 } + 1;
+        // Header steps 1 to 3 in order: the mandatory cards, each the agreeing copy where one
+        // is the card and the writer's own otherwise; a carried `INHERIT`; the writer's
+        // `EXTEND`, `BSCALE` and `BZERO`; the keywords in list order.
+        let mut ordered = Vec::new();
+        for o in hdu.mandatory_names() {
+            match placed.iter().position(|(name, _)| *name == o) {
+                Some(at) => ordered.push(placed.swap_remove(at).1),
+                None => ordered.extend(hdu.writer_card(o, pad)),
+            }
+        }
+        ordered.extend(inherit);
+        ordered.extend(formatted);
+        ordered.extend(listed);
+        laid.cards = ordered;
         let own_findings = judged.into_iter().flatten().flatten().collect();
         (laid, own_findings, guest_findings)
     }
@@ -5426,7 +5670,13 @@ mod fits_cards {
     /// The first agreeing copy, which is the card: its value as given, or in the writer's
     /// spelling where the copy's is not the fixed-format value the card takes; its comment
     /// judged as any comment is.
-    fn owned_card(on: On<'_>, owned: Owned, hdu: &Hdu, lenient: bool, pad: bool) -> Vec<Finding> {
+    fn owned_card(
+        on: On<'_>,
+        owned: Owned,
+        hdu: &Hdu,
+        lenient: bool,
+        pad: bool,
+    ) -> (Vec<Finding>, FitsCard) {
         let keyword = on.keyword;
         let mandatory = Hdu::mandatory(owned);
         let given = keyword.value();
@@ -5457,9 +5707,39 @@ mod fits_cards {
             },
             lenient,
         );
+        let kept =
+            keyword.comment().is_some() && !matches!(comment, Some((Effect::NotWritten, ..)));
+        let (form, text) = match owned {
+            Owned::Xtension => (
+                CardForm::String,
+                CardText::Formatted {
+                    name: owned,
+                    value: Formatted::Image,
+                    copy: Some(keyword.clone()),
+                },
+            ),
+            _ if respelled => (
+                CardForm::Bare,
+                CardText::Formatted {
+                    name: owned,
+                    value: hdu.formatted(owned, keyword),
+                    copy: Some(keyword.clone()),
+                },
+            ),
+            _ => (CardForm::Bare, CardText::Keyword(keyword.clone())),
+        };
+        let card = FitsCard {
+            text,
+            form,
+            hierarch: false,
+            comment: kept,
+            mandatory,
+            pad,
+            spans: false,
+        };
         let difference =
             comment.or(respelled.then_some((Effect::Note, Cause::WriterOwned, OWNED_RESPELLED)));
-        on.outcome(difference, nonconforming)
+        (on.outcome(difference, nonconforming), card)
     }
 
     /// The comment of a single-record card at tiers 4, 5 and 6: whether a record holds it,
@@ -5730,6 +6010,20 @@ mod fits_cards {
             records: layout.records.len() as u64,
             chain_bytes,
             open,
+            card: Some(FitsCard {
+                text: CardText::Keyword(keyword.clone()),
+                form: if string {
+                    CardForm::String
+                } else {
+                    CardForm::Bare
+                },
+                hierarch,
+                comment: layout.comment,
+                mandatory: false,
+                pad,
+                // The layout kept is the one laid out under these spans.
+                spans: lenient || strict_spans,
+            }),
         }
     }
 
@@ -5798,6 +6092,8 @@ mod fits_cards {
                 return Judged::lost(on.lost(Cause::TargetFormat, NO_RECORD));
             }
             let (comment, nonconforming) = judge_comment(keyword.comment(), card, lenient);
+            let kept =
+                keyword.comment().is_some() && !matches!(comment, Some((Effect::NotWritten, ..)));
             let difference = match comment {
                 Some(lost @ (Effect::NotWritten, ..)) => lost,
                 _ => (Effect::Altered, Cause::TargetFormat, VALUED_COMMENTARY),
@@ -5805,6 +6101,19 @@ mod fits_cards {
             return Judged {
                 findings: on.outcome(Some(difference), nonconforming),
                 records: 1,
+                card: Some(FitsCard {
+                    text: CardText::Keyword(keyword.clone()),
+                    form: if keyword.value_kind() == ValueKind::CharacterString {
+                        CardForm::String
+                    } else {
+                        CardForm::Bare
+                    },
+                    hierarch: false,
+                    comment: kept,
+                    mandatory: false,
+                    pad,
+                    spans: false,
+                }),
                 ..Judged::default()
             };
         }
@@ -5846,6 +6155,15 @@ mod fits_cards {
                 nonconforming,
             ),
             records: layout.records.len() as u64,
+            card: Some(FitsCard {
+                text: CardText::Keyword(keyword.clone()),
+                form: CardForm::Commentary,
+                hierarch: false,
+                comment: false,
+                mandatory: false,
+                pad,
+                spans: true,
+            }),
             ..Judged::default()
         }
     }
@@ -5897,6 +6215,15 @@ mod fits_cards {
         Judged {
             findings: on.outcome(difference, broken.first().map(|r| r.lenient)),
             records: 1,
+            card: Some(FitsCard {
+                text: CardText::Keyword(on.keyword.clone()),
+                form: CardForm::Commentary,
+                hierarch: false,
+                comment: false,
+                mandatory: false,
+                pad: false,
+                spans: false,
+            }),
             ..Judged::default()
         }
     }
@@ -6133,6 +6460,8 @@ mod tests {
                         },
                     ),
                     conversions: Vec::new(),
+                    fits: Vec::new(),
+                    settings: plan_of(Vec::new()).settings,
                 };
                 assert_eq!(plan.is_refused(), refused, "{case}");
                 assert_eq!(plan.samples_lossless(), samples, "{case}");
