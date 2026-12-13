@@ -156,6 +156,63 @@ mod fits {
             ("LONGSTR", "head  ", ValueKind::CharacterString)
         );
     }
+
+    /// FITS commentary written to XISF rereads as commentary, the same tuples in the same
+    /// order, and no finding reports it `Altered`. A blank-named record crosses under
+    /// `Lenient`; `Strict` leaves a blank-named XISF keyword out, a `NotWritten`.
+    #[cfg(all(feature = "write", feature = "xisf"))]
+    #[test]
+    fn fits_commentary_written_to_xisf_rereads_as_commentary() {
+        use astroframe::{
+            Conformance, Document, Effect, Format, SampleSlice, Subject, WriteOptions,
+        };
+        let named: &[&[u8]] = &[
+            b"COMMENT   a note",
+            b"HISTORY   calibrated",
+            b"COMMENT = 'x' / y",
+            b"HISTORY",
+        ];
+        let blank: &[&[u8]] = &[b"COMMENT   a note", b"          under the blank name"];
+        for (cards, conformance) in [
+            (named, Conformance::Strict),
+            (named, Conformance::Lenient),
+            (blank, Conformance::Lenient),
+        ] {
+            let mut hdu = Hdu::primary().image_2d(8, 2, 1);
+            for card in cards {
+                hdu = hdu.raw(card);
+            }
+            let header = first_header(file(&[hdu.data_u8(&[1, 2])]));
+            let read = added(&header, STRUCTURAL);
+            assert!(
+                read.iter().all(|k| k.3 == ValueKind::Commentary),
+                "{read:?}"
+            );
+            let plan = WriteOptions::new(Format::Xisf)
+                .with_conformance(conformance)
+                .with_creation_time(std::time::UNIX_EPOCH)
+                .plan(&Document::from_header(&header).expect("describes"));
+            let altered = plan.report().findings().iter().any(|f| {
+                f.effect() == Effect::Altered && matches!(f.subject(), Subject::Keyword(_))
+            });
+            assert!(!altered, "{conformance:?}: {}", plan.report());
+            assert!(
+                plan.metadata_lossless(),
+                "{conformance:?}: {}",
+                plan.report()
+            );
+            let mut writer = plan.sequential(Vec::new()).expect("opens");
+            writer
+                .write_image(SampleSlice::U8(&[1, 2]))
+                .expect("writes");
+            let bytes = writer.finish().expect("finishes").0;
+            assert_eq!(
+                added(&first_header(bytes), STRUCTURAL),
+                read,
+                "{conformance:?}"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "xisf")]
