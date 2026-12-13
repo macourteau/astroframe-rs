@@ -3540,14 +3540,12 @@ mod xisf_items {
         let bound = length.bound();
 
         // Step 5.4's header bound, against the cap: the first object whose block text carries
-        // a header that metadata alone keeps under the cap past it.
+        // a header that metadata alone keeps under the cap past it. A bound that does not
+        // compute is past every cap, and the markup alone still computes when only a block's
+        // text does not, so the object whose text carries it there is still found.
         let cap = unit.reader.xml_header_bytes;
-        let crossing = bound.filter(|&b| b > cap).and_then(|b| {
-            let all: u64 = std::iter::once(&metadata_text)
-                .chain(&texts)
-                .map(|t| t.inline.saturating_add(t.embedded))
-                .fold(0u64, u64::saturating_add);
-            let mut acc = b.saturating_sub(all);
+        let past = bound.is_none_or(|b| b > cap);
+        let crossing = length.markup_bound().filter(|_| past).and_then(|mut acc| {
             if acc > cap {
                 return None;
             }

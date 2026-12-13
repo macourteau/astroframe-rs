@@ -138,6 +138,11 @@ pub(crate) struct Length {
     pub(crate) widest_value: u64,
     /// A count did not fit in a `u64`.
     pub(crate) overflowed: bool,
+    /// `F` with the text of every inline and embedded block left out: the markup alone, which
+    /// computes when only a block's text does not.
+    pub(crate) markup: u64,
+    /// The markup alone did not fit in a `u64`.
+    pub(crate) markup_overflowed: bool,
 }
 
 impl Length {
@@ -152,7 +157,27 @@ impl Length {
             .and_then(|n| self.bytes.checked_add(n))
     }
 
+    /// The upper bound with the text of every inline and embedded block left out, `None` when
+    /// that does not compute. Step 5.4 measures each block's text against the cap from here.
+    pub(crate) fn markup_bound(&self) -> Option<u64> {
+        if self.markup_overflowed {
+            return None;
+        }
+        self.attachments
+            .checked_mul(20)
+            .and_then(|n| self.markup.checked_add(n))
+    }
+
     fn add(&mut self, bytes: u64) {
+        self.add_text(bytes);
+        match self.markup.checked_add(bytes) {
+            Some(total) => self.markup = total,
+            None => self.markup_overflowed = true,
+        }
+    }
+
+    /// Bytes of a block's text, which the markup leaves out.
+    fn add_text(&mut self, bytes: u64) {
         match self.bytes.checked_add(bytes) {
             Some(total) => self.bytes = total,
             None => self.overflowed = true,
@@ -224,9 +249,18 @@ impl Length {
     /// `other`'s counts, `times` over: the document keywords, rendered under every image.
     pub(crate) fn repeat(&mut self, other: &Length, times: u64) {
         match other.bytes.checked_mul(times) {
-            Some(bytes) => self.add(bytes),
+            Some(bytes) => self.add_text(bytes),
             None => self.overflowed = true,
         }
+        match other
+            .markup
+            .checked_mul(times)
+            .and_then(|m| self.markup.checked_add(m))
+        {
+            Some(total) => self.markup = total,
+            None => self.markup_overflowed = true,
+        }
+        self.markup_overflowed |= other.markup_overflowed;
         self.elements = self
             .elements
             .saturating_add(other.elements.saturating_mul(times));
@@ -470,7 +504,7 @@ impl Length {
 
     fn text(&mut self, encoding: Encoding, bytes: u64) {
         match encoding.text(bytes) {
-            Some(len) => self.add(len),
+            Some(len) => self.add_text(len),
             None => self.overflowed = true,
         }
     }
@@ -752,6 +786,8 @@ mod tests {
             "A".repeat(16)
         );
         assert_eq!(length.bytes, rendered.len() as u64);
+        // The markup alone leaves the sixteen bytes of Base64 out.
+        assert_eq!(length.markup_bound(), Some(rendered.len() as u64 - 16));
         assert_eq!(length.elements, 2);
         assert_eq!(length.attachments, 0);
     }
