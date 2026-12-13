@@ -914,6 +914,56 @@ mod tests {
         assert_eq!(real(1.5e-7), "1.5E-7");
     }
 
+    /// The text of `real(v)` is a §4.2.4 real the reader's lexer reads back as `v`, bit for
+    /// bit.
+    fn assert_reparses(value: f64) {
+        let text = real(value);
+        let back = crate::keyword_text::lex_number(&text);
+        assert_eq!(
+            back.map(f64::to_bits),
+            Some(value.to_bits()),
+            "{value:e} ({:#018x}) is written {text:?}",
+            value.to_bits()
+        );
+    }
+
+    #[test]
+    fn the_scaling_formatter_reparses_at_each_boundary() {
+        let boundaries = [
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE - f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            0.1,
+            1.0 / 3.0,
+            9_007_199_254_740_991.0,
+            9_007_199_254_740_993.0,
+            f64::MAX,
+        ];
+        for value in boundaries {
+            assert_reparses(value);
+            assert_reparses(-value);
+        }
+    }
+
+    /// 2^20 bit patterns from a fixed xorshift seed, every finite one of them.
+    #[test]
+    fn the_scaling_formatter_reparses_seeded_patterns() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut finite = 0;
+        for _ in 0..1 << 20 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let value = f64::from_bits(state);
+            if value.is_finite() {
+                assert_reparses(value);
+                finite += 1;
+            }
+        }
+        assert!(finite > 1 << 19, "{finite} finite patterns");
+    }
+
     #[test]
     fn the_layout_is_total() {
         // Hostile shapes return a reason, never a panic.
