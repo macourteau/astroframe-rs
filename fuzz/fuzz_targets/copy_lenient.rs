@@ -1,7 +1,8 @@
-//! A FITS file the reader accepts, copied to FITS under `Lenient` and reread: criterion 58,
-//! *A same-format copy drops nothing but the listed exceptions*. The oracle is
-//! `astroframe_fuzz::copy_lenient::check`; the allocation bound is not asserted here, because
-//! the copy holds the input's samples twice over and a written file beside them by design.
+//! A FITS or XISF file the reader accepts, copied to its own format under `Lenient` and
+//! reread: criterion 58, *A same-format copy drops nothing but the listed exceptions*. The
+//! oracle is `astroframe_fuzz::copy_lenient::check`; the allocation bound is not asserted here,
+//! because the copy holds the input's samples twice over and a written file beside them by
+//! design.
 #![no_main]
 
 use astroframe_fuzz::copy_lenient::check;

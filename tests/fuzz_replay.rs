@@ -833,6 +833,55 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
         ]),
     ));
 
+    // Two XISF units a copy reaches, for `copy_lenient`: every keyword form, property scope
+    // and image attribute this version's XISF writer writes; and the rules `Conformance` moves,
+    // beside a string ending in a blank a `CONTINUE` chain kept and a property whose value sits
+    // at a URL.
+    seeds.push((
+        "xisf/copy-every-form".into(),
+        Unit::new()
+            .xml(concat!(
+                r#"<Metadata><Property id="XISF:CreationTime" type="TimePoint" value="2026-01-01T00:00:00Z"/>"#,
+                r#"<Property id="XISF:Title" type="String">T</Property></Metadata>"#
+            ))
+            .attached_blocks(
+                concat!(
+                    r#"<Image geometry="2:2:3" sampleFormat="UInt16" bounds="0:1000" colorSpace="RGB" imageType="Light" offset="-0" orientation="90;flip" id="frame" uuid="0f8fad5b-d9cb-469f-a165-70867728950e" {loc}>"#,
+                    r#"<FITSKeyword name="OBJECT" value="'O''Brien'" comment="the target"/>"#,
+                    r#"<FITSKeyword name="EXPTIME" value="300.0" comment=""/>"#,
+                    r#"<FITSKeyword name="HISTORY" value="" comment="calibrated"/>"#,
+                    r#"<Property id="Instrument:Camera:Name" type="String">cam&#9;1</Property>"#,
+                    r#"<Property id="Instrument:ExposureTime" type="Float32" value="300" format="%.1f" comment="s"/>"#,
+                    r#"<ColorFilterArray pattern="RGGB" width="2" height="2" name="Bayer"/>"#,
+                    r#"<Resolution horizontal="300" vertical="300" unit="cm"/>"#,
+                    r#"<DisplayFunction m="0.25:0.5:0.125:1" s="0:0:0:0" h="1:1:1:1" l="0:0:0:0" r="1:1:1:1"/>"#,
+                    r#"</Image>"#,
+                    r#"<Image geometry="2:1:1" sampleFormat="Float32" bounds="0:1" {loc1}/>"#
+                ),
+                vec![le_u16(&(0..12).collect::<Vec<u16>>()), vec![0, 0, 0, 0, 0, 0, 128, 63]],
+            )
+            .build(),
+    ));
+    seeds.push((
+        "xisf/copy-lenient-rules".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt8" colorSpace="RGB" id="1 bad" {loc}>"#,
+                    r#"<FITSKeyword name="low.er" value="1" comment="caf&#233;"/>"#,
+                    r#"<FITSKeyword name="" value="" comment="blank name"/>"#,
+                    r#"<FITSKeyword name="COMMENT" value="5" comment="c"/>"#,
+                    r#"<FITSKeyword name="LONG" value="'tail  &amp;'" comment=""/>"#,
+                    r#"<FITSKeyword name="CONTINUE" value="''" comment=""/>"#,
+                    r#"<Property id="P:X" type="Int8" value="300"/>"#,
+                    r#"<Property id="P:X" type="String" location="url(https://example.invalid/x)"/>"#,
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
+
     // **Property blocks**, for `xisf_property_blocks`. A mutator assembles none of these from
     // nothing: a `type` naming a block, a `location` whose form agrees with where the bytes
     // are, and for an attachment a position past the header that the fixed point solves.
@@ -1042,9 +1091,11 @@ fn seed_the_fuzz_corpus() {
         let dir = root.join(target);
         std::fs::create_dir_all(&dir).expect("create the corpus directory");
         for (name, bytes) in &seeds {
-            // `copy_lenient` copies FITS to FITS; another format is turned away at its first
-            // header, and seeding it would spend the fuzzer on the signature check.
-            if target == "copy_lenient" && !name.starts_with("fits/") {
+            // `copy_lenient` copies a file to its own format; it takes the FITS seeds, whose
+            // decline-shaped ones it copies in part, and the XISF ones built for a copy.
+            if target == "copy_lenient"
+                && !(name.starts_with("fits/") || name.starts_with("xisf/copy-"))
+            {
                 continue;
             }
             let seed: &[u8] = match target {

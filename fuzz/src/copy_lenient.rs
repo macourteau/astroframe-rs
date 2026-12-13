@@ -1,13 +1,19 @@
 //! The oracle of `copy_lenient`: criterion 58, *A same-format copy drops nothing but the listed
-//! exceptions*, for a FITS input.
+//! exceptions*, for a FITS or an XISF input.
 //!
 //! Every position the reader accepts is described with `Document::push_header` and copied to
-//! FITS under `Conformance::Lenient`, with no converter and the default write limits, which
-//! admit any image the fuzz reader's limits let through. The plan must not be refused, every
-//! `NotWritten` or `Altered` finding must be one of the "still not carried" cases with the
+//! its own format under `Conformance::Lenient`, with no converter and the default write limits,
+//! which admit any image the fuzz reader's limits let through. The plan must not be refused,
+//! every `NotWritten` or `Altered` finding must be one of the "still not carried" cases with the
 //! effect and cause the case gives, and the copy must reread as the document: every sample and
-//! the scaling pair by bits, and every keyword the writer does not own and no finding names,
-//! as the same tuple in the same order.
+//! the scaling pair by bits, every keyword the writer does not own and no finding names, as the
+//! same tuple in the same order, and on an XISF copy every property no finding names, at its
+//! scope and in order, and every image attribute.
+//!
+//! An XISF document holding a block-valued property or `Normal` pixel storage is a
+//! configuration this version's XISF writer does not write, whose opener returns
+//! `Unsupported`; the oracle reports such an input as [`Copied::Unwritten`] instead of
+//! copying it.
 //!
 //! It names only the crate's public API, so `tests/copy_lenient_replay.rs` includes this file
 //! by path and replays the committed corpus through it on stable.
@@ -16,15 +22,19 @@ use std::io::Cursor;
 use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
-    Cause, Conformance, DecodeOptions, Document, Effect, Finding, Format, Header, Keyword, Samples,
-    Scaling, Subject, ValueKind, WriteOptions,
+    Cause, Conformance, DecodeOptions, Document, Effect, Finding, Format, Header, ImageSpec,
+    Keyword, PixelStorage, Property, PropertyValue, Samples, Scaling, Subject, ValueKind,
+    WriteOptions,
 };
 
 /// What [`check`] did with an input.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Copied {
-    /// No FITS position the reader accepts: nothing to copy.
+    /// No position the reader accepts: nothing to copy.
     Nothing,
+    /// An XISF document this version's XISF writer does not write: block-valued properties or
+    /// `Normal` pixel storage.
+    Unwritten,
     /// The copy was written and reread as the document.
     Positions(usize),
 }
@@ -97,6 +107,91 @@ fn listed(finding: &Finding, keyword: &Keyword) -> bool {
     }
 }
 
+/// Whether a `NotWritten` or `Altered` finding on an XISF copy is a row of the "still not
+/// carried" list: a string ending in a blank the source kept through a chain, a property value
+/// or a declared integer range the reader could not hand over.
+fn listed_xisf(finding: &Finding) -> bool {
+    match (finding.subject(), finding.effect(), finding.cause()) {
+        (Subject::Keyword(k), Effect::Altered, Some(Cause::TargetFormat)) => {
+            k.value_kind() == ValueKind::CharacterString && k.value().ends_with(' ')
+        }
+        (Subject::Property(_), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,
+        (Subject::Attribute("bounds"), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,
+        _ => false,
+    }
+}
+
+/// A property as the reread compares it: identifier, type, text value, format and comment.
+fn property(
+    p: &Property,
+) -> (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let value = match p.value() {
+        PropertyValue::Text(text) => Some(text.to_string()),
+        _ => None,
+    };
+    (
+        p.id().to_owned(),
+        p.property_type().as_str().to_owned(),
+        value,
+        p.format().map(str::to_owned),
+        p.comment().map(str::to_owned),
+    )
+}
+
+/// The attributes of an image as the reread compares them, floats by bits; the range left
+/// out when `bounds` is a listed loss.
+fn attributes(spec: &ImageSpec, bounds: bool) -> String {
+    let range = spec
+        .bounds
+        .filter(|_| bounds)
+        .map(|r| (r.lo().to_bits(), r.hi().to_bits()));
+    format!(
+        "{range:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        spec.color_space,
+        spec.pixel_storage,
+        spec.offset.map(f64::to_bits),
+        spec.orientation,
+        spec.image_type,
+        spec.id,
+        spec.uuid,
+        spec.cfa,
+        spec.resolution.as_ref().map(|r| (
+            r.horizontal().to_bits(),
+            r.vertical().to_bits(),
+            format!("{:?}", r.unit())
+        )),
+        spec.display_function.map(|d| {
+            [
+                d.midtones(),
+                d.shadows(),
+                d.highlights(),
+                d.low_range(),
+                d.high_range(),
+            ]
+            .map(|c| [c.red_gray, c.green, c.blue, c.lightness].map(f64::to_bits))
+        }),
+    )
+}
+
+/// What this version's XISF writer does not write: a block-valued property at any scope, or
+/// `Normal` pixel storage.
+fn unwritten_xisf(document: &Document) -> bool {
+    let block = |list: &[Property]| {
+        list.iter()
+            .any(|p| matches!(p.value(), PropertyValue::Block(_) | PropertyValue::Bytes(_)))
+    };
+    block(document.properties())
+        || document.images().iter().any(|spec| {
+            block(spec.properties()) || spec.pixel_storage == Some(PixelStorage::Normal)
+        })
+}
+
 /// A keyword as the reread compares it.
 fn tuple(k: &Keyword) -> (String, String, ValueKind, Option<String>) {
     (
@@ -137,12 +232,15 @@ fn accepted(data: &[u8], options: DecodeOptions) -> Vec<(Header, Samples)> {
     let Ok(mut reader) = options.seekable(Cursor::new(data)) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<(Header, Samples)> = Vec::new();
     while matches!(reader.next_image(), Ok(true)) {
         let Ok(header) = reader.current_header() else {
             break;
         };
-        if header.format() != Format::Fits {
+        if out
+            .first()
+            .is_some_and(|(h, _)| h.format() != header.format())
+        {
             return Vec::new();
         }
         if header.decline_reason().is_some() {
@@ -167,7 +265,11 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             panic!("position {i} the reader accepts does not describe: {error}");
         }
     }
-    let write = WriteOptions::new(Format::Fits)
+    let format = positions[0].0.format();
+    if format == Format::Xisf && unwritten_xisf(&document) {
+        return Copied::Unwritten;
+    }
+    let write = WriteOptions::new(format)
         .with_conformance(Conformance::Lenient)
         .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
     let plan = write.plan(&document);
@@ -182,7 +284,34 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         Some(i) => planned.images()[i].keywords(),
     };
     let mut lost: Vec<(Option<usize>, usize)> = Vec::new();
+    // XISF: the positions of properties no finding lets reread as stated, and the images whose
+    // declared range is a listed loss.
+    let mut lost_properties: Vec<(Option<usize>, usize)> = Vec::new();
+    let mut lost_bounds: Vec<usize> = Vec::new();
     for finding in plan.report().findings() {
+        if format == Format::Xisf {
+            let generated = finding.effect() == Effect::Note
+                && finding.cause() == Some(Cause::WriterOwned)
+                && matches!(finding.subject(), Subject::Property(_));
+            let lost_here = matches!(finding.effect(), Effect::NotWritten | Effect::Altered);
+            if lost_here {
+                assert!(
+                    listed_xisf(finding),
+                    "a Lenient XISF copy loses an item no listed case names: {finding:?}"
+                );
+            }
+            match (finding.subject(), finding.position()) {
+                (Subject::Keyword(_), Some(p)) if lost_here => lost.push((finding.image(), p)),
+                (Subject::Property(_), Some(p)) if lost_here || generated => {
+                    lost_properties.push((finding.image(), p));
+                }
+                (Subject::Attribute("bounds"), _) if lost_here => {
+                    lost_bounds.extend(finding.image());
+                }
+                _ => {}
+            }
+            continue;
+        }
         if !matches!(finding.effect(), Effect::NotWritten | Effect::Altered) {
             continue;
         }
@@ -226,12 +355,26 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             panic!("the copy's position {i} does not describe: {error}");
         }
     }
+    // FITS: the writer owns the structural cards. XISF: no card is the writer's, and the
+    // document keywords reread under every image, after its own.
+    let owned = |k: &Keyword| format == Format::Fits && owned(k);
     let scopes = std::iter::once(None).chain((0..planned.images().len()).map(Some));
     for image in scopes {
+        let shared = match (format, image) {
+            (Format::Xisf, None) => continue,
+            (Format::Xisf, Some(_)) => planned.keywords(),
+            _ => &[],
+        };
         let kept: Vec<_> = scope(image)
             .iter()
             .enumerate()
             .filter(|(at, k)| !owned(k) && !lost.contains(&(image, *at)))
+            .chain(
+                shared
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, k)| !owned(k) && !lost.contains(&(None, *at))),
+            )
             .map(|(_, k)| tuple(k))
             .collect();
         let got = match image {
@@ -245,6 +388,38 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
                 Some(k) => at += k + 1,
                 None => panic!("scope {image:?}: {want:?} does not reread as stated"),
             }
+        }
+    }
+    if format == Format::Xisf {
+        let scopes = std::iter::once(None).chain((0..planned.images().len()).map(Some));
+        for image in scopes {
+            let (want, got) = match image {
+                None => (planned.properties(), again.properties()),
+                Some(i) => (
+                    planned.images()[i].properties(),
+                    again.images()[i].properties(),
+                ),
+            };
+            let got: Vec<_> = got.iter().map(property).collect();
+            let mut at = 0;
+            for (position, p) in want.iter().enumerate() {
+                if lost_properties.contains(&(image, position)) {
+                    continue;
+                }
+                let want = property(p);
+                match got[at..].iter().position(|g| *g == want) {
+                    Some(k) => at += k + 1,
+                    None => panic!("scope {image:?}: {want:?} does not reread as stated"),
+                }
+            }
+        }
+        for (i, (p, q)) in planned.images().iter().zip(again.images()).enumerate() {
+            let bounds = !lost_bounds.contains(&i);
+            assert_eq!(
+                attributes(q, bounds),
+                attributes(p, bounds),
+                "image {i}: the attributes reread otherwise"
+            );
         }
     }
     Copied::Positions(positions.len())
