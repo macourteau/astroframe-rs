@@ -82,4 +82,40 @@ fn a_plans_cost_is_independent_of_the_image_size() {
         // A plan holds its findings and its copy of the document's lists, not a sample buffer.
         assert!(huge < 4096, "{huge} bytes");
     }
+    // In the same test, since the counter is the process's and this one allocates.
+    a_buffer_past_usize_is_out_of_memory_at_the_narrowing();
 }
+
+/// Criterion 70, *Allocation from the description is fallible*, where `usize` has 32 bits:
+/// 2^30 `Float64` samples are 2^33 bytes, which the writer holds whole to sum under
+/// `fits_checksum` on a forward-only sink. The size does not narrow to `usize`, so the first
+/// sample fails as `Io` with `ErrorKind::OutOfMemory`, naming the byte count, and nothing
+/// panics.
+#[cfg(all(target_pointer_width = "32", feature = "fits"))]
+fn a_buffer_past_usize_is_out_of_memory_at_the_narrowing() {
+    use astroframe::{Error, SampleSlice};
+    let spec = ImageSpec::new(32_768, 32_768, 1, SampleFormat::F64).expect("sizes");
+    let mut limits = Limits::default();
+    limits.total_samples = u64::MAX;
+    limits.decoded_output_bytes = u64::MAX;
+    let options = WriteOptions::new(Format::Fits)
+        .with_limits(limits)
+        .with_fits_checksum(true);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let plan = options.plan(&Document::from(spec));
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let mut writer = plan.sequential(std::io::sink()).expect("opens");
+        writer.write_at(0, SampleSlice::F64(&[0.0]))
+    }));
+    let error = outcome.expect("no panic").expect_err("the narrowing fails");
+    let Error::Io(io) = &error else {
+        panic!("not Io: {error}");
+    };
+    assert_eq!(io.kind(), std::io::ErrorKind::OutOfMemory, "{error}");
+    assert!(error.to_string().contains("8589934592 bytes"), "{error}");
+}
+
+/// Where `usize` has 64 bits the narrowing holds 2^33 bytes, and what fails is the
+/// reservation, which an ordinary machine may grant; the criterion is graded on `i686`.
+#[cfg(not(all(target_pointer_width = "32", feature = "fits")))]
+fn a_buffer_past_usize_is_out_of_memory_at_the_narrowing() {}

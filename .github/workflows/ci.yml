@@ -195,7 +195,8 @@ jobs:
       # **The exhaustive numeric tests**, not the whole suite. This lane exists to prove the
       # bit-exactness guarantee on architectures CI does not otherwise run: i686 exercises
       # the checked u64-to-usize narrowing, which is why the caps suite joins it there, with
-      # the plan-cost test at the image size a 32-bit `usize` can describe, and
+      # the plan-cost test at the image size a 32-bit `usize` can describe and the FITS round
+      # trips of every sample type, which touch no file, and
       # wasm32 exercises the NaN carve-out, WebAssembly leaving a NaN result's payload and
       # sign bit nondeterministic. The memory criteria are deliberately excluded — they write
       # a 52 MB fixture and size a 104 MB destination, which says nothing about 32-bit
@@ -208,7 +209,8 @@ jobs:
           set -eu
           if [ "${{ matrix.target }}" = "i686-unknown-linux-gnu" ]; then
             cargo test --locked --all-features --target ${{ matrix.target }} \
-              --test normalization --test fits_caps --test write_sizes
+              --test normalization --test fits_caps --test write_sizes \
+              --test write_roundtrip_memory
           else
             cargo test --locked --all-features --target ${{ matrix.target }} \
               --test normalization
