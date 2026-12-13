@@ -238,9 +238,31 @@ fn copy_stored(stored: &[u8], dst: &mut [u8]) {
 pub(crate) struct Codecs {
     zlib: Option<flate2::Decompress>,
     zstd: Option<Box<ruzstd::decoding::FrameDecoder>>,
+    /// Whether a resident zstd pair is pulled [`ZSTD_PIECE`] bytes at a time rather than whole.
+    /// Off for the pixel path's states, on for the fetches' ([`Codecs::pieced`]).
+    pieced: bool,
 }
 
+/// What one pull from a [`Codecs::pieced`] zstd decoder asks for.
+///
+/// `ruzstd`'s decode buffer holds what a pull asks for beside the window it retains, and
+/// never shrinks, so a decoder that decoded a pair in one pull keeps a buffer the pair's size
+/// for as long as the decoder lives. Asked a piece at a time, it holds at most the window, this
+/// piece and the one zstd block it is decoding, which `Block_Maximum_Size` caps at 128 KiB: a
+/// size the codec and the frame's declared window bound, whatever the pair's.
+const ZSTD_PIECE: usize = 16 << 10;
+
 impl Codecs {
+    /// The states a reader's property-block fetches decode with, which the reader keeps for its
+    /// lifetime: a zstd pair is pulled in pieces, so what the decoder keeps is bounded by its
+    /// declared window and not by the largest block fetched.
+    pub(crate) fn pieced() -> Codecs {
+        Codecs {
+            pieced: true,
+            ..Codecs::default()
+        }
+    }
+
     /// Release every state but `codec`'s, before a read of a block that declares `codec`.
     pub(crate) fn keep_only(&mut self, codec: Option<Codec>) {
         if codec != Some(Codec::Zlib) {
@@ -369,13 +391,21 @@ fn decompress_one(
         // unvalidated declared size" -- so the cap is set on the decoder before the frame is
         // read, and the read checks it before the allocation.
         Codec::Zstd => {
+            let piece = if codecs.pieced {
+                ZSTD_PIECE
+            } else {
+                usize::MAX
+            };
             let fd = codecs.zstd();
             fd.set_max_window_size(limits.zstd_window_bytes);
             let mut input = stored;
             fd.reset(&mut input)
                 .map_err(|e| zstd_header_fault(e, limits))?;
             exact(
-                |buf| zstd_pull(fd, &mut input, buf).map_err(Corrupt::Zstd),
+                |buf| {
+                    let n = buf.len().min(piece);
+                    zstd_pull(fd, &mut input, &mut buf[..n]).map_err(Corrupt::Zstd)
+                },
                 out,
             )
         }

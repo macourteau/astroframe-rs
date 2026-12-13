@@ -62,9 +62,10 @@ use crate::xisf::codec::{self, Codecs};
 /// **Both codecs' states are kept, unlike the pixel path's [`Codecs::keep_only`].** References
 /// alternating between a zlib and a zstd block would otherwise release one state and build the
 /// other at every step, the same per-occurrence cost by another door. What a reader holds
-/// after its fetches is therefore at most one zlib state (43 KB) and one zstd state, whose
-/// window `zstd_window_bytes` caps: a reused zstd decoder reserves the declared window when it
-/// is reset for a later frame.
+/// after its fetches is therefore at most one zlib state (43 KB) and one zstd state: the window
+/// the frame declares, which `zstd_window_bytes` caps, and beside it one zstd block of at most
+/// 128 KiB. The zstd state is [`Codecs::pieced`] for that reason: decoded in one pull, a block
+/// would leave the decoder a buffer its own size for the reader's lifetime.
 ///
 /// **It is not the pixel path's state.** That one lives in the decoder's working set, and a
 /// streaming pixel read holds it mid-stream between chunks; a fetch made between two chunks
@@ -99,7 +100,7 @@ impl Fetches {
             reader,
             header_end,
             charged: 0,
-            codecs: Codecs::default(),
+            codecs: Codecs::pieced(),
         }
     }
 

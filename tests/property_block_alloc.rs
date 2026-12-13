@@ -300,78 +300,98 @@ fn zstd_windowed(data: &[u8], exponent: u8) -> Vec<u8> {
     frame
 }
 
+/// The window the zstd fixtures declare, far below the block sizes measured, so that a decoder
+/// buffer the block sizes shows as a multiple of it.
+const ZSTD_WINDOW: usize = 128 << 10;
+
+/// The largest block a zstd frame holds, `Block_Maximum_Size` (RFC 8878 §3.1.1.2.3): the
+/// decoder holds one beside its window to decode it.
+const ZSTD_BLOCK_MAX: usize = 128 << 10;
+
 /// A compressed block fetched again reuses the reader's codec state: the state is built once
 /// per reader, not once per fetch, since a block reached through many references is fetched
 /// once per occurrence and the total cap charges a small block next to nothing.
 ///
-/// What the reader keeps is the state and nothing of the bytes: a zlib state, and for zstd the
-/// decoder with its window. A reused zstd decoder reserves the declared window when it is reset
-/// for a later frame, so the second zstd fetch allocates the window once, up to
-/// `zstd_window_bytes`, and from the third on a fetch allocates its buffers only. LZ4 has no
-/// state at all.
-///
-/// So a reader keeps, after its fetches, at most a zlib state and a zstd decoder: about 43 KB,
-/// and the declared window plus a block's worth of decoding buffer. Nothing it keeps is a
-/// fetched block.
+/// What the reader keeps is the state and nothing of the bytes, and the codec bounds it, never
+/// the block: the same for a 256 KiB block as for a 4 MiB one. A zlib state is about 43 KB.
+/// A zstd decoder keeps the window the frame declares and the one zstd block it decodes beside
+/// it. LZ4 has no state at all. Built on the first fetch, the state is reused by every later
+/// one, which then allocates its buffers only.
 fn a_compressed_fetch_reuses_the_codec_state() {
-    let data: Vec<u8> = (0..BLOCK).map(|i| (i % 7) as u8).collect();
-    let window = Limits::default().zstd_window_bytes as usize;
-    let exponent = (window.trailing_zeros() - 10) as u8;
-    for (codec, stored, settled) in [
-        ("zlib", zlib(&data), 2),
-        ("zstd", zstd_windowed(&data, exponent), 3),
-        ("lz4", lz4(&data), 1),
-    ] {
-        let (mut r, h) = reader(
-            &format!(
-                r#"<Property id="P" type="UI8Vector" length="{BLOCK}" compression="{codec}:{BLOCK}" location="inline:base64">{}</Property>"#,
-                base64(&stored)
+    let exponent = (ZSTD_WINDOW.trailing_zeros() - 10) as u8;
+    let mut kept_by_size = Vec::new();
+    for size in [BLOCK, 4 << 20] {
+        let data: Vec<u8> = (0..size).map(|i| (i % 7) as u8).collect();
+        let mut kept_by_codec = Vec::new();
+        for (codec, stored, bound) in [
+            ("zlib", zlib(&data), SLACK),
+            (
+                "zstd",
+                zstd_windowed(&data, exponent),
+                ZSTD_WINDOW + ZSTD_BLOCK_MAX + SLACK,
             ),
-            Limits::default(),
-        );
-        let charge = BLOCK.max(stored.len());
-        let mut kept = Vec::with_capacity(4);
-        alloc::reset();
-        for fetch in 1..=4 {
-            let before = alloc::total();
-            let got = r.read_property_block(block(&h, "P")).expect("the fetch");
-            let total = alloc::total() - before;
-            assert_eq!(got.as_slice(), data.as_slice(), "{codec}, fetch {fetch}");
-            drop(got);
-            kept.push(alloc::live());
-            println!(
-                "{codec}, fetch {fetch}: {total} bytes allocated for a charge of {charge}, \
-                 {} kept by the reader",
-                alloc::live()
+            ("lz4", lz4(&data), 1),
+        ] {
+            let (mut r, h) = reader(
+                &format!(
+                    r#"<Property id="P" type="UI8Vector" length="{size}" compression="{codec}:{size}" location="inline:base64">{}</Property>"#,
+                    base64(&stored)
+                ),
+                Limits::default(),
+            );
+            let charge = size.max(stored.len());
+            // Printed after the fetches rather than between them: captured output is a buffer
+            // the harness grows on this thread, which the live count would charge to the
+            // reader.
+            let (mut totals, mut kept) = (Vec::with_capacity(4), Vec::with_capacity(4));
+            alloc::reset();
+            for fetch in 1..=4 {
+                let before = alloc::total();
+                let got = r.read_property_block(block(&h, "P")).expect("the fetch");
+                totals.push(alloc::total() - before);
+                assert_eq!(got.as_slice(), data.as_slice(), "{codec}, fetch {fetch}");
+                drop(got);
+                kept.push(alloc::live());
+            }
+            for (fetch, (&total, &live)) in (1..).zip(totals.iter().zip(&kept)) {
+                println!(
+                    "{codec}, {size}-byte block, fetch {fetch}: {total} bytes allocated for a \
+                     charge of {charge}, {live} kept by the reader"
+                );
+                assert!(
+                    total < 3 * charge + bound,
+                    "{codec}, fetch {fetch}: {total} bytes against three buffers of {charge} and \
+                     its codec state"
+                );
+                // Settled, a fetch allocates its two buffers, the stored bytes the text decodes
+                // to and the decompressed block, and nothing else: no codec state.
+                let buffers = stored.len() + size;
+                if fetch > 1 {
+                    assert!(
+                        total < buffers + 1024,
+                        "{codec}, fetch {fetch}: {total} bytes against its {buffers} bytes of \
+                         buffers, so the codec state was built again"
+                    );
+                }
+            }
+            let retained = kept[0];
+            assert!(
+                kept.iter().all(|&k| k == retained),
+                "{codec}: what the reader keeps grew after its first fetch: {kept:?}"
             );
             assert!(
-                total < 3 * charge + window + SLACK,
-                "{codec}, fetch {fetch}: {total} bytes against three buffers of {charge} and \
-                 one zstd window"
+                retained < bound as isize,
+                "{codec}: the reader keeps {retained} bytes after fetching a {size}-byte block, \
+                 above the {bound} its codec bounds"
             );
-            // Settled, a fetch allocates its two buffers, the stored bytes the text decodes
-            // to and the decompressed block, and nothing else: no codec state.
-            let buffers = stored.len() + BLOCK;
-            if fetch >= settled {
-                assert!(
-                    total < buffers + 1024,
-                    "{codec}, fetch {fetch}: {total} bytes against its {buffers} bytes of \
-                     buffers, so the codec state was built again"
-                );
-            }
+            kept_by_codec.push(retained);
         }
-        let retained = *kept.last().expect("four fetches");
-        assert!(
-            kept[settled - 1..].iter().all(|&k| k == retained),
-            "{codec}: what the reader keeps grew after its state settled: {kept:?}"
-        );
-        // A zstd decoder keeps its window and, beside it, the buffer the block was decoded
-        // through, which the block's size bounds.
-        assert!(
-            retained < (window + charge + SLACK) as isize,
-            "{codec}: the reader keeps {retained} bytes after its fetches"
-        );
+        kept_by_size.push(kept_by_codec);
     }
+    assert_eq!(
+        kept_by_size[0], kept_by_size[1],
+        "what the reader keeps (zlib, zstd, LZ4) grew with the block"
+    );
 }
 
 #[test]

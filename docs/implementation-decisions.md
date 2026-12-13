@@ -441,9 +441,21 @@ keep by the block it read last; a fetch in between would reset a decompressor un
 make that rule a function of which properties a caller asked for. And both codecs' states are
 kept, unlike the pixel path's, which releases the other codec's: references alternating
 between a zlib and a zstd block would otherwise build a state at every step. What a reader
-keeps after its fetches is therefore about 43 KB for zlib and, for zstd, the decoder with its
-window, which a reused decoder reserves at the declared size when reset for a later frame and
-`zstd_window_bytes` caps. Neither is charged against the total, which counts block buffers.
+keeps after its fetches is therefore about 43 KB for zlib, nothing for LZ4, and for zstd the
+window the frame declares, which `zstd_window_bytes` caps, with one zstd block beside it. The
+format caps a block at the smaller of the window and 128 KiB (`Block_Maximum_Size`), and the
+decoder holds one beside the window it retains in order to decode it. Neither is charged
+against the total, which counts block buffers.
+
+That bound holds because a fetch pulls a zstd block 16 KiB at a time. `ruzstd`'s decode
+buffer holds whatever one pull asks for beside the window and never shrinks, so a block decoded
+in one pull leaves the decoder a buffer the block's size, which a kept decoder then keeps for
+the reader's lifetime. Measured with a declared 128 KiB window, a fetched 4 MiB block left
+4,465,997 bytes held where a 256 KiB block left 271,694. Pulled in pieces, both leave 271,694:
+the 128 KiB window, one 128 KiB block and the decoder's tables. `tests/property_block_alloc.rs`
+fetches both sizes and asserts that what the reader keeps is the same for each. Only the
+fetches' state pulls in pieces (`Codecs::pieced`). The pixel path's states ask for the whole
+destination in one pull.
 
 ### The Base64 decoder works in chunks of 1024 characters
 
