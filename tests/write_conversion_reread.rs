@@ -746,3 +746,120 @@ fn the_observer_sketch_runs_on_fits() -> astroframe::Result<()> {
     );
     Ok(())
 }
+
+// ------------------------------------------------------------------ the reader's chunks
+
+/// The ranges this crate's reader yields chunk by chunk for the first image of `bytes`.
+fn chunk_ranges(bytes: Vec<u8>) -> Vec<std::ops::Range<usize>> {
+    let mut reader = Reader::sequential(Cursor::new(bytes)).expect("reads");
+    assert!(reader.next_image().expect("an image"));
+    let mut chunks = reader.chunks();
+    let mut ranges = Vec::new();
+    while let Some(chunk) = chunks.next_chunk().expect("a chunk") {
+        ranges.push(chunk.range());
+    }
+    ranges
+}
+
+/// The geometry of the chunked supply: more than one scratch's worth of `F32` in each channel.
+const CHUNKED: (u32, u32, u32) = (300, 250, 2);
+
+/// Criterion 14, *A conversion does not depend on how samples arrive*, for the supply the
+/// writer side cannot build without a reader, in `order`: each built-in and one
+/// `Conversion::map` closure, supplied in the ranges `ranges` names on both sinks, give the
+/// file written whole, and the closure is called once per supplied sample.
+fn a_conversion_in_ranges_is_the_whole_write(
+    order: astroframe::FeedOrder,
+    ranges: &[std::ops::Range<usize>],
+) {
+    use astroframe::Conversion;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (width, height, channels) = CHUNKED;
+    let count = (width * height * channels) as usize;
+    assert!(
+        ranges.len() > channels as usize,
+        "{order:?}: {} chunks",
+        ranges.len()
+    );
+    let samples: Vec<u16> = (0..count).map(|i| (i * 7919 + 3) as u16).collect();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let closure = SampleConverter::new("counts", move |_, _| {
+        let counted = Arc::clone(&counted);
+        Conversion::map(move |v: u16| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            (v >> 8) as u8
+        })
+    });
+    for (name, converter) in [
+        ("normalize", SampleConverter::normalize()),
+        ("physical-f32", SampleConverter::physical_f32()),
+        ("physical-f64", SampleConverter::physical_f64()),
+        ("closure", closure),
+    ] {
+        let options = fits().with_sample_converter(converter);
+        let document = Document::from(
+            ImageSpec::new(width, height, channels, SampleFormat::U16)
+                .expect("sizes")
+                .with_feed_order(order),
+        );
+        let reference = options
+            .write(Vec::new(), &document, SampleSlice::U16(&samples))
+            .expect("writes")
+            .0;
+        calls.store(0, Ordering::SeqCst);
+        for seekable in [false, true] {
+            let plan = options.plan(&document);
+            let mut writer = if seekable {
+                plan.seekable(Cursor::new(Vec::new())).expect("opens")
+            } else {
+                plan.sequential(Cursor::new(Vec::new())).expect("opens")
+            };
+            for range in ranges {
+                writer
+                    .write_at(range.start, SampleSlice::U16(&samples[range.clone()]))
+                    .expect("the next chunk");
+            }
+            let bytes = writer.finish().expect("finishes").0.into_inner();
+            assert!(
+                bytes == reference,
+                "{name}, {order:?}, the reader's chunks, seekable = {seekable}: the bytes differ"
+            );
+        }
+        if name == "closure" {
+            assert_eq!(calls.load(Ordering::SeqCst), 2 * count, "once per sample");
+        }
+    }
+}
+
+/// In `Planar` order, the chunks the reader yields for a FITS image of the geometry.
+#[test]
+fn a_conversion_does_not_depend_on_the_readers_fits_chunks() {
+    let (width, height, channels) = CHUNKED;
+    let document =
+        Document::from(ImageSpec::new(width, height, channels, SampleFormat::U16).expect("sizes"));
+    let zeros = Samples::zeroed(SampleFormat::U16, document.images()[0].sample_count());
+    let bytes = fits()
+        .write(Vec::new(), &document, zeros.as_slice())
+        .expect("writes")
+        .0;
+    a_conversion_in_ranges_is_the_whole_write(astroframe::FeedOrder::Planar, &chunk_ranges(bytes));
+}
+
+/// In `RowInterleaved` order, the chunks the reader yields for an XISF image of the geometry
+/// in `Normal` pixel storage.
+#[cfg(feature = "xisf")]
+#[test]
+fn a_conversion_does_not_depend_on_the_readers_row_interleaved_chunks() {
+    let (width, height, channels) = CHUNKED;
+    let stored = vec![0u8; (width * height * channels * 2) as usize];
+    let attrs = format!(
+        r#"geometry="{width}:{height}:{channels}" sampleFormat="UInt16" pixelStorage="Normal""#
+    );
+    let xisf = common::xisf::attached_image(&attrs, stored);
+    a_conversion_in_ranges_is_the_whole_write(
+        astroframe::FeedOrder::RowInterleaved,
+        &chunk_ranges(xisf),
+    );
+}
