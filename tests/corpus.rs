@@ -861,13 +861,14 @@ fn the_documented_census() -> BlockCensus {
 /// "6.85 MB" and "21 MB". The unit is not named, so a measurement agrees when it rounds to the
 /// figure in either decimal megabytes or mebibytes.
 fn sizes_match(largest_block: usize, largest_frame: usize) -> bool {
-    let rounds_to = |bytes: usize, figure: f64, places: i32| {
-        let scale = 10f64.powi(places);
+    // `figure` is the stated number in units of `step` megabytes, so the comparison is between
+    // integers: 685 hundredths, and 21 wholes.
+    let rounds_to = |bytes: usize, figure: u64, step: f64| {
         [1e6, 1048576.0]
             .iter()
-            .any(|unit| ((bytes as f64 / unit) * scale).round() == figure * scale)
+            .any(|unit| (bytes as f64 / (unit * step)).round() as u64 == figure)
     };
-    rounds_to(largest_block, 6.85, 2) && rounds_to(largest_frame, 21.0, 0)
+    rounds_to(largest_block, 685, 0.01) && rounds_to(largest_frame, 21, 1.0)
 }
 
 /// The block-valued `<Property>` elements of one XISF header, read from the header text itself
