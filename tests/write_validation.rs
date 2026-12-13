@@ -1,15 +1,16 @@
-//! Station 2 of the write validation order as far as the frame of `plan` reaches: steps 1a, 1b,
-//! 2a, 2b and 2c, the first note of 4a, the order of the findings, and the class of a refused
-//! plan. One test per step, named for it, and the two-fault tests that pin which fault a
-//! document with two reports first. Step 5.1 is in `tests/write_sample_encoding.rs`.
+//! Stations 1 and 2 of the write validation order: one test per step, named for it, that trips
+//! it alone; the two-fault tests that pin which fault a document with two reports first, by the
+//! opener's class and both findings; a plan per target with a fault at every step, listed in
+//! step order; the findings an item and the document carry once; the predicates over the
+//! table; and the rows a plan can raise, ticked off over seeded documents.
 //!
-//! Step 1b and the `checksum` half of step 2b are about a build that lacks a feature, so their
-//! tests compile only where it is off. Run them in those builds:
+//! Step 1b, the `checksum` half of step 2b and `Setting("format")` are about a build that lacks
+//! a feature, so their tests compile only where it is off. They run in the lanes whose build
+//! raises them:
 //!
 //! ```sh
-//! cargo test --locked --no-default-features --features write --test write_validation
-//! cargo test --locked --no-default-features --features read,write,fits --test write_validation
-//! cargo test --locked --no-default-features --features write,fits,xisf --test write_validation
+//! cargo test --locked --no-default-features --features read,write --test write_validation
+//! cargo test --locked --no-default-features --features read,write,fits,xisf --test write_validation
 //! ```
 
 #![cfg(feature = "write")]
@@ -2620,6 +2621,15 @@ mod left_out_primary {
         headers(file(&hdus))
     }
 
+    /// Every HDU of such a file pushed in order: the primary's list is left out.
+    pub(super) fn array_primary(extensions: usize) -> Document {
+        let mut document = Document::new();
+        for header in &array_primary_over(extensions) {
+            document.push_header(header).expect("one source");
+        }
+        document
+    }
+
     fn targets() -> Vec<Format> {
         let mut targets = vec![Format::Fits];
         if cfg!(feature = "xisf") {
@@ -2715,6 +2725,18 @@ mod left_out_primary {
         );
     }
 
+    /// The one HDU of a one-HDU file holds the array, so no list is left out, and the plan
+    /// carries no such note.
+    #[test]
+    fn step_4a_notes_nothing_for_a_one_hdu_file() {
+        let document = array_primary(0);
+        assert_eq!(document.images().len(), 1);
+        for target in targets() {
+            let plan = WriteOptions::new(target).plan(&document);
+            assert!(notes(&plan).is_empty(), "{target:?}: {}", plan.report());
+        }
+    }
+
     /// The note comes after the settings steps and before the first image's samples.
     #[cfg(feature = "xisf")]
     #[test]
@@ -2746,5 +2768,1627 @@ mod left_out_primary {
                 (Effect::Refused, true)
             ]
         );
+    }
+}
+
+// ------------------------------------------------------------------ station 1
+
+/// Station 1, the description: each call refuses with `InvalidRequest` before anything is
+/// stored, and no description exists afterwards.
+mod station_1 {
+    use super::*;
+    use astroframe::SampleRange;
+
+    /// `ImageSpec::new`: a zero axis, then a sample count past `usize`, then a byte count past
+    /// `u64`, in that order, in `u64`.
+    #[test]
+    fn station_1_image_spec_new() {
+        for (w, h, c) in [(0, 1, 1), (1, 0, 1), (1, 1, 0)] {
+            let error = ImageSpec::new(w, h, c, SampleFormat::U8).expect_err("a zero axis");
+            assert_eq!(kind(&error), "InvalidRequest");
+        }
+        // 2^96 samples: past `u64`, so past `usize` on every target. A zero axis is still
+        // named first.
+        let count = ImageSpec::new(u32::MAX, u32::MAX, u32::MAX, SampleFormat::U8);
+        assert_eq!(kind(&count.expect_err("the count")), "InvalidRequest");
+        let zero_first = ImageSpec::new(0, u32::MAX, u32::MAX, SampleFormat::U8);
+        assert!(
+            zero_first
+                .expect_err("a zero axis")
+                .to_string()
+                .contains("width is 0")
+        );
+        // 2^64 - 1 samples fit `u64`; at two bytes each the byte count does not.
+        let bytes = ImageSpec::new(u32::MAX, 6_700_417, 641, SampleFormat::U16);
+        assert_eq!(kind(&bytes.expect_err("the bytes")), "InvalidRequest");
+        // On a 32-bit target the `usize` check binds at 2^32 samples.
+        let at_2_32 = ImageSpec::new(1 << 16, 1 << 16, 1, SampleFormat::U8);
+        assert_eq!(at_2_32.is_ok(), usize::BITS > 32);
+        assert!(ImageSpec::new(1, 1, 1, SampleFormat::F64).is_ok());
+    }
+
+    /// `with_fits_scaling` refuses a non-finite value and accepts `bscale == 0`, which the
+    /// reader reports; `with_sample_format` refuses a byte count past `u64` at the new width.
+    #[test]
+    fn station_1_with_fits_scaling_and_with_sample_format() {
+        for (bscale, bzero) in [
+            (f64::NAN, 0.0),
+            (1.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 1.0),
+        ] {
+            let error = image()
+                .with_fits_scaling(bscale, bzero)
+                .expect_err("non-finite");
+            assert_eq!(kind(&error), "InvalidRequest");
+        }
+        assert!(image().with_fits_scaling(0.0, 5.0).is_ok());
+        let wide = ImageSpec::new(u32::MAX, 6_700_417, 641, SampleFormat::U8).expect("sizes");
+        let error = wide
+            .with_sample_format(SampleFormat::U16)
+            .expect_err("the bytes");
+        assert_eq!(kind(&error), "InvalidRequest");
+        assert!(image().with_sample_format(SampleFormat::F64).is_ok());
+    }
+
+    /// `SampleRange::new` is the reader's rule on a range: no range exists to assign.
+    #[test]
+    fn station_1_sample_range_new() {
+        for (lo, hi) in [
+            (1.0, 0.0),
+            (5.0, 5.0),
+            (f64::NAN, 1.0),
+            (0.0, f64::INFINITY),
+        ] {
+            assert!(SampleRange::new(lo, hi).is_none(), "{lo} {hi}");
+        }
+        assert!(SampleRange::new(0.0, 1.0).is_some());
+    }
+
+    /// The header constructors: a declined position raises its own class, and `push_header`
+    /// of another source's document scope is `InvalidRequest`, the document unchanged.
+    #[cfg(all(feature = "read", feature = "fits"))]
+    #[test]
+    fn station_1_from_header_and_push_header() {
+        use astroframe::{Error, Header, Reader};
+        use common::{Hdu, file};
+        let headers = |bytes: Vec<u8>| -> Vec<Header> {
+            let mut reader = Reader::seekable(std::io::Cursor::new(bytes)).expect("a source");
+            let mut out = Vec::new();
+            while reader.next_image().expect("advances") {
+                out.push(reader.current_header().expect("a header"));
+            }
+            out
+        };
+        // Four axes: a geometry the reader declines, `Unsupported`.
+        let declined = headers(file(&[Hdu::primary()
+            .card("BITPIX", "8")
+            .card("NAXIS", "4")
+            .card("NAXIS1", "1")
+            .card("NAXIS2", "1")
+            .card("NAXIS3", "1")
+            .card("NAXIS4", "1")
+            .data_u8(&[0])]));
+        let want = Error::from(declined[0].decline_reason().expect("declined"));
+        let got = ImageSpec::from_header(&declined[0]).expect_err("declined");
+        assert_eq!(kind(&got), "Unsupported");
+        assert_eq!(kind(&got), kind(&want));
+        assert_eq!(got.decline_class(), want.decline_class());
+        assert!(Document::from_header(&declined[0]).is_err());
+
+        let dataless = |observer: &str| {
+            file(&[
+                Hdu::primary()
+                    .card("BITPIX", "8")
+                    .card("NAXIS", "0")
+                    .card("EXTEND", "T")
+                    .card("OBSERVER", &format!("'{observer}'")),
+                Hdu::extension("IMAGE")
+                    .image_2d(8, 2, 2)
+                    .card("PCOUNT", "0")
+                    .card("GCOUNT", "1")
+                    .data(vec![1; 4]),
+            ])
+        };
+        let mut document = Document::new();
+        for header in headers(dataless("A")) {
+            document.push_header(&header).expect("one source");
+        }
+        let before = format!("{document:?}");
+        let error = document
+            .push_header(&headers(dataless("B"))[0])
+            .expect_err("another source's scope");
+        assert_eq!(kind(&error), "InvalidRequest");
+        assert_eq!(format!("{document:?}"), before);
+    }
+}
+
+// ------------------------------------------------------------------ station 2, per step
+
+/// A target this build writes.
+#[cfg(any(feature = "fits", feature = "xisf"))]
+fn written() -> Option<Format> {
+    [Format::Fits, Format::Xisf].into_iter().find(|f| built(*f))
+}
+
+#[cfg(any(feature = "fits", feature = "xisf"))]
+/// The findings that are not the notes of the `Metadata` properties an XISF writer generates,
+/// which every XISF plan carries.
+fn own(plan: &WritePlan) -> Vec<(Effect, Option<Cause>, String)> {
+    shape(plan)
+        .into_iter()
+        .zip(plan.report().findings())
+        .filter(|(_, f)| !f.detail().starts_with("the writer generates"))
+        .map(|(shape, _)| shape)
+        .collect()
+}
+
+#[cfg(any(feature = "fits", feature = "xisf"))]
+fn on(subject: Subject<'_>) -> String {
+    format!("{subject:?}")
+}
+
+/// The findings of station 2 whose step this build reaches on either target: steps 3a and 3b,
+/// and the class of what each raises.
+#[cfg(any(feature = "fits", feature = "xisf"))]
+mod either_target {
+    use super::*;
+    use astroframe::{Conversion, Keyword, SampleConverter, SampleRange};
+
+    fn options() -> WriteOptions {
+        WriteOptions::new(written().expect("a format"))
+    }
+
+    /// Step 3a: each metadata converter's change is recorded under its name, `Converted`; one
+    /// that changes the image count is `Refused`, `Converter`, on the document.
+    #[test]
+    fn step_3a_metadata_converters() {
+        let plan = options()
+            .with_metadata_converter("tag", |d, _| {
+                d.images_mut()[0]
+                    .keywords_mut()
+                    .push(Keyword::string("ORIGIN", "a pipeline").with_comment("by"))
+            })
+            .plan(&one_image());
+        assert_eq!(
+            own(&plan),
+            [(
+                Effect::Converted,
+                None,
+                on(Subject::Keyword(
+                    &Keyword::string("ORIGIN", "a pipeline").with_comment("by")
+                ))
+            )],
+        );
+        assert_eq!(plan.report().findings()[0].converter(), Some("tag"));
+        assert!(plan.is_lossless() && !plan.is_verbatim());
+        let grow = options()
+            .with_metadata_converter("grow", |d, _| d.push(image()))
+            .plan(&one_image());
+        assert_eq!(
+            own(&grow),
+            [refused(Cause::Converter, on(Subject::Document))]
+        );
+        assert_eq!(class(grow), "InvalidRequest");
+    }
+
+    /// Step 3b: a sample converter's answer. A `decline` is `Refused`, `Declined`, a skip; a
+    /// `map` of another input type is `Refused`, `Converter`, the caller's bug; a conversion is
+    /// recorded as the change of the samples, of `bounds`, then of each `BITPIX`, `BSCALE`,
+    /// `BZERO` and `BLANK` copy it edits.
+    #[test]
+    fn step_3b_a_sample_converters_answer() {
+        let declined = options()
+            .with_sample_converter(SampleConverter::new("no", |_, _| Conversion::decline("no")))
+            .plan(&one_image());
+        assert_eq!(
+            own(&declined),
+            [refused(Cause::Declined, on(Subject::Samples))]
+        );
+        assert_eq!(class(declined), "Unsupported");
+
+        let wrong = options()
+            .with_sample_converter(SampleConverter::new("u8", |_, _| {
+                Conversion::map(|v: u8| v)
+            }))
+            .plan(&one_image());
+        assert_eq!(
+            own(&wrong),
+            [refused(Cause::Converter, on(Subject::Samples))]
+        );
+        assert_eq!(class(wrong), "InvalidRequest");
+
+        let mut described = image();
+        described.bounds = SampleRange::new(0.0, 65_535.0);
+        let blank = Keyword::literal("BLANK", "0");
+        described.keywords_mut().push(blank.clone());
+        let converted = options()
+            .with_sample_converter(SampleConverter::new("float", |_, _| {
+                Conversion::map(|v: u16| f32::from(v) / 65_535.0)
+                    .with_bounds(SampleRange::new(0.0, 1.0).expect("a range"))
+            }))
+            .plan(&Document::from(described));
+        let changes: Vec<_> = converted
+            .report()
+            .findings()
+            .iter()
+            .filter(|f| f.effect() == Effect::Converted)
+            .map(|f| (f.subject() == Subject::Samples, f.change(), f.converter()))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (true, Some(astroframe::Change::Replaced), Some("float")),
+                (false, Some(astroframe::Change::Replaced), Some("float")),
+                (false, Some(astroframe::Change::Removed), Some("float")),
+            ]
+        );
+        assert!(
+            !converted.is_refused() && !converted.samples_lossless(),
+            "{}",
+            converted.report()
+        );
+    }
+
+    /// Step 6c: output past `options.limits`, one `Note`, `ReaderLimits`, on the document per
+    /// cap; none refuses.
+    #[test]
+    fn step_6c_output_past_the_limits() {
+        let mut limits = astroframe::Limits::default();
+        limits.total_samples = 1;
+        let plan = options().with_limits(limits).plan(&one_image());
+        assert_eq!(
+            own(&plan),
+            [(
+                Effect::Note,
+                Some(Cause::ReaderLimits),
+                on(Subject::Document)
+            )]
+        );
+        assert!(plan.is_lossless());
+    }
+
+    /// Step 5.1, the case no file reaches: `U16`, `U32` or `U64` samples beside a scaling
+    /// other than (1, 0) are the caller's contradiction, `Invalid`, on either target.
+    #[test]
+    fn step_5_1_an_unsigned_type_beside_a_scaling() {
+        for format in [SampleFormat::U16, SampleFormat::U32, SampleFormat::U64] {
+            let scaled = ImageSpec::new(2, 2, 1, format)
+                .expect("sizes")
+                .with_fits_scaling(2.0, 0.0)
+                .expect("finite");
+            let plan = options().plan(&Document::from(scaled));
+            assert_eq!(own(&plan), [refused(Cause::Invalid, on(Subject::Samples))]);
+            assert_eq!(class(plan), "InvalidRequest");
+        }
+    }
+
+    /// Two faults: a metadata converter that changes the image count, and a sample converter
+    /// that declines. Step 3a is first, so the class is `InvalidRequest`, and both findings
+    /// stand.
+    #[test]
+    fn step_3a_comes_before_steps_3b_to_6() {
+        let plan = options()
+            .with_metadata_converter("grow", |d, _| d.push(image()))
+            .with_sample_converter(SampleConverter::new("no", |_, _| Conversion::decline("no")))
+            .plan(&one_image());
+        assert_eq!(
+            own(&plan),
+            [
+                refused(Cause::Converter, on(Subject::Document)),
+                refused(Cause::Declined, on(Subject::Samples)),
+            ]
+        );
+        assert_eq!(class(plan), "InvalidRequest");
+    }
+}
+
+/// Station 2 on a FITS target: the steps a FITS plan alone raises, and the order of all of
+/// them.
+#[cfg(feature = "fits")]
+mod fits_steps {
+    use super::*;
+    use astroframe::{
+        ByteOrder, ColorSpace, Conversion, FitsLayout, Keyword, Limits, Orientation, Property,
+        PropertyType, SampleConverter, SampleRange,
+    };
+
+    fn fits() -> WriteOptions {
+        WriteOptions::new(Format::Fits)
+    }
+
+    fn property() -> Property {
+        Property::new("Own:Note", PropertyType::String, "x")
+    }
+
+    /// A keyword the FITS rules leave out under `Strict`: a lower-case exponent.
+    fn lower_exponent() -> Keyword {
+        Keyword::literal("FOO", "1.0e-5")
+    }
+
+    /// Step 4b: a document property has no FITS home: `NotWritten`, `TargetFormat`, once.
+    #[test]
+    fn step_4b_a_document_property() {
+        let mut document = one_image();
+        document.properties_mut().push(property());
+        let plan = fits().plan(&document);
+        assert_eq!(
+            shape(&plan),
+            [(
+                Effect::NotWritten,
+                Some(Cause::TargetFormat),
+                on(Subject::Property(&property()))
+            )]
+        );
+        assert_eq!(plan.report().findings()[0].image(), None);
+    }
+
+    /// Step 5.2 going to FITS: a stated range has no home, `NotWritten`, `TargetFormat`.
+    #[test]
+    fn step_5_2_a_stated_range() {
+        let mut spec = image();
+        spec.bounds = SampleRange::new(0.0, 1.0);
+        let plan = fits().plan(&Document::from(spec));
+        assert_eq!(
+            shape(&plan),
+            [(
+                Effect::NotWritten,
+                Some(Cause::TargetFormat),
+                on(Subject::Attribute("bounds"))
+            )]
+        );
+    }
+
+    /// Step 5.3 going to FITS: another attribute has no home, `NotWritten`, `TargetFormat`.
+    #[test]
+    fn step_5_3_another_attribute() {
+        let mut spec = image();
+        spec.orientation = Some(Orientation::Flip);
+        let plan = fits().plan(&Document::from(spec));
+        assert_eq!(
+            shape(&plan),
+            [(
+                Effect::NotWritten,
+                Some(Cause::TargetFormat),
+                on(Subject::Attribute("orientation"))
+            )]
+        );
+    }
+
+    /// Step 5.5: an image keyword by the rule tiers.
+    #[test]
+    fn step_5_5_an_image_keyword() {
+        let mut spec = image();
+        spec.keywords_mut().push(lower_exponent());
+        let plan = fits().plan(&Document::from(spec));
+        assert_eq!(
+            shape(&plan),
+            [(
+                Effect::NotWritten,
+                Some(Cause::Conformance),
+                on(Subject::Keyword(&lower_exponent()))
+            )]
+        );
+        assert_eq!(plan.report().findings()[0].image(), Some(0));
+    }
+
+    /// Step 5.6: an image property has no FITS home.
+    #[test]
+    fn step_5_6_an_image_property() {
+        let mut spec = image();
+        spec.properties_mut().push(property());
+        let plan = fits().plan(&Document::from(spec));
+        assert_eq!(
+            shape(&plan),
+            [(
+                Effect::NotWritten,
+                Some(Cause::TargetFormat),
+                on(Subject::Property(&property()))
+            )]
+        );
+        assert_eq!(plan.report().findings()[0].image(), Some(0));
+    }
+
+    /// A fault at every step a FITS plan raises, from 2a: 2a, 3a, 3b, 4a, 4b, 5.1 to 5.3, 5.5,
+    /// 5.6, 6a and 6c. A FITS target raises no 2b, 2c, 4c, 5.4 or 6b: step 2a refuses every
+    /// XISF setting, the creator statements are not judged, and FITS has no image identifier,
+    /// no block setting and no XML header. `findings()` lists them all, in step order.
+    #[test]
+    fn every_step_in_order_on_fits() {
+        let mut first = ImageSpec::new(2, 2, 1, SampleFormat::U16)
+            .expect("sizes")
+            .with_fits_scaling(2.0, 0.0)
+            .expect("finite");
+        first.bounds = SampleRange::new(0.0, 1.0);
+        first.color_space = Some(ColorSpace::Rgb);
+        first.keywords_mut().push(lower_exponent());
+        first.properties_mut().push(property());
+        let declined = ImageSpec::new(2, 2, 1, SampleFormat::I32).expect("sizes");
+        let huge = ImageSpec::new(u32::MAX, 6_700_417, 641, SampleFormat::U8).expect("sizes");
+        let mut document = Document::from(first);
+        document.push(declined);
+        document.push(huge);
+        document.keywords_mut().push(lower_exponent());
+        document.properties_mut().push(property());
+        let mut limits = Limits::default();
+        limits.images_per_source = 1;
+        let options = fits()
+            .with_byte_order(ByteOrder::Big)
+            .with_fits_checksum(true)
+            .with_limits(limits)
+            .with_metadata_converter("tag", |d, _| {
+                d.keywords_mut()
+                    .push(Keyword::string("ORIGIN", "a pipeline"))
+            })
+            .with_metadata_converter("grow", |d, _| d.push(image()))
+            .with_sample_converter(SampleConverter::new("no-i32", |image, _| {
+                match image.sample_format() {
+                    SampleFormat::I32 => Conversion::decline("no"),
+                    _ => Conversion::unchanged(),
+                }
+            }));
+        let plan = options.plan(&document);
+        let got: Vec<_> = plan
+            .report()
+            .findings()
+            .iter()
+            .map(|f| (f.image(), f.effect(), f.cause(), on(f.subject())))
+            .collect();
+        let doc = on(Subject::Document);
+        let lost = |image, cause, subject| (image, Effect::NotWritten, Some(cause), subject);
+        let keyword = on(Subject::Keyword(&lower_exponent()));
+        let property = on(Subject::Property(&property()));
+        let origin = on(Subject::Keyword(&Keyword::string("ORIGIN", "a pipeline")));
+        let want = [
+            // 2a
+            (
+                None,
+                Effect::Refused,
+                Some(Cause::Invalid),
+                setting("byte_order"),
+            ),
+            // 3a, in attachment order
+            (None, Effect::Converted, None, origin),
+            (None, Effect::Refused, Some(Cause::Converter), doc.clone()),
+            // 3b
+            (
+                Some(1),
+                Effect::Refused,
+                Some(Cause::Declined),
+                on(Subject::Samples),
+            ),
+            // 4a: the `fits_checksum` note, then the document keywords
+            (
+                None,
+                Effect::Note,
+                Some(Cause::WriterOwned),
+                setting("fits_checksum"),
+            ),
+            lost(None, Cause::Conformance, keyword.clone()),
+            // 4b
+            lost(None, Cause::TargetFormat, property.clone()),
+            // 5.1, 5.2, 5.3, 5.5 and 5.6 on image 0
+            (
+                Some(0),
+                Effect::Refused,
+                Some(Cause::Invalid),
+                on(Subject::Samples),
+            ),
+            lost(
+                Some(0),
+                Cause::TargetFormat,
+                on(Subject::Attribute("bounds")),
+            ),
+            lost(
+                Some(0),
+                Cause::TargetFormat,
+                on(Subject::Attribute("color_space")),
+            ),
+            lost(Some(0), Cause::Conformance, keyword),
+            lost(Some(0), Cause::TargetFormat, property),
+            // 6a, then 6c: one note per cap the output reaches
+            (
+                None,
+                Effect::Refused,
+                Some(Cause::TargetFormat),
+                doc.clone(),
+            ),
+        ];
+        let (head, notes) = got.split_at(want.len().min(got.len()));
+        assert_eq!(head, want, "{}", plan.report());
+        assert!(!notes.is_empty(), "{}", plan.report());
+        let note = (None, Effect::Note, Some(Cause::ReaderLimits), doc);
+        assert!(notes.iter().all(|f| *f == note), "{notes:?}");
+        assert_eq!(class(plan), "InvalidRequest");
+    }
+
+    /// The once-per-document notes of step 4a on a FITS target, in the order its row gives and
+    /// ahead of the first finding on a document keyword, over plans that between them raise
+    /// each: the left-out-primary note where a build reads, each layout note, the
+    /// `fits_checksum` note.
+    #[test]
+    fn step_4a_notes_in_their_order_on_fits() {
+        let left_out = cfg!(feature = "read");
+        // Two images, pushed from a file whose primary holds an array where the build reads.
+        let base = || -> Document {
+            #[cfg(feature = "read")]
+            {
+                super::left_out_primary::array_primary(1)
+            }
+            #[cfg(not(feature = "read"))]
+            {
+                let mut d = one_image();
+                d.push(image());
+                d
+            }
+        };
+        let document_note = |cause| (Effect::Note, Some(cause), on(Subject::Document));
+        let checksum_note = (
+            Effect::Note,
+            Some(Cause::WriterOwned),
+            setting("fits_checksum"),
+        );
+        let keyword_finding = (
+            Effect::NotWritten,
+            Some(Cause::Conformance),
+            on(Subject::Keyword(&lower_exponent())),
+        );
+        let mut with_keywords = base();
+        with_keywords.keywords_mut().push(lower_exponent());
+        let cases = [
+            // `PrimaryImage` under document keywords.
+            (
+                FitsLayout::PrimaryImage,
+                with_keywords,
+                Cause::TargetFormat,
+                true,
+            ),
+            // The primary of several images, no document keywords.
+            (FitsLayout::Derived, base(), Cause::TargetFormat, false),
+            // `Extensions` writes a data-less primary the document does not state.
+            (FitsLayout::Extensions, base(), Cause::WriterOwned, false),
+        ];
+        for (layout, document, cause, keywords) in cases {
+            let plan = fits()
+                .with_fits_layout(layout)
+                .with_fits_checksum(true)
+                .plan(&document);
+            let mut want = Vec::new();
+            if left_out {
+                want.push(document_note(Cause::WriterOwned));
+            }
+            want.push(document_note(cause));
+            want.push(checksum_note.clone());
+            if keywords {
+                want.push(keyword_finding.clone());
+            }
+            let got: Vec<_> = shape(&plan).into_iter().take(want.len()).collect();
+            assert_eq!(got, want, "{layout:?}: {}", plan.report());
+        }
+    }
+}
+
+/// Station 2 on an XISF target: the steps only an XISF plan raises, the two-fault tests whose
+/// faults are XISF's, and the order of all of them.
+#[cfg(feature = "xisf")]
+mod xisf_steps {
+    use super::*;
+    use astroframe::{
+        BlockLocation, ColorSpace, Compression, Conversion, Keyword, Limits, Property,
+        PropertyType, SampleConverter, Subblocks,
+    };
+    use std::sync::Arc;
+
+    fn xisf() -> WriteOptions {
+        WriteOptions::new(Format::Xisf)
+    }
+
+    /// 8 MB of `U16`: embedded as Base64, past the default header cap.
+    fn past_the_cap() -> ImageSpec {
+        ImageSpec::new(2000, 2000, 1, SampleFormat::U16).expect("sizes")
+    }
+
+    fn embedded() -> WriteOptions {
+        xisf().with_location(BlockLocation::EmbeddedBase64)
+    }
+
+    fn with_id(mut spec: ImageSpec, id: &str) -> ImageSpec {
+        spec.id = Some(Arc::from(id));
+        spec
+    }
+
+    /// Step 4b: a document property outside the `XISF:` namespace is not one `Metadata` holds
+    /// under `Strict`: `NotWritten`, `Conformance`, once, on the unit.
+    #[test]
+    fn step_4b_a_document_property() {
+        let p = Property::new("Own:Note", PropertyType::String, "x");
+        let mut document = one_image();
+        document.properties_mut().push(p.clone());
+        let plan = xisf().plan(&document);
+        assert_eq!(
+            own(&plan),
+            [(
+                Effect::NotWritten,
+                Some(Cause::Conformance),
+                on(Subject::Property(&p))
+            )]
+        );
+    }
+
+    /// Step 4c: an `id` repeated within the unit refuses the plan on the later image,
+    /// `Conformance`, a skip.
+    #[test]
+    fn step_4c_a_repeated_id() {
+        let mut document = Document::from(with_id(image(), "frame"));
+        document.push(with_id(image(), "frame"));
+        let plan = xisf().plan(&document);
+        assert_eq!(
+            own(&plan),
+            [refused(Cause::Conformance, on(Subject::Attribute("id")))]
+        );
+        let at = plan
+            .report()
+            .findings()
+            .iter()
+            .find(|f| f.effect() == Effect::Refused)
+            .and_then(|f| f.image());
+        assert_eq!(at, Some(1));
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// Step 5.1: samples XISF has no form for, `TargetFormat`, a skip.
+    #[test]
+    fn step_5_1_samples_the_target_cannot_hold() {
+        let signed = ImageSpec::new(2, 2, 1, SampleFormat::I16).expect("sizes");
+        let plan = xisf().plan(&Document::from(signed));
+        assert_eq!(
+            own(&plan),
+            [refused(Cause::TargetFormat, on(Subject::Samples))]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// Step 5.2: a float image with no range is refused under `Strict`, `Conformance`, on
+    /// `Attribute("bounds")`.
+    #[test]
+    fn step_5_2_a_float_image_without_a_range() {
+        let float = ImageSpec::new(2, 2, 1, SampleFormat::F32).expect("sizes");
+        let plan = xisf().plan(&Document::from(float));
+        assert_eq!(
+            own(&plan),
+            [refused(
+                Cause::Conformance,
+                on(Subject::Attribute("bounds"))
+            )]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// Step 5.3: an attribute with no form, `TargetFormat`, a skip.
+    #[test]
+    fn step_5_3_an_attribute_with_no_form() {
+        let mut spec = ImageSpec::new(2, 2, 3, SampleFormat::U8).expect("sizes");
+        spec.color_space = Some(ColorSpace::CieLab);
+        let plan = xisf().plan(&Document::from(spec));
+        assert_eq!(
+            own(&plan),
+            [refused(
+                Cause::TargetFormat,
+                on(Subject::Attribute("color_space"))
+            )]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// Step 5.4: the block settings as they fall on an image. Shuffling one-byte samples is a
+    /// `Note`; block text past the header cap and a subblock count past its cap refuse the
+    /// plan, `ReaderLimits`, on the setting that causes it, `LimitExceeded`.
+    #[test]
+    fn step_5_4_block_settings_as_they_fall_on_an_image() {
+        let bytes = ImageSpec::new(2, 2, 1, SampleFormat::U8).expect("sizes");
+        let shuffled = xisf()
+            .with_compression(Compression::new(astroframe::Codec::Lz4).with_shuffle(true))
+            .plan(&Document::from(bytes));
+        assert_eq!(
+            own(&shuffled),
+            [(
+                Effect::Note,
+                Some(Cause::WriterOwned),
+                setting("compression")
+            )]
+        );
+
+        let plan = embedded().plan(&Document::from(past_the_cap()));
+        assert_eq!(
+            own(&plan),
+            [refused(Cause::ReaderLimits, setting("location"))]
+        );
+        assert_eq!(class(plan), "LimitExceeded");
+
+        let mut inline = image();
+        inline
+            .properties_mut()
+            .extend(common::generate::bulk().into_iter().take(200));
+        let plan = xisf()
+            .with_max_inline_block_bytes(65_535)
+            .plan(&Document::from(inline));
+        assert_eq!(
+            own(&plan),
+            [refused(
+                Cause::ReaderLimits,
+                setting("max_inline_block_bytes")
+            )]
+        );
+        assert_eq!(class(plan), "LimitExceeded");
+
+        let mut limits = Limits::default();
+        limits.subblock_count = 4;
+        let plan = xisf()
+            .with_limits(limits)
+            .with_compression(
+                Compression::new(astroframe::Codec::Zlib).with_subblocks(Subblocks::Bytes(1)),
+            )
+            .plan(&one_image());
+        assert_eq!(
+            own(&plan),
+            [refused(Cause::ReaderLimits, setting("compression"))]
+        );
+        assert_eq!(class(plan), "LimitExceeded");
+    }
+
+    /// Step 5.5: an image keyword by the rule tiers; text outside XML `Char` has no form.
+    #[test]
+    fn step_5_5_an_image_keyword() {
+        let k = Keyword::string("OBJECT", "a\u{1}b");
+        let mut spec = image();
+        spec.keywords_mut().push(k.clone());
+        let plan = xisf().plan(&Document::from(spec));
+        assert_eq!(
+            own(&plan),
+            [(
+                Effect::NotWritten,
+                Some(Cause::TargetFormat),
+                on(Subject::Keyword(&k))
+            )]
+        );
+    }
+
+    /// Step 5.6: an image property by the rule tiers; an identifier outside §8.4.1 is left out
+    /// under `Strict`.
+    #[test]
+    fn step_5_6_an_image_property() {
+        let p = Property::new("1bad", PropertyType::String, "x");
+        let mut spec = image();
+        spec.properties_mut().push(p.clone());
+        let plan = xisf().plan(&Document::from(spec));
+        assert_eq!(
+            own(&plan),
+            [(
+                Effect::NotWritten,
+                Some(Cause::Conformance),
+                on(Subject::Property(&p))
+            )]
+        );
+    }
+
+    /// Step 6a on an XISF target: a size that does not compute in 64 bits, `TargetFormat`, on
+    /// the document.
+    #[test]
+    fn step_6a_a_size_past_64_bits() {
+        let huge = ImageSpec::new(u32::MAX, 6_700_417, 641, SampleFormat::U8).expect("sizes");
+        let mut limits = Limits::default();
+        limits.xml_header_bytes = u64::MAX;
+        let plan = xisf().with_limits(limits).plan(&Document::from(huge));
+        let refusals: Vec<_> = own(&plan)
+            .into_iter()
+            .filter(|(effect, _, _)| *effect == Effect::Refused)
+            .collect();
+        assert_eq!(
+            refusals,
+            [refused(Cause::TargetFormat, on(Subject::Document))]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// Step 6b: a header bound above 2^32 - 1 bytes, whatever the limits, `TargetFormat`.
+    #[test]
+    fn step_6b_a_header_bound_past_32_bits() {
+        let four_gib = ImageSpec::new(1 << 16, 1 << 15, 2, SampleFormat::U8).expect("sizes");
+        let mut limits = Limits::default();
+        limits.xml_header_bytes = u64::MAX;
+        let plan = xisf()
+            .with_location(BlockLocation::EmbeddedBase16)
+            .with_limits(limits)
+            .plan(&Document::from(four_gib));
+        let refusals: Vec<_> = own(&plan)
+            .into_iter()
+            .filter(|(effect, _, _)| *effect == Effect::Refused)
+            .collect();
+        assert_eq!(
+            refusals,
+            [refused(Cause::TargetFormat, on(Subject::Document))]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    // ---------------------------------------------------------------- two faults
+
+    /// Two faults: an ill-formed setting and a sample converter that declines. Step 2c is
+    /// first: the setting, then the decline, and the class is `InvalidRequest`.
+    #[test]
+    fn step_2c_comes_before_step_3b() {
+        let plan = xisf()
+            .with_creator_application("")
+            .with_sample_converter(SampleConverter::new("no", |_, _| Conversion::decline("no")))
+            .plan(&one_image());
+        assert_eq!(
+            own(&plan),
+            [
+                refused(Cause::Invalid, setting("creator_application")),
+                refused(Cause::Declined, on(Subject::Samples)),
+            ]
+        );
+        assert_eq!(class(plan), "InvalidRequest");
+    }
+
+    /// Two faults, in the no-checksum lane: a digest the build cannot compute and a metadata
+    /// converter that changes the image count. Step 2b is first, so the class is
+    /// `Unsupported`.
+    #[cfg(not(feature = "checksum"))]
+    #[test]
+    fn step_2b_comes_before_step_3a() {
+        let plan = xisf()
+            .with_checksum(astroframe::Checksum::Sha1)
+            .with_metadata_converter("grow", |d, _| d.push(image()))
+            .plan(&one_image());
+        assert_eq!(
+            own(&plan),
+            [
+                refused(Cause::Build, setting("checksum")),
+                refused(Cause::Converter, on(Subject::Document)),
+            ]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// Two faults, in the no-checksum lane: a digest the build cannot compute and an embedded
+    /// block past the cap. Step 2b is first, so the class is `Unsupported`.
+    #[cfg(not(feature = "checksum"))]
+    #[test]
+    fn step_2b_comes_before_step_5_4() {
+        let plan = embedded()
+            .with_checksum(astroframe::Checksum::Sha256)
+            .plan(&Document::from(past_the_cap()));
+        assert_eq!(
+            own(&plan),
+            [
+                refused(Cause::Build, setting("checksum")),
+                refused(Cause::ReaderLimits, setting("location")),
+            ]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// Two faults: a repeated `id` and an embedded block past the cap. Step 4c is first, so the
+    /// class is `Unsupported` and not `LimitExceeded`.
+    #[test]
+    fn step_4c_comes_before_step_5_4() {
+        let mut document = Document::from(with_id(past_the_cap(), "frame"));
+        document.push(with_id(image(), "frame"));
+        let plan = embedded().plan(&document);
+        assert_eq!(
+            own(&plan),
+            [
+                refused(Cause::Conformance, on(Subject::Attribute("id"))),
+                refused(Cause::ReaderLimits, setting("location")),
+            ]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// Two faults on one image: samples the target cannot hold and an embedded block past the
+    /// cap. Step 5.1 is first within the image, so the class is `Unsupported`.
+    #[test]
+    fn step_5_1_comes_before_step_5_4_within_an_image() {
+        let signed = ImageSpec::new(2000, 2000, 1, SampleFormat::I16).expect("sizes");
+        let plan = embedded().plan(&Document::from(signed));
+        assert_eq!(
+            own(&plan),
+            [
+                refused(Cause::TargetFormat, on(Subject::Samples)),
+                refused(Cause::ReaderLimits, setting("location")),
+            ]
+        );
+        assert_eq!(class(plan), "Unsupported");
+    }
+
+    /// The same two faults on two images: the block on image 0, the samples on image 1. Step 5
+    /// runs in document order, so the class is `LimitExceeded`.
+    #[test]
+    fn step_5_runs_in_document_order() {
+        let mut document = Document::from(past_the_cap());
+        document.push(ImageSpec::new(2, 2, 1, SampleFormat::I16).expect("sizes"));
+        let plan = embedded().plan(&document);
+        let got: Vec<_> = plan
+            .report()
+            .findings()
+            .iter()
+            .filter(|f| f.effect() == Effect::Refused)
+            .map(|f| (f.image(), f.cause(), on(f.subject())))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(0), Some(Cause::ReaderLimits), setting("location")),
+                (Some(1), Some(Cause::TargetFormat), on(Subject::Samples)),
+            ]
+        );
+        assert_eq!(class(plan), "LimitExceeded");
+    }
+
+    /// Two faults: an embedded block past the cap and a size that overflows. Step 5.4 is first,
+    /// so the class is `LimitExceeded`.
+    #[test]
+    fn step_5_4_comes_before_step_6a() {
+        let mut document = Document::from(past_the_cap());
+        document.push(ImageSpec::new(u32::MAX, 6_700_417, 641, SampleFormat::U8).expect("sizes"));
+        let plan = embedded().plan(&document);
+        let got: Vec<_> = plan
+            .report()
+            .findings()
+            .iter()
+            .filter(|f| f.effect() == Effect::Refused)
+            .map(|f| (f.image(), f.cause(), on(f.subject())))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(0), Some(Cause::ReaderLimits), setting("location")),
+                (None, Some(Cause::TargetFormat), on(Subject::Document)),
+            ]
+        );
+        assert_eq!(class(plan), "LimitExceeded");
+    }
+
+    // ---------------------------------------------------------------- every step
+
+    /// A fault at every station-2 step an XISF plan raises, from 2a: 2a, 2b, 2c, 3a, 3b, 4a,
+    /// 4b, 4c, 5.1 to 5.6, 6a, 6b and 6c, in one plan, and `findings()` lists them all in step
+    /// order. Step 2b's digest is raised in the no-checksum lane, and its zstd case in every
+    /// build. Steps 6a and 6b meet on one image: attached pixels whose unit size does not
+    /// compute, and whose `subblocks` attribute alone takes the header past 2^32 bytes. That
+    /// markup is past the header cap before any block text, so step 5.4 crosses no cap here;
+    /// its findings are the shuffle notes.
+    #[test]
+    fn every_step_in_order_on_xisf() {
+        let mut first = ImageSpec::new(2, 2, 1, SampleFormat::U8).expect("sizes");
+        first.id = Some(Arc::from("frame"));
+        first
+            .keywords_mut()
+            .push(Keyword::string("OBJECT", "a\u{1}b"));
+        first
+            .properties_mut()
+            .push(Property::new("1bad", PropertyType::String, "x"));
+        let declined = ImageSpec::new(2, 2, 1, SampleFormat::U16).expect("sizes");
+        let mut signed = ImageSpec::new(2, 2, 1, SampleFormat::I16).expect("sizes");
+        signed.id = Some(Arc::from("frame"));
+        let float = ImageSpec::new(2, 2, 1, SampleFormat::F32).expect("sizes");
+        let mut lab = ImageSpec::new(2, 2, 3, SampleFormat::U8).expect("sizes");
+        lab.color_space = Some(ColorSpace::CieLab);
+        let huge = ImageSpec::new(u32::MAX, 6_700_417, 641, SampleFormat::U8).expect("sizes");
+        let mut document = Document::from(first);
+        for spec in [declined, signed, float, lab, huge] {
+            document.push(spec);
+        }
+        let lower = Keyword::literal("exptime", "1");
+        document.keywords_mut().push(lower.clone());
+        let misplaced = Property::new("Own:Note", PropertyType::String, "x");
+        document.properties_mut().push(misplaced.clone());
+        let mut limits = Limits::default();
+        limits.images_per_source = 1;
+        let options = xisf()
+            .with_fits_checksum(true)
+            .with_checksum(astroframe::Checksum::Sha1)
+            .with_compression(Compression::new(astroframe::Codec::Zstd).with_shuffle(true))
+            .with_creator_os("")
+            .with_limits(limits)
+            .with_metadata_converter("tag", |d, _| {
+                d.keywords_mut()
+                    .push(Keyword::string("ORIGIN", "a pipeline").with_comment("by"))
+            })
+            .with_metadata_converter("grow", |d, _| d.push(image()))
+            .with_sample_converter(SampleConverter::new("no-u16", |image, _| {
+                match image.sample_format() {
+                    SampleFormat::U16 => Conversion::decline("no"),
+                    _ => Conversion::unchanged(),
+                }
+            }));
+        let plan = options.plan(&document);
+        let got: Vec<_> = plan
+            .report()
+            .findings()
+            .iter()
+            .filter(|f| !f.detail().starts_with("the writer generates"))
+            .map(|f| (f.image(), f.effect(), f.cause(), on(f.subject())))
+            .collect();
+        let doc = on(Subject::Document);
+        let refusal = |image, cause, subject| (image, Effect::Refused, Some(cause), subject);
+        let mut want = vec![
+            // 2a
+            refusal(None, Cause::Invalid, setting("fits_checksum")),
+        ];
+        // 2b
+        if !cfg!(feature = "checksum") {
+            want.push(refusal(None, Cause::Build, setting("checksum")));
+        }
+        want.extend([
+            refusal(None, Cause::Build, setting("compression")),
+            // 2c
+            refusal(None, Cause::Invalid, setting("creator_os")),
+            // 3a
+            (
+                None,
+                Effect::Converted,
+                None,
+                on(Subject::Keyword(
+                    &Keyword::string("ORIGIN", "a pipeline").with_comment("by"),
+                )),
+            ),
+            refusal(None, Cause::Converter, doc.clone()),
+            // 3b
+            refusal(Some(1), Cause::Declined, on(Subject::Samples)),
+            // 4a: the document keywords are written under every image; then the keywords
+            (None, Effect::Note, Some(Cause::TargetFormat), doc.clone()),
+            (
+                None,
+                Effect::NotWritten,
+                Some(Cause::Conformance),
+                on(Subject::Keyword(&lower)),
+            ),
+            // 4b
+            (
+                None,
+                Effect::NotWritten,
+                Some(Cause::Conformance),
+                on(Subject::Property(&misplaced)),
+            ),
+            // 4c
+            refusal(Some(2), Cause::Conformance, on(Subject::Attribute("id"))),
+            // image 0: 5.4, 5.5, 5.6
+            (
+                Some(0),
+                Effect::Note,
+                Some(Cause::WriterOwned),
+                setting("compression"),
+            ),
+            (
+                Some(0),
+                Effect::NotWritten,
+                Some(Cause::TargetFormat),
+                on(Subject::Keyword(&Keyword::string("OBJECT", "a\u{1}b"))),
+            ),
+            (
+                Some(0),
+                Effect::NotWritten,
+                Some(Cause::Conformance),
+                on(Subject::Property(&Property::new(
+                    "1bad",
+                    PropertyType::String,
+                    "x",
+                ))),
+            ),
+            // image 2: 5.1; image 3: 5.2; images 4 and 5: 5.3, then 5.4
+            refusal(Some(2), Cause::TargetFormat, on(Subject::Samples)),
+            refusal(
+                Some(3),
+                Cause::Conformance,
+                on(Subject::Attribute("bounds")),
+            ),
+            refusal(
+                Some(4),
+                Cause::TargetFormat,
+                on(Subject::Attribute("color_space")),
+            ),
+            (
+                Some(4),
+                Effect::Note,
+                Some(Cause::WriterOwned),
+                setting("compression"),
+            ),
+            (
+                Some(5),
+                Effect::Note,
+                Some(Cause::TargetFormat),
+                on(Subject::Attribute("color_space")),
+            ),
+            (
+                Some(5),
+                Effect::Note,
+                Some(Cause::WriterOwned),
+                setting("compression"),
+            ),
+            // 6a, 6b, then 6c
+            refusal(None, Cause::TargetFormat, doc.clone()),
+            refusal(None, Cause::TargetFormat, doc.clone()),
+        ]);
+        let got_6c: Vec<_> = got
+            .iter()
+            .skip(want.len())
+            .map(|(image, effect, cause, subject)| (*image, *effect, *cause, subject.clone()))
+            .collect();
+        assert_eq!(
+            got[..want.len().min(got.len())],
+            want[..],
+            "{}",
+            plan.report()
+        );
+        assert!(!got_6c.is_empty(), "{}", plan.report());
+        assert!(
+            got_6c
+                .iter()
+                .all(|f| *f == (None, Effect::Note, Some(Cause::ReaderLimits), doc.clone())),
+            "{got_6c:?}"
+        );
+        assert_eq!(class(plan), "InvalidRequest");
+    }
+}
+
+// ------------------------------------------------------------------ findings, once and in order
+
+/// The findings come once per item, and the predicates are the findings' alone.
+#[cfg(any(feature = "fits", feature = "xisf"))]
+mod once_and_derived {
+    use super::*;
+    use astroframe::{Conformance, Conversion, Keyword, Property, PropertyType, SampleConverter};
+
+    fn targets() -> impl Iterator<Item = Format> {
+        [Format::Fits, Format::Xisf]
+            .into_iter()
+            .filter(|f| built(*f))
+    }
+
+    /// A metadata item this target does not write, under either setting: a property on FITS,
+    /// a keyword holding a character outside XML `Char` on XISF.
+    fn a_loss(target: Format, spec: &mut ImageSpec) {
+        if target == Format::Fits {
+            spec.properties_mut()
+                .push(Property::new("Own:Note", PropertyType::String, "x"));
+        } else {
+            spec.keywords_mut()
+                .push(Keyword::string("OBJECT", "a\u{1}b"));
+        }
+    }
+
+    /// An item that breaks one rule `Conformance` moves and nothing else, so it is
+    /// `NonConforming` under `Lenient`: a lower-case exponent on FITS, an identifier outside
+    /// §8.4.1 on XISF.
+    fn a_nonconforming(target: Format, spec: &mut ImageSpec) {
+        if target == Format::Fits {
+            spec.keywords_mut().push(Keyword::literal("FOO", "1.0e-5"));
+        } else {
+            spec.properties_mut()
+                .push(Property::new("1bad", PropertyType::String, "x"));
+        }
+    }
+
+    /// A document-scope item this target does not write: a document keyword with a lower-case
+    /// exponent on FITS, a document property outside the `XISF:` namespace on XISF. In a
+    /// document of three images its finding comes once, not once per image.
+    #[test]
+    fn a_document_scope_fault_is_reported_once() {
+        for target in targets() {
+            let mut document = one_image();
+            document.push(image());
+            document.push(image());
+            let subject = if target == Format::Fits {
+                let k = Keyword::literal("FOO", "1.0e-5");
+                document.keywords_mut().push(k.clone());
+                on(Subject::Keyword(&k))
+            } else {
+                let p = Property::new("Own:Note", PropertyType::String, "x");
+                document.properties_mut().push(p.clone());
+                on(Subject::Property(&p))
+            };
+            let plan = WriteOptions::new(target).plan(&document);
+            let found: Vec<_> = plan
+                .report()
+                .findings()
+                .iter()
+                .filter(|f| on(f.subject()) == subject)
+                .map(|f| (f.image(), f.effect()))
+                .collect();
+            assert_eq!(found, [(None, Effect::NotWritten)], "{}", plan.report());
+        }
+    }
+
+    /// An item breaking several rules on each axis carries at most one difference finding
+    /// (`NotWritten`, `Altered` or `Note`) and at most one `NonConforming` finding: a FITS
+    /// keyword whose name is lower case and whose value has a lower-case exponent, and an XISF
+    /// document property outside the namespace whose identifier is outside §8.4.1 and whose
+    /// comment holds a character outside XML `Char`.
+    #[test]
+    fn an_item_carries_one_finding_per_axis() {
+        for target in targets() {
+            for conformance in [Conformance::Strict, Conformance::Lenient] {
+                let mut document = one_image();
+                let subject = if target == Format::Fits {
+                    let k = Keyword::literal("foo", "1.0e-5");
+                    document.keywords_mut().push(k.clone());
+                    on(Subject::Keyword(&k))
+                } else {
+                    let p = Property::new("1bad", PropertyType::String, "x").with_comment("\u{1}");
+                    document.properties_mut().push(p.clone());
+                    on(Subject::Property(&p))
+                };
+                let mut options = WriteOptions::new(target);
+                options.conformance = conformance;
+                let plan = options.plan(&document);
+                let effects: Vec<_> = plan
+                    .report()
+                    .findings()
+                    .iter()
+                    .filter(|f| on(f.subject()) == subject)
+                    .map(|f| f.effect())
+                    .collect();
+                let differences = effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::NotWritten | Effect::Altered | Effect::Note))
+                    .count();
+                let nonconforming = effects
+                    .iter()
+                    .filter(|e| **e == Effect::NonConforming)
+                    .count();
+                assert!(!effects.is_empty(), "{target:?}: {}", plan.report());
+                assert!(differences <= 1, "{target:?}: {}", plan.report());
+                assert!(nonconforming <= 1, "{target:?}: {}", plan.report());
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Sampler {
+        None,
+        Unchanged,
+        Map,
+        Decline,
+    }
+
+    /// Every predicate, and `require_lossless`, over sample converter × metadata loss ×
+    /// metadata converter × `NonConforming` finding, under `Lenient`, on each built target.
+    /// The expectation is the predicate table's, from the case, not from the findings.
+    #[test]
+    fn the_predicates_follow_the_table() {
+        let samplers = [
+            Sampler::None,
+            Sampler::Unchanged,
+            Sampler::Map,
+            Sampler::Decline,
+        ];
+        for target in targets() {
+            for sampler in samplers {
+                for loss in [false, true] {
+                    for converter in [false, true] {
+                        for nonconforming in [false, true] {
+                            let mut spec =
+                                ImageSpec::new(2, 2, 1, SampleFormat::U8).expect("sizes");
+                            if loss {
+                                a_loss(target, &mut spec);
+                            }
+                            if nonconforming {
+                                a_nonconforming(target, &mut spec);
+                            }
+                            let mut options = WriteOptions::new(target);
+                            options.conformance = Conformance::Lenient;
+                            let options = match sampler {
+                                Sampler::None => options,
+                                Sampler::Unchanged => options.with_sample_converter(
+                                    SampleConverter::new("same", |_, _| Conversion::unchanged()),
+                                ),
+                                Sampler::Map => options.with_sample_converter(
+                                    SampleConverter::new("inc", |_, _| {
+                                        Conversion::map(|v: u8| v.wrapping_add(1))
+                                    }),
+                                ),
+                                Sampler::Decline => options.with_sample_converter(
+                                    SampleConverter::new("no", |_, _| Conversion::decline("no")),
+                                ),
+                            };
+                            let options = if converter {
+                                options.with_metadata_converter("tag", |d, _| {
+                                    d.images_mut()[0].keywords_mut().push(
+                                        Keyword::string("ORIGIN", "a pipeline").with_comment("by"),
+                                    )
+                                })
+                            } else {
+                                options
+                            };
+                            let plan = options.plan(&Document::from(spec));
+                            let case = format!(
+                                "{target:?} {sampler:?} loss {loss} converter {converter} \
+                                 nonconforming {nonconforming}: {}",
+                                plan.report()
+                            );
+                            let refused = sampler == Sampler::Decline;
+                            let samples = !refused && sampler != Sampler::Map;
+                            let metadata = !refused && !loss;
+                            let lossless = samples && metadata;
+                            let verbatim = lossless && !converter;
+                            assert_eq!(plan.is_refused(), refused, "{case}");
+                            assert_eq!(plan.samples_lossless(), samples, "{case}");
+                            assert_eq!(plan.metadata_lossless(), metadata, "{case}");
+                            assert_eq!(plan.is_lossless(), lossless, "{case}");
+                            assert_eq!(plan.is_verbatim(), verbatim, "{case}");
+                            assert_eq!(plan.report().is_conforming(), !nonconforming, "{case}");
+                            let report = plan.report().clone();
+                            assert_eq!(report.is_refused(), refused, "{case}");
+                            assert_eq!(report.samples_lossless(), samples, "{case}");
+                            assert_eq!(report.metadata_lossless(), metadata, "{case}");
+                            assert_eq!(report.is_lossless(), lossless, "{case}");
+                            assert_eq!(report.is_verbatim(), verbatim, "{case}");
+                            match plan.require_lossless() {
+                                Ok(_) => assert!(lossless, "{case}"),
+                                Err(error) => {
+                                    assert!(!lossless, "{case}");
+                                    assert_eq!(kind(&error), "Unsupported", "{case}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A `Conversion::map` that returns its input is still a conversion: the samples are
+    /// `Converted`, and neither `samples_lossless`, `is_lossless` nor `is_verbatim` holds.
+    #[test]
+    fn an_exact_conversion_counts_as_converted() {
+        for target in targets() {
+            let plan = WriteOptions::new(target)
+                .with_sample_converter(SampleConverter::new("identity", |_, _| {
+                    Conversion::map(|v: u16| v)
+                }))
+                .plan(&one_image());
+            let converted = plan
+                .report()
+                .findings()
+                .iter()
+                .any(|f| f.effect() == Effect::Converted && f.subject() == Subject::Samples);
+            assert!(converted, "{}", plan.report());
+            assert!(!plan.is_refused());
+            assert!(!plan.samples_lossless() && !plan.is_lossless() && !plan.is_verbatim());
+            assert_eq!(
+                kind(&plan.require_lossless().expect_err("converted")),
+                "Unsupported"
+            );
+        }
+    }
+}
+
+/// Step 4a's notes on an XISF target, in one plan that raises each: the left-out primary list
+/// where the build reads FITS, the document keywords written under every image, a keyword with
+/// no comment, properties at both scopes, then each generated `Metadata` property with no
+/// counterpart, in the order of the `Metadata` table; and all of them ahead of the first
+/// finding on a document keyword.
+#[cfg(feature = "xisf")]
+#[test]
+fn step_4a_notes_in_their_order_on_xisf() {
+    use astroframe::{Codec, Compression, Keyword, Property, PropertyType};
+    let left_out = cfg!(all(feature = "read", feature = "fits"));
+    #[cfg(all(feature = "read", feature = "fits"))]
+    let mut document = left_out_primary::array_primary(1);
+    #[cfg(not(all(feature = "read", feature = "fits")))]
+    let mut document = one_image();
+    document.images_mut()[0]
+        .keywords_mut()
+        .push(Keyword::literal("EXPTIME", "1.0"));
+    document.images_mut()[0]
+        .properties_mut()
+        .push(Property::new(
+            "Instrument:Camera:Name",
+            PropertyType::String,
+            "C",
+        ));
+    document
+        .keywords_mut()
+        .push(Keyword::string("OBSERVER", "O").with_comment("who"));
+    let lower = Keyword::literal("exptime", "1");
+    document.keywords_mut().push(lower.clone());
+    document
+        .properties_mut()
+        .push(Property::new("XISF:Title", PropertyType::String, "T"));
+    let options = WriteOptions::new(Format::Xisf)
+        .with_creator_os("Linux")
+        .with_compression(Compression::new(Codec::Zlib))
+        .with_block_alignment(4096)
+        .with_max_inline_block_bytes(16);
+    #[cfg(feature = "checksum")]
+    let options = options.with_checksum(astroframe::Checksum::Sha256);
+    let plan = options.plan(&document);
+    let findings = plan.report().findings();
+    let first_keyword = findings
+        .iter()
+        .position(|f| f.image().is_none() && on(f.subject()) == on(Subject::Keyword(&lower)))
+        .expect("the document keyword's finding");
+    let notes: Vec<_> = findings[..first_keyword]
+        .iter()
+        .map(|f| (f.effect(), f.cause(), on(f.subject()), f.detail()))
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .all(|(effect, _, subject, _)| *effect == Effect::Note
+                && *subject == on(Subject::Document)),
+        "{}",
+        plan.report()
+    );
+    let mut want: Vec<(Option<Cause>, &str)> = Vec::new();
+    if left_out {
+        want.push((Some(Cause::WriterOwned), "primary"));
+    }
+    want.extend([
+        (Some(Cause::TargetFormat), "under every image"),
+        (Some(Cause::TargetFormat), "comment"),
+        (Some(Cause::TargetFormat), "merged"),
+    ]);
+    let mut generated = vec![
+        "XISF:CreationTime",
+        "XISF:CreatorApplication",
+        "XISF:CreatorModule",
+        "XISF:CreatorOS",
+        "XISF:CompressionCodecs",
+        "XISF:CompressionLevel",
+        "XISF:ChecksumAlgorithms",
+        "XISF:BlockAlignmentSize",
+        "XISF:MaxInlineBlockSize",
+    ];
+    generated.retain(|id| cfg!(feature = "checksum") || *id != "XISF:ChecksumAlgorithms");
+    want.extend(generated.iter().map(|id| (Some(Cause::WriterOwned), *id)));
+    assert_eq!(notes.len(), want.len(), "{}", plan.report());
+    for ((_, cause, _, detail), (want_cause, fragment)) in notes.iter().zip(&want) {
+        assert_eq!(cause, want_cause, "{detail}");
+        assert!(detail.contains(fragment), "{detail} lacks {fragment}");
+    }
+}
+
+/// A value read from a file refuses a plan only at steps 3b, 4c, 5.1, 5.2, 5.3 and 6a, each a
+/// skip: a document pushed from headers never reaches an `Invalid` or `Converter` step, so a
+/// refused plan of one is never `InvalidRequest`. Graded over files of every sample shape the
+/// reader reports, on each built target, under both settings and each built-in sample
+/// converter.
+#[cfg(all(feature = "read", any(feature = "fits", feature = "xisf")))]
+#[test]
+fn a_value_read_from_a_file_refuses_only_at_a_skip_step() {
+    use astroframe::{Conformance, SampleConverter};
+    let pushed = |bytes: Vec<u8>| -> Document {
+        let mut reader =
+            astroframe::Reader::seekable(std::io::Cursor::new(bytes)).expect("a source");
+        let mut document = Document::new();
+        while reader.next_image().expect("the walk advances") {
+            let header = reader.current_header().expect("a header");
+            document.push_header(&header).expect("one source");
+        }
+        document
+    };
+    let mut files: Vec<Document> = Vec::new();
+    #[cfg(feature = "fits")]
+    {
+        use common::{Hdu, file};
+        files.push(pushed(file(&[common::unsigned_2x2x3()])));
+        files.push(pushed(file(&[Hdu::primary()
+            .image_2d(-32, 2, 2)
+            .data_f32(&[0.0, 1.0, 2.0, 3.0])])));
+        files.push(pushed(file(&[Hdu::primary()
+            .image_2d(16, 2, 2)
+            .data_i16(&[-1, 0, 1, 2])])));
+        files.push(pushed(file(&[Hdu::primary()
+            .image_2d(16, 2, 2)
+            .card("BSCALE", "0.5")
+            .card("BZERO", "3")
+            .card("exptime", "1.0e-5")
+            .data_i16(&[-1, 0, 1, 2])])));
+        files.push(pushed(file(&[Hdu::primary()
+            .image_2d(64, 1, 1)
+            .data(vec![0; 8])])));
+        files.push(pushed(file(&[
+            Hdu::primary().image_2d(8, 2, 2).data_u8(&[9; 4]),
+            Hdu::extension("IMAGE")
+                .image_2d(-64, 1, 1)
+                .card("PCOUNT", "0")
+                .card("GCOUNT", "1")
+                .data(vec![0; 8]),
+        ])));
+    }
+    #[cfg(feature = "xisf")]
+    {
+        use common::xisf::Unit;
+        files.push(pushed(
+            Unit::new()
+                .attached(
+                    r#"<Image geometry="2:2:1" sampleFormat="Float32" {loc}/>"#,
+                    vec![0; 16],
+                )
+                .build(),
+        ));
+        files.push(pushed(
+            Unit::new()
+                .attached_blocks(
+                    r#"<Image id="frame" geometry="2:2:1" sampleFormat="UInt8" {loc}/>"#,
+                    vec![vec![0; 4]],
+                )
+                .attached_blocks(
+                    r#"<Image id="frame" geometry="2:2:3" sampleFormat="UInt16" colorSpace="RGB" {loc}/>"#,
+                    vec![vec![0; 24]],
+                )
+                .build(),
+        ));
+    }
+    let converters: [Option<fn() -> SampleConverter>; 4] = [
+        None,
+        Some(SampleConverter::normalize),
+        Some(SampleConverter::physical_f32),
+        Some(SampleConverter::physical_f64),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for document in &files {
+        for target in [Format::Fits, Format::Xisf]
+            .into_iter()
+            .filter(|f| built(*f))
+        {
+            for conformance in [Conformance::Strict, Conformance::Lenient] {
+                for converter in converters {
+                    for where_refused in [false, true] {
+                        let mut options = WriteOptions::new(target);
+                        options.conformance = conformance;
+                        if let Some(make) = converter {
+                            let c = make();
+                            options = options.with_sample_converter(if where_refused {
+                                c.where_refused()
+                            } else {
+                                c
+                            });
+                        }
+                        let plan = options.plan(document);
+                        for f in plan
+                            .report()
+                            .findings()
+                            .iter()
+                            .filter(|f| f.effect() == Effect::Refused)
+                        {
+                            seen.insert(format!("{:?} {:?}", f.subject(), f.cause()));
+                            let skip = matches!(
+                                (f.subject(), f.cause()),
+                                (
+                                    Subject::Samples,
+                                    Some(Cause::Declined | Cause::TargetFormat)
+                                ) | (
+                                    Subject::Attribute("id" | "bounds"),
+                                    Some(Cause::Conformance)
+                                ) | (Subject::Attribute(_), Some(Cause::TargetFormat))
+                                    | (Subject::Document, Some(Cause::TargetFormat))
+                            );
+                            assert!(skip, "{target:?}: {f}\n{}", plan.report());
+                        }
+                        if plan.is_refused() {
+                            assert_ne!(class(plan), "InvalidRequest");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The files reach the skip steps a reread can: 3b; on XISF 4c and 5.2; and 5.1 where a
+    // FITS frame of signed samples goes to XISF.
+    let mut want = vec!["Samples Some(Declined)"];
+    if cfg!(feature = "xisf") {
+        want.extend([
+            "Attribute(\"id\") Some(Conformance)",
+            "Attribute(\"bounds\") Some(Conformance)",
+        ]);
+    }
+    if cfg!(all(feature = "fits", feature = "xisf")) {
+        want.push("Samples Some(TargetFormat)");
+    }
+    for row in want {
+        assert!(seen.contains(row), "{row} not raised: {seen:?}");
     }
 }
