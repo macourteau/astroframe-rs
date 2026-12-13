@@ -79,15 +79,45 @@ mod fits {
         assert_eq!(pair, pair_bits((1.0, 0.0)), "I16 to FITS: the pair");
     }
 
-    /// The inputs of each FITS type: the integers over their extremes, mid-range values and
-    /// 257; the floats over both zeros, a subnormal, both infinities, a quiet NaN with a
+    /// The inputs of each FITS type: the integers over their extremes and their neighbours,
+    /// mid-range values whose bits alternate, and 257; the floats over both zeros, a subnormal, both infinities, a quiet NaN with a
     /// payload and a signalling NaN.
     fn inputs() -> Vec<Samples> {
         vec![
-            Samples::U8(vec![0, 1, 127, 128, 254, 255]),
-            Samples::I16(vec![i16::MIN, i16::MIN + 1, -1, 0, 1, 257, i16::MAX]),
-            Samples::I32(vec![i32::MIN, -1, 0, 1, 257, 1 << 30, i32::MAX]),
-            Samples::I64(vec![i64::MIN, -1, 0, 1, 257, 1 << 62, i64::MAX]),
+            Samples::U8(vec![0, 1, 90, 127, 128, 254, 255]),
+            Samples::I16(vec![
+                i16::MIN,
+                i16::MIN + 1,
+                -1,
+                0,
+                1,
+                257,
+                0x5A5A,
+                i16::MAX - 1,
+                i16::MAX,
+            ]),
+            Samples::I32(vec![
+                i32::MIN,
+                i32::MIN + 1,
+                -1,
+                0,
+                1,
+                257,
+                0x5A5A_5A5A,
+                i32::MAX - 1,
+                i32::MAX,
+            ]),
+            Samples::I64(vec![
+                i64::MIN,
+                i64::MIN + 1,
+                -1,
+                0,
+                1,
+                257,
+                0x5A5A_5A5A_5A5A_5A5A,
+                i64::MAX - 1,
+                i64::MAX,
+            ]),
             Samples::F32(vec![
                 0.0,
                 -0.0,
