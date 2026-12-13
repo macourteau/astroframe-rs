@@ -281,7 +281,7 @@ impl WriteOptions {
     ///     // any converter runs.
     ///     if !plan.is_refused() {
     ///         assert_eq!(plan.document().keywords().len(), 1);
-    ///         assert!(!plan.is_verbatim());
+    ///         assert!(plan.is_lossless() && !plan.is_verbatim());
     ///     }
     /// }
     /// # Ok::<(), astroframe::Error>(())
