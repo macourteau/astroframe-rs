@@ -13,7 +13,8 @@
 //! | Converted | With no `Converted` finding, the plan's document is the caller's |
 //! | The same list afterwards | `finish` returns the plan's findings, in order, then only `Note`s, with `bytes_written` the file's length, and every predicate answers as the plan's did |
 //!
-//! The diff knows the FITS target's cells; the XISF target's join it with the XISF writer.
+//! The diff knows each target's cells: [`diff_fits`] and [`diff_xisf`]. An XISF unit's header
+//! is also graded by an independent XML parser.
 
 use std::io::Cursor;
 
@@ -22,7 +23,7 @@ use astroframe::{
     WriteReport,
 };
 
-use super::roundtrip::{Address, Difference, Loss, Native, diff_fits, tuples};
+use super::roundtrip::{Address, Difference, Loss, Native, diff_fits, diff_xisf, tuples};
 
 /// The check, on `document` under `options`, whose image `i` is supplied `samples[i]`. It
 /// returns the bytes written.
@@ -33,7 +34,6 @@ pub fn assert_query_and_write_agree(
     samples: &[Native],
     what: &str,
 ) -> Vec<u8> {
-    assert_eq!(options.format, Format::Fits, "{what}: the diff knows FITS");
     // Two writes are compared byte for byte, and the default reads the clock.
     assert!(
         options.creation_time.is_some(),
@@ -76,7 +76,13 @@ pub fn assert_query_and_write_agree(
     );
     assert_same_list_afterwards(&report, &after, bytes.len(), what);
 
-    let diff = diff_fits(plan.document(), plan.report().images(), &bytes, samples);
+    let diff = match options.format {
+        Format::Fits => diff_fits(plan.document(), plan.report().images(), &bytes, samples),
+        _ => {
+            xml(&bytes, plan.document(), what);
+            diff_xisf(plan.document(), plan.report().images(), &bytes, samples)
+        }
+    };
     for difference in &diff {
         assert!(
             findings.iter().any(|f| names(f, difference)),
@@ -106,6 +112,14 @@ pub fn assert_query_and_write_agree(
     }
     bytes
 }
+
+#[cfg(feature = "xisf")]
+fn xml(bytes: &[u8], planned: &Document, what: &str) {
+    super::xml::assert_xisf_header_parses(bytes, planned, what);
+}
+
+#[cfg(not(feature = "xisf"))]
+fn xml(_: &[u8], _: &Document, _: &str) {}
 
 /// A `Note`, `WriterOwned` finding on a keyword: the card is the writer's to render, and a
 /// caller's copy may be absent from the reread.

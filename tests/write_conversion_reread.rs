@@ -687,9 +687,9 @@ impl SampleObserver for Extent {
 }
 
 /// The observer sketch of the design, as written: normalized frames to XISF, measured as they
-/// are written from a reader's chunks, with the results read after `finish`. It is compiled and
-/// not run here, since this version writes FITS only; its FITS form below runs.
-#[allow(dead_code)]
+/// are written from a reader's chunks, with the results read after `finish`. It runs below
+/// where the build writes XISF, and its FITS form beside it.
+#[cfg_attr(not(feature = "xisf"), allow(dead_code))]
 fn the_observer_sketch<S: astroframe::Source>(
     chunks: &mut astroframe::Chunks<'_, S>,
     document: &Document,
@@ -710,6 +710,37 @@ fn the_observer_sketch<S: astroframe::Source>(
     }
     let (_file, _report) = writer.finish()?; // `extent` was lent, and is
     println!("{} to {}", extent.min, extent.max); // the caller's again
+    Ok(())
+}
+
+/// The sketch as written, over a reader's chunks of a FITS frame, into a file: the extent is
+/// that of the normalized samples the XISF unit holds.
+#[cfg(feature = "xisf")]
+#[test]
+fn the_observer_sketch_runs() -> astroframe::Result<()> {
+    let i16s: Vec<i16> = (-500..500).collect();
+    let bytes = fits_source(16, 1000, &[("BSCALE", "1"), ("BZERO", "32768")], be!(i16s));
+    let mut reader = Reader::seekable(Cursor::new(&bytes))?;
+    assert!(reader.next_image()?);
+    let document = Document::from_header(&reader.current_header()?)?;
+    let dst = std::env::temp_dir().join(format!("astroframe-sketch-{}.xisf", std::process::id()));
+    let mut chunks = reader.chunks();
+    let result = the_observer_sketch(&mut chunks, &document, &dst);
+    let written = std::fs::read(&dst);
+    let _ = std::fs::remove_file(&dst);
+    result?;
+    let mut reader = Reader::seekable(Cursor::new(written.expect("the file")))?;
+    assert!(reader.next_image()?);
+    assert_eq!(
+        reader.current_header()?.sample_format(),
+        Some(astroframe::SampleFormat::F32)
+    );
+    let got = Native::from(reader.read_samples()?);
+    // The same conversion into FITS holds the same bits.
+    let (fits_bytes, _) = fits()
+        .with_sample_converter(SampleConverter::normalize())
+        .write(Vec::new(), &document, reread(&bytes).as_slice())?;
+    assert_same_samples(got, reread(&fits_bytes), "the sketch's samples");
     Ok(())
 }
 

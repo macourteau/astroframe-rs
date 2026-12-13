@@ -249,23 +249,22 @@ pub fn pair_bits((bscale, bzero): (f64, f64)) -> Option<(u64, u64)> {
 /// means, per category: the diff criterion 27, *The query and the write agree*, and criterion
 /// 28, *No silent loss*, grade the findings against. It applies the equivalences the table
 /// adopts, and every other difference it returns, addressed where the finding that names it
-/// must stand. It knows the FITS target's cells; the XISF target's join it with the XISF
-/// writer.
+/// must stand. It knows the cells of both targets: [`diff_fits`] and [`diff_xisf`].
 #[cfg(all(feature = "read", feature = "write"))]
 #[allow(unused_imports)] // each integration test binary uses a different subset
-pub use diff::{Address, Category, Difference, HEADER_ACCESSORS, Loss, diff_fits};
+pub use diff::{Address, Category, Difference, HEADER_ACCESSORS, Loss, diff_fits, diff_xisf};
 
 #[cfg(all(feature = "read", feature = "write"))]
 mod diff {
     use std::io::Cursor;
 
     use astroframe::{
-        Bounds, BoundsUnavailable, ColorSpace, DisplayFunction, Document, Header, ImageReport,
-        ImageSpec, Keyword, Orientation, PixelStorage, Property, PropertyValue, Reader, Resolution,
-        SampleRange, Scaling,
+        Bounds, BoundsUnavailable, ColorSpace, DisplayFunction, Document, Format, Header,
+        ImageReport, ImageSpec, Keyword, Orientation, PixelStorage, Property, PropertyValue,
+        Reader, Resolution, SampleRange, Scaling,
     };
 
-    use super::{Native, Tuple, tuple};
+    use super::{Native, Tuple, tuple, xisf_tuples};
 
     /// A row of the per-category table.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -444,6 +443,30 @@ mod diff {
         bytes: &[u8],
         written: &[Native],
     ) -> Vec<Difference> {
+        diff(Format::Fits, planned, reports, bytes, written)
+    }
+
+    /// [`diff_fits`] for a unit an XISF plan wrote. The cells that differ are the XISF
+    /// target's: a signed image under its Table 11 pair rereads unsigned with no scaling; the
+    /// document keywords reread as the last keywords of every image, a keyword with no comment
+    /// with an empty one; the `Metadata` properties as the document's, after the generated
+    /// ones.
+    pub fn diff_xisf(
+        planned: &Document,
+        reports: &[ImageReport],
+        bytes: &[u8],
+        written: &[Native],
+    ) -> Vec<Difference> {
+        diff(Format::Xisf, planned, reports, bytes, written)
+    }
+
+    fn diff(
+        target: Format,
+        planned: &Document,
+        reports: &[ImageReport],
+        bytes: &[u8],
+        written: &[Native],
+    ) -> Vec<Difference> {
         let mut out = Vec::new();
         let mut push = |loss, category, address, what: String| {
             out.push(Difference {
@@ -467,6 +490,15 @@ mod diff {
         };
         let mut reread = Document::new();
         for (i, (header, _)) in positions.iter().enumerate() {
+            if header.format() != target {
+                push(
+                    Loss::Lost,
+                    Category::Document,
+                    Address::Document,
+                    format!("position {i} rereads as {:?}", header.format()),
+                );
+                return out;
+            }
             if let Err(error) = reread.push_header(header) {
                 push(
                     Loss::Lost,
@@ -491,10 +523,31 @@ mod diff {
         }
         let images = planned.images().iter().zip(reports).zip(&positions);
         for (i, ((spec, report), (header, samples))) in images.enumerate() {
-            image(i, spec, report, header, samples, written.get(i), &mut push);
+            let written = written.get(i);
+            image(target, i, spec, report, header, samples, written, &mut push);
         }
-        keywords(planned, &reread, &mut push);
+        match target {
+            Format::Fits => keywords(planned, &reread, &mut push),
+            _ => xisf_keywords(planned, &reread, &mut push),
+        }
         properties(None, planned.properties(), reread.properties(), &mut push);
+        if target == Format::Xisf {
+            // The writer generates its `XISF:` properties ahead of the document's.
+            let stated = |id: &str| planned.properties().iter().any(|p| p.id() == id);
+            let generated = reread
+                .properties()
+                .iter()
+                .filter(|p| p.id().starts_with("XISF:Creat") && !stated(p.id()))
+                .count();
+            if generated > 0 {
+                push(
+                    Loss::Restated,
+                    Category::Properties,
+                    Address::Document,
+                    format!("the reread holds {generated} generated Metadata properties"),
+                );
+            }
+        }
         for (i, (p, q)) in planned.images().iter().zip(reread.images()).enumerate() {
             properties(Some(i), p.properties(), q.properties(), &mut push);
         }
@@ -502,7 +555,9 @@ mod diff {
     }
 
     /// Every category of one image but its keywords and properties.
+    #[allow(clippy::too_many_arguments)]
     fn image(
+        target: Format,
         i: usize,
         spec: &ImageSpec,
         report: &ImageReport,
@@ -544,10 +599,13 @@ mod diff {
             Some(Scaling::Fits { bscale, bzero }) => (bscale, bzero),
             _ => (1.0, 0.0),
         };
-        let want = if report.unsigned_offset() {
+        let want = if report.unsigned_offset() && target == Format::Fits {
             // 2^(bits - 1), exact in an `f64` for every stored width.
             let bits = report.stored_format().bytes() * 8;
             (1.0, (1u64 << (bits - 1)) as f64)
+        } else if report.unsigned_offset() {
+            // XISF stores the flipped samples unsigned, which is the Table 11 pair's meaning.
+            (1.0, 0.0)
         } else {
             stated
         };
@@ -754,6 +812,77 @@ mod diff {
                 Address::Setting("fits_checksum"),
                 "the reread holds CHECKSUM and DATASUM cards the document does not".to_owned(),
             );
+        }
+    }
+
+    /// The keywords of an XISF reread: each image's own, then the document's, as the same
+    /// tuples in order, a keyword with no comment rereading with an empty one; nothing at the
+    /// document scope.
+    fn xisf_keywords(
+        planned: &Document,
+        reread: &Document,
+        push: &mut impl FnMut(Loss, Category, Address, String),
+    ) {
+        let document = planned.keywords();
+        if !document.is_empty() {
+            push(
+                Loss::Restated,
+                Category::Keywords,
+                Address::Document,
+                "the document keywords reread under every image".to_owned(),
+            );
+        }
+        let uncommented = document
+            .iter()
+            .chain(planned.images().iter().flat_map(|s| s.keywords()))
+            .any(|k| k.comment().is_none());
+        if uncommented {
+            push(
+                Loss::Restated,
+                Category::Keywords,
+                Address::Document,
+                "keywords with no comment reread with an empty one".to_owned(),
+            );
+        }
+        if !reread.keywords().is_empty() {
+            push(
+                Loss::Lost,
+                Category::Keywords,
+                Address::Extra(None),
+                "an XISF reread holds document keywords".to_owned(),
+            );
+        }
+        for (i, spec) in planned.images().iter().enumerate() {
+            let mut list = listed(Some(i), spec.keywords());
+            list.extend(listed(None, document));
+            let got = reread.images().get(i).map_or(&[][..], |q| q.keywords());
+            let rest = xisf_tuples(got);
+            let mut at = 0;
+            let mut extra = 0;
+            for p in &list {
+                let want = xisf_tuples([p.keyword]).remove(0);
+                match rest[at..].iter().position(|t| *t == want) {
+                    Some(k) => {
+                        extra += k;
+                        at += k + 1;
+                    }
+                    None => push(
+                        Loss::Lost,
+                        Category::Keywords,
+                        Address::Keyword(p.scope, p.position),
+                        format!("{want:?} does not reread on image {i}"),
+                    ),
+                }
+            }
+            extra += rest.len() - at;
+            if extra > 0 {
+                push(
+                    Loss::Lost,
+                    Category::Keywords,
+                    Address::Extra(Some(i)),
+                    format!("{extra} reread keywords of image {i} are not as planned"),
+                );
+            }
         }
     }
 
