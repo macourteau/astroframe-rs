@@ -338,10 +338,9 @@ mod the_comparison_rules {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use astroframe::{
-        Cause, Document, Effect, Format, ImageSpec, Keyword, Property, PropertyType, SampleFormat,
-        Subject, WriteOptions, WritePlan,
-    };
+    #[cfg(feature = "xisf")]
+    use astroframe::{Cause, Effect, Property, PropertyType, Subject};
+    use astroframe::{Document, Format, ImageSpec, Keyword, SampleFormat, WriteOptions, WritePlan};
 
     use super::common::roundtrip::{Address, Difference, Loss, Native, assert_crossed_samples};
 
