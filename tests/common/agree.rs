@@ -1,0 +1,320 @@
+//! Criterion 27, *The query and the write agree*, and criterion 28, *No silent loss*, as one
+//! check a test runs on a document and its options: the plan is pure and its verdict is the
+//! outcome, the file it writes is reread and diffed against `WritePlan::document()` per
+//! category of the losslessness table ([`diff_fits`]), and the findings and the predicates are
+//! graded against that diff.
+//!
+//! | Row of criterion 27 | Asserted |
+//! | --- | --- |
+//! | Pure, and the verdict is the outcome | Two plans have equal reports and residencies; a plan not refused builds a writer on both sink kinds, which take the samples and finish, and write the same bytes |
+//! | Lossless means round trip | `samples_lossless()` holds exactly when the plan is not refused and no `Converted` finding is on `Subject::Samples`, and then no Samples or Scaling difference exists; `metadata_lossless()` holds exactly when none is `NotWritten` or `Altered`, and then no other value is lost but a writer-owned card's |
+//! | Complete | Every difference is named where the diff addresses it (image, subject, position): a value lost by `NotWritten` or `Altered`, or by a `Note`, `WriterOwned` keyword finding; a value restated by a `Note` |
+//! | Truthful | An item under `NotWritten` or `Altered` is lost on reread; one under `Note` is not, except a `Note`, `WriterOwned` keyword; one under `NonConforming` rereads as stated; no `NotWritten` or `Altered` finding is on `Subject::Samples` |
+//! | Converted | With no `Converted` finding, the plan's document is the caller's |
+//! | The same list afterwards | `finish` returns the plan's findings, in order, then only `Note`s, with `bytes_written` the file's length, and every predicate answers as the plan's did |
+//!
+//! The diff knows the FITS target's cells; the XISF target's join it with the XISF writer.
+
+use std::io::Cursor;
+
+use astroframe::{
+    Cause, Document, Effect, Finding, Format, SinkKind, Subject, Supply, WriteOptions, WritePlan,
+    WriteReport,
+};
+
+use super::roundtrip::{Address, Difference, Loss, Native, diff_fits, tuples};
+
+/// The check, on `document` under `options`, whose image `i` is supplied `samples[i]`. It
+/// returns the bytes written.
+#[track_caller]
+pub fn assert_query_and_write_agree(
+    options: &WriteOptions,
+    document: &Document,
+    samples: &[Native],
+    what: &str,
+) -> Vec<u8> {
+    assert_eq!(options.format, Format::Fits, "{what}: the diff knows FITS");
+    let plan = options.plan(document);
+    let again = options.plan(document);
+    assert!(plan.report() == again.report(), "{what}: two plans differ");
+    for sink in [SinkKind::Sequential, SinkKind::Seekable] {
+        for supply in [Supply::Whole, Supply::Runs] {
+            assert_eq!(
+                plan.residency(sink, supply),
+                again.residency(sink, supply),
+                "{what}: two residencies differ"
+            );
+        }
+    }
+    if plan.is_refused() {
+        assert!(
+            plan.sequential(Vec::new()).is_err(),
+            "{what}: a refused plan opens"
+        );
+        assert!(
+            again.seekable(Cursor::new(Vec::new())).is_err(),
+            "{what}: a refused plan opens"
+        );
+        return Vec::new();
+    }
+    let findings = plan.report().findings();
+    assert_predicates(&plan, what);
+    assert_converted(&plan, document, what);
+
+    // The verdict is the outcome, on both sink kinds, and the report afterwards is the plan's.
+    let report = plan.report().clone();
+    let (bytes, after) = write(options.plan(document), false, samples, what);
+    let (seekable, _) = write(again, true, samples, what);
+    assert!(
+        bytes == seekable,
+        "{what}: the sink kinds write different bytes"
+    );
+    assert_same_list_afterwards(&report, &after, bytes.len(), what);
+
+    let diff = diff_fits(plan.document(), plan.report().images(), &bytes, samples);
+    for difference in &diff {
+        assert!(
+            findings.iter().any(|f| names(f, difference)),
+            "{what}: no finding names a difference: {}\n{}",
+            difference.what,
+            plan.report()
+        );
+        if plan.samples_lossless() {
+            assert!(
+                !difference.category.is_samples(),
+                "{what}: samples_lossless() and {}",
+                difference.what
+            );
+        }
+        if plan.metadata_lossless() && difference.loss == Loss::Lost {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| writer_owned_keyword(f) && names(f, difference)),
+                "{what}: metadata_lossless() and {} is lost",
+                difference.what
+            );
+        }
+    }
+    for finding in findings {
+        assert_truthful(finding, &diff, what);
+    }
+    bytes
+}
+
+/// A `Note`, `WriterOwned` finding on a keyword: the card is the writer's to render, and a
+/// caller's copy may be absent from the reread.
+fn writer_owned_keyword(finding: &Finding) -> bool {
+    finding.effect() == Effect::Note
+        && finding.cause() == Some(Cause::WriterOwned)
+        && matches!(finding.subject(), Subject::Keyword(_))
+}
+
+/// Whether `finding` names `difference`: it stands at its address, and says of the item what
+/// the difference shows.
+fn names(finding: &Finding, difference: &Difference) -> bool {
+    let effect = match difference.loss {
+        Loss::Lost => {
+            matches!(finding.effect(), Effect::NotWritten | Effect::Altered)
+                || writer_owned_keyword(finding)
+        }
+        Loss::Restated => finding.effect() == Effect::Note,
+    };
+    let at = match (&difference.address, finding.subject()) {
+        (Address::Samples(i), Subject::Samples) => finding.image() == Some(*i),
+        (Address::Attribute(i, name), Subject::Attribute(a)) => {
+            finding.image() == Some(*i) && a == *name
+        }
+        (Address::Keyword(scope, position), Subject::Keyword(_)) => {
+            finding.image() == *scope && finding.position() == Some(*position)
+        }
+        (Address::Extra(scope), Subject::Keyword(_)) => finding.image() == *scope,
+        (Address::Property(scope, position), Subject::Property(_)) => {
+            finding.image() == *scope && finding.position() == Some(*position)
+        }
+        (Address::Document, Subject::Document) => finding.image().is_none(),
+        (Address::Setting(name), Subject::Setting(s)) => s == *name,
+        _ => false,
+    };
+    effect && at
+}
+
+/// The Truthful row: what a finding says of its item is what the reread shows.
+fn assert_truthful(finding: &Finding, diff: &[Difference], what: &str) {
+    let address = match finding.subject() {
+        Subject::Keyword(_) => finding
+            .position()
+            .map(|p| Address::Keyword(finding.image(), p)),
+        Subject::Property(_) => finding
+            .position()
+            .map(|p| Address::Property(finding.image(), p)),
+        Subject::Attribute(name) => finding.image().and_then(|i| {
+            ATTRIBUTES
+                .iter()
+                .find(|a| **a == name)
+                .map(|a| Address::Attribute(i, a))
+        }),
+        Subject::Samples => {
+            assert!(
+                !matches!(finding.effect(), Effect::NotWritten | Effect::Altered),
+                "{what}: a loss on the samples: {finding:?}"
+            );
+            None
+        }
+        _ => None,
+    };
+    let Some(address) = address else {
+        return;
+    };
+    let at = |loss: Option<Loss>| {
+        diff.iter()
+            .any(|d| d.address == address && loss.is_none_or(|l| d.loss == l))
+    };
+    match finding.effect() {
+        Effect::NotWritten | Effect::Altered => assert!(
+            at(Some(Loss::Lost)),
+            "{what}: an item reported {:?} is not lost on reread: {finding:?}",
+            finding.effect()
+        ),
+        Effect::NonConforming => assert!(
+            !at(None),
+            "{what}: a NonConforming item does not reread as stated: {finding:?}"
+        ),
+        Effect::Note => assert!(
+            !at(Some(Loss::Lost)) || writer_owned_keyword(finding),
+            "{what}: an item reported Note is lost on reread: {finding:?}"
+        ),
+        _ => {}
+    }
+}
+
+/// The eleven `ImageSpec` attributes, by field name.
+const ATTRIBUTES: [&str; 11] = [
+    "bounds",
+    "color_space",
+    "pixel_storage",
+    "offset",
+    "orientation",
+    "image_type",
+    "id",
+    "uuid",
+    "cfa",
+    "resolution",
+    "display_function",
+];
+
+/// The predicates of § What lossless means, per category, from the findings alone.
+fn assert_predicates(plan: &WritePlan, what: &str) {
+    let findings = plan.report().findings();
+    let converted = findings
+        .iter()
+        .any(|f| f.effect() == Effect::Converted && f.subject() == Subject::Samples);
+    let lost = findings
+        .iter()
+        .any(|f| matches!(f.effect(), Effect::NotWritten | Effect::Altered));
+    assert_eq!(
+        plan.samples_lossless(),
+        !converted,
+        "{what}: samples_lossless()"
+    );
+    assert_eq!(
+        plan.metadata_lossless(),
+        !lost,
+        "{what}: metadata_lossless()"
+    );
+}
+
+/// The Converted row, for a plan with no `Converted` finding: the plan's document is the
+/// caller's, scope by scope.
+fn assert_converted(plan: &WritePlan, document: &Document, what: &str) {
+    let findings = plan.report().findings();
+    if findings.iter().any(|f| f.effect() == Effect::Converted) {
+        return;
+    }
+    let planned = plan.document();
+    assert_eq!(
+        tuples(planned.keywords()),
+        tuples(document.keywords()),
+        "{what}: the plan's document keywords are not the caller's"
+    );
+    assert_eq!(planned.images().len(), document.images().len(), "{what}");
+    for (i, (p, c)) in planned.images().iter().zip(document.images()).enumerate() {
+        assert_eq!(
+            tuples(p.keywords()),
+            tuples(c.keywords()),
+            "{what}: image {i}'s keywords are not the caller's"
+        );
+        assert_eq!(
+            p.properties().len(),
+            c.properties().len(),
+            "{what}: image {i}'s properties are not the caller's"
+        );
+    }
+}
+
+/// The same list afterwards: the plan's findings, then only `Note`s, and the same answers.
+fn assert_same_list_afterwards(plan: &WriteReport, after: &WriteReport, len: usize, what: &str) {
+    let (before, later) = (plan.findings(), after.findings());
+    assert!(later.len() >= before.len(), "{what}: findings were dropped");
+    assert!(
+        later[..before.len()] == *before,
+        "{what}: finish reports other findings"
+    );
+    assert!(
+        later[before.len()..]
+            .iter()
+            .all(|f| f.effect() == Effect::Note),
+        "{what}: finish adds a finding that is not a Note"
+    );
+    assert_eq!(after.bytes_written(), Some(len as u64), "{what}");
+    let answers = |r: &WriteReport| {
+        [
+            r.is_refused(),
+            r.samples_lossless(),
+            r.metadata_lossless(),
+            r.is_lossless(),
+            r.is_verbatim(),
+            r.is_conforming(),
+        ]
+    };
+    assert_eq!(
+        answers(after),
+        answers(plan),
+        "{what}: the predicates moved"
+    );
+}
+
+/// The bytes `plan` writes, every image supplied whole, and the final report.
+fn write(
+    plan: WritePlan,
+    seekable: bool,
+    samples: &[Native],
+    what: &str,
+) -> (Vec<u8>, WriteReport) {
+    fn feed<W: std::io::Write>(
+        mut writer: astroframe::Writer<W>,
+        samples: &[Native],
+        what: &str,
+    ) -> (W, WriteReport) {
+        for (i, image) in samples.iter().enumerate() {
+            writer
+                .write_image(image.to_samples().as_slice())
+                .unwrap_or_else(|e| panic!("{what}: image {i} is refused: {e}"));
+        }
+        writer
+            .finish()
+            .unwrap_or_else(|e| panic!("{what}: finish fails: {e}"))
+    }
+    if seekable {
+        let writer = plan
+            .seekable(Cursor::new(Vec::new()))
+            .unwrap_or_else(|e| panic!("{what}: a plan not refused does not open: {e}"));
+        let (sink, report) = feed(writer, samples, what);
+        (sink.into_inner(), report)
+    } else {
+        let writer = plan
+            .sequential(Vec::new())
+            .unwrap_or_else(|e| panic!("{what}: a plan not refused does not open: {e}"));
+        feed(writer, samples, what)
+    }
+}

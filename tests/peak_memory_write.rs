@@ -57,13 +57,17 @@ fn write_file_holds_the_seekable_column() {
     let plan = options.plan(&document);
     let seekable = plan.residency(SinkKind::Seekable, Supply::Whole).bytes();
     let sequential = plan.residency(SinkKind::Sequential, Supply::Whole).bytes();
-    assert!(seekable + SLACK < unit, "{seekable} bytes stated for a seekable sink");
-    assert!(sequential >= unit, "{sequential} bytes stated for a sequential sink");
+    assert!(
+        seekable + SLACK < unit,
+        "{seekable} bytes stated for a seekable sink"
+    );
+    assert!(
+        sequential >= unit,
+        "{sequential} bytes stated for a sequential sink"
+    );
     let samples: Vec<u16> = (0..unit / 2).map(|i| i as u16).collect();
-    let path = std::env::temp_dir().join(format!(
-        "astroframe-peak-write-{}.fits",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("astroframe-peak-write-{}.fits", std::process::id()));
 
     alloc::reset();
     let outcome = options.write_file(&path, &document, SampleSlice::U16(&samples));
@@ -71,7 +75,10 @@ fn write_file_holds_the_seekable_column() {
     let (file, report) = outcome.expect("writes");
     drop(file);
     std::fs::remove_file(&path).expect("removes the file");
-    assert_eq!(report.bytes_written(), Some(2880 + unit.next_multiple_of(2880)));
+    assert_eq!(
+        report.bytes_written(),
+        Some(2880 + unit.next_multiple_of(2880))
+    );
     assert!(
         peak <= seekable + SLACK,
         "write_file peaked at {peak} bytes, above the {seekable} of the Seekable column and \

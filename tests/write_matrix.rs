@@ -19,8 +19,8 @@ mod fits {
     use std::time::{Duration, UNIX_EPOCH};
 
     use astroframe::{
-        Cause, Document, Effect, FitsLayout, Format, ImageSpec, Keyword, SampleFormat, Subject,
-        WriteOptions, WritePlan,
+        Cause, Conformance, Document, Effect, FitsLayout, Format, ImageSpec, Keyword, SampleFormat,
+        Subject, WriteOptions, WritePlan,
     };
 
     use super::common::appendix_a::{Record, Value, assert_every_record_parses};
@@ -179,6 +179,52 @@ mod fits {
     #[cfg(not(feature = "read"))]
     fn reread(_: &[u8], _: &[Native], _: &str) {}
 
+    /// Criteria 27, *The query and the write agree*, and 28, *No silent loss*, on a unit: the
+    /// plan is pure and its verdict the outcome, and its reread, diffed against
+    /// `WritePlan::document()` per category, differs exactly where a finding says.
+    #[cfg(feature = "read")]
+    fn agree(options: &WriteOptions, document: &Document, samples: &[Native], what: &str) {
+        super::common::agree::assert_query_and_write_agree(options, document, samples, what);
+    }
+
+    /// Without `read` there is no reread to diff.
+    #[cfg(not(feature = "read"))]
+    fn agree(_: &WriteOptions, _: &Document, _: &[Native], _: &str) {}
+
+    /// Criterion 53, *The setting moves nothing else*: a document whose `Strict` plan has no
+    /// finding with cause `Conformance` is written as the same bytes under `Lenient`. Returns
+    /// whether the unit is such a document.
+    fn the_setting_moves_nothing_else(
+        options: &WriteOptions,
+        document: &Document,
+        samples: &[Native],
+        strict: &[u8],
+        what: &str,
+    ) -> bool {
+        assert_eq!(options.conformance, Conformance::Strict, "{what}");
+        let plan = options.plan(document);
+        let named = plan
+            .report()
+            .findings()
+            .iter()
+            .any(|f| f.cause() == Some(Cause::Conformance));
+        if named {
+            return false;
+        }
+        let lenient = options.clone().with_conformance(Conformance::Lenient);
+        let bytes = write(
+            lenient.plan(document),
+            Sink::Sequential,
+            Supply::Whole,
+            samples,
+        );
+        assert!(
+            bytes == strict,
+            "{what}: Lenient writes other bytes than Strict"
+        );
+        true
+    }
+
     /// The names of a header's records, `END` excluded.
     fn names(records: &[Record]) -> Vec<&str> {
         records
@@ -286,6 +332,7 @@ mod fits {
     #[test]
     fn the_fits_product() {
         let mut units = 0;
+        let mut unmoved = 0;
         for layout in LAYOUTS {
             for images in IMAGE_COUNTS {
                 for keywords in DOCUMENT_KEYWORDS {
@@ -333,6 +380,7 @@ mod fits {
                             .map(|f| (f.effect(), f.cause()))
                             .collect();
                         assert_eq!(got, owned, "{case}: the document keywords' findings");
+                        agree(&options, &document, &samples, &case);
                         let mut reference: Option<Vec<u8>> = None;
                         for sink in SINKS {
                             for supply in SUPPLIES {
@@ -356,11 +404,21 @@ mod fits {
                                 units += 1;
                             }
                         }
+                        let reference = reference.expect("a unit was written");
+                        if the_setting_moves_nothing_else(
+                            &options, &document, &samples, &reference, &case,
+                        ) {
+                            unmoved += 1;
+                        }
                     }
                 }
             }
         }
         assert_eq!(units, 216);
+        assert!(
+            unmoved > 0,
+            "no unit of the product has a Strict plan without Conformance"
+        );
     }
 
     fn dataless(layout: FitsLayout, keywords: DocumentKeywords) -> bool {
@@ -457,9 +515,17 @@ mod fits {
                     let what = format!("{format:?}, fits_checksum = {checksum}, {sink:?} sink");
                     let document = Document::from(ImageSpec::new(5, 3, 3, format).expect("sizes"));
                     let samples = vec![seeded(format, 45, format.bytes().into())];
-                    let plan = options().with_fits_checksum(checksum).plan(&document);
+                    let options = options().with_fits_checksum(checksum);
+                    let plan = options.plan(&document);
                     assert!(!plan.is_refused(), "{what}: {}", plan.report());
+                    agree(&options, &document, &samples, &what);
                     let bytes = write(plan, sink, Supply::Whole, &samples);
+                    assert!(
+                        the_setting_moves_nothing_else(
+                            &options, &document, &samples, &bytes, &what
+                        ),
+                        "{what}: a Conformance finding on a plain image"
+                    );
                     let headers = assert_every_record_parses(&bytes, &what);
                     assert_eq!(headers.len(), 1, "{what}");
                     assert_eq!(integer(&headers[0], "NAXIS3"), Some(3), "{what}");
@@ -551,12 +617,10 @@ mod fits {
                         f.position() == Some(0)
                             && matches!(f.effect(), Effect::NotWritten | Effect::Altered)
                     });
-                    let bytes = write(
-                        plan,
-                        Sink::Sequential,
-                        Supply::Whole,
-                        &[Native::U8(vec![7])],
-                    );
+                    let samples = [Native::U8(vec![7])];
+                    agree(&options, &document, &samples, &what);
+                    let bytes = write(plan, Sink::Sequential, Supply::Whole, &samples);
+                    the_setting_moves_nothing_else(&options, &document, &samples, &bytes, &what);
                     let mut headers = assert_every_record_parses(&bytes, &what);
                     let back_tuple = card_reread(&bytes).as_ref().map(tuple);
                     let equal = back_tuple == Some(tuple(keyword));

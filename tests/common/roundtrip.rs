@@ -229,3 +229,624 @@ pub fn fits_pair(scaling: Option<Scaling>) -> Option<(u64, u64)> {
 pub fn pair_bits((bscale, bzero): (f64, f64)) -> Option<(u64, u64)> {
     Some((bscale.to_bits(), bzero.to_bits()))
 }
+
+// ------------------------------------------------------------------ the document diff
+
+/// The document against its reread, per category of § The losslessness query → What lossless
+/// means, per category: the diff criterion 27, *The query and the write agree*, and criterion
+/// 28, *No silent loss*, grade the findings against. It applies the equivalences the table
+/// adopts, and every other difference it returns, addressed where the finding that names it
+/// must stand. It knows the FITS target's cells; the XISF target's join it with the XISF
+/// writer.
+#[cfg(all(feature = "read", feature = "write"))]
+#[allow(unused_imports)] // each integration test binary uses a different subset
+pub use diff::{Address, Category, Difference, HEADER_ACCESSORS, Loss, diff_fits};
+
+#[cfg(all(feature = "read", feature = "write"))]
+mod diff {
+    use std::io::Cursor;
+
+    use astroframe::{
+        Bounds, BoundsUnavailable, ColorSpace, DisplayFunction, Document, Header, ImageReport,
+        ImageSpec, Keyword, Orientation, PixelStorage, Property, PropertyValue, Reader, Resolution,
+        SampleRange, Scaling,
+    };
+
+    use super::{Native, Tuple, tuple};
+
+    /// A row of the per-category table.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Category {
+        Samples,
+        Scaling,
+        Bounds,
+        ColorSpace,
+        ChannelLayout,
+        Cfa,
+        OtherAttributes,
+        Keywords,
+        Properties,
+        Document,
+    }
+
+    impl Category {
+        /// Whether `samples_lossless()` promises the category; `metadata_lossless()` promises
+        /// every other.
+        pub fn is_samples(self) -> bool {
+            matches!(self, Category::Samples | Category::Scaling)
+        }
+    }
+
+    /// Where the finding that names a difference stands. A scope of `None` is the document's,
+    /// and `Some(i)` image `i`'s; a position indexes that scope's list in
+    /// `WritePlan::document()`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Address {
+        /// `Subject::Samples` on image `i`.
+        Samples(usize),
+        /// `Subject::Attribute(name)` on image `i`.
+        Attribute(usize, &'static str),
+        /// `Subject::Keyword` at a position of a scope.
+        Keyword(Option<usize>, usize),
+        /// The reread holds keywords at a scope that no planned keyword rereads as: what an
+        /// `Altered` keyword, or one written without a part, rereads as.
+        Extra(Option<usize>),
+        /// `Subject::Property` at a position of a scope.
+        Property(Option<usize>, usize),
+        /// `Subject::Document`, on no image.
+        Document,
+        /// `Subject::Setting(name)`.
+        Setting(&'static str),
+    }
+
+    /// What a difference says of the item: whether the value stated is gone from the reread,
+    /// or rereads in another form the table counts as the same statement. A `Note` names only
+    /// the second; `NotWritten` and `Altered` only the first.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Loss {
+        /// The value stated does not reread.
+        Lost,
+        /// The value rereads, stated otherwise: a range read back as the format's default it
+        /// equals, cards the writer adds, keywords moved to another scope.
+        Restated,
+    }
+
+    /// One difference between the planned document and the reread.
+    #[derive(Clone, Debug)]
+    pub struct Difference {
+        pub loss: Loss,
+        pub category: Category,
+        pub address: Address,
+        pub what: String,
+    }
+
+    /// Every public accessor of `Header`, and where the diff grades it. A test pins this list
+    /// against the accessors `src/header.rs` defines, so an accessor added there fails until
+    /// the comparator says what it does with it.
+    pub const HEADER_ACCESSORS: [(&str, &str); 26] = [
+        ("format", "the target; a reread is of the format written"),
+        ("width", "channel layout"),
+        ("height", "channel layout"),
+        ("channels", "channel layout"),
+        ("geometry", "channel layout"),
+        ("sample_format", "samples"),
+        ("bounds", "bounds"),
+        ("scaling", "scaling"),
+        (
+            "row_order",
+            "keywords: FITS ROWORDER is a keyword the reader reports",
+        ),
+        ("orientation", "other attributes"),
+        ("offset", "other attributes"),
+        ("color_space", "colour space"),
+        ("pixel_storage", "channel layout"),
+        ("image_id", "other attributes: id"),
+        ("image_uuid", "other attributes: uuid"),
+        ("image_type", "other attributes"),
+        (
+            "channel_index",
+            "not metadata: the reader's channel selection",
+        ),
+        ("granularity", "not metadata: how the stored form is read"),
+        (
+            "decline_reason",
+            "document: a declined position is a position not reread",
+        ),
+        ("keywords", "keywords, per scope"),
+        ("keyword", "keywords: a lookup over the same list"),
+        ("properties", "properties, per scope"),
+        ("property", "properties: a lookup over the same list"),
+        ("cfa", "CFA"),
+        ("resolution", "other attributes"),
+        ("display_function", "other attributes"),
+    ];
+
+    /// The names the FITS writer owns: a card under one is the writer's, placed by its rules
+    /// and rendered from the image (a carried `INHERIT` directly after the mandatory cards), and
+    /// a caller's copy is judged as the fact it states, wherever it stood.
+    fn owned(name: &str) -> bool {
+        matches!(
+            name,
+            "SIMPLE"
+                | "INHERIT"
+                | "XTENSION"
+                | "BITPIX"
+                | "NAXIS"
+                | "PCOUNT"
+                | "GCOUNT"
+                | "EXTEND"
+                | "BSCALE"
+                | "BZERO"
+                | "CHECKSUM"
+                | "DATASUM"
+                | "END"
+        ) || name
+            .strip_prefix("NAXIS")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// Whether two values of a card the writer owns state the same fact: the same text, or the
+    /// same number.
+    fn same_fact(a: &str, b: &str) -> bool {
+        let (a, b) = (a.trim(), b.trim());
+        a == b || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if x == y)
+    }
+
+    /// A planned keyword and where it stands.
+    struct Planned<'a> {
+        scope: Option<usize>,
+        position: usize,
+        keyword: &'a Keyword,
+    }
+
+    fn listed(scope: Option<usize>, list: &[Keyword]) -> Vec<Planned<'_>> {
+        list.iter()
+            .enumerate()
+            .map(|(position, keyword)| Planned {
+                scope,
+                position,
+                keyword,
+            })
+            .collect()
+    }
+
+    /// Every position of `bytes`, read at `Limits::default()`: its header and samples.
+    fn read(bytes: &[u8]) -> Result<Vec<(Header, Native)>, String> {
+        let mut reader = Reader::seekable(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while reader.next_image().map_err(|e| e.to_string())? {
+            let header = reader.current_header().map_err(|e| e.to_string())?;
+            let samples = reader.read_samples().map_err(|e| e.to_string())?;
+            out.push((header, Native::from(samples)));
+        }
+        Ok(out)
+    }
+
+    /// The differences between `planned`, the document a FITS plan states, and the file
+    /// `bytes` it wrote, whose image `i` was supplied `written[i]` in the written format and
+    /// planned as `reports[i]`.
+    pub fn diff_fits(
+        planned: &Document,
+        reports: &[ImageReport],
+        bytes: &[u8],
+        written: &[Native],
+    ) -> Vec<Difference> {
+        let mut out = Vec::new();
+        let mut push = |loss, category, address, what: String| {
+            out.push(Difference {
+                loss,
+                category,
+                address,
+                what,
+            })
+        };
+        let positions = match read(bytes) {
+            Ok(positions) => positions,
+            Err(error) => {
+                push(
+                    Loss::Lost,
+                    Category::Document,
+                    Address::Document,
+                    format!("the reader refuses the file: {error}"),
+                );
+                return out;
+            }
+        };
+        let mut reread = Document::new();
+        for (i, (header, _)) in positions.iter().enumerate() {
+            if let Err(error) = reread.push_header(header) {
+                push(
+                    Loss::Lost,
+                    Category::Document,
+                    Address::Document,
+                    format!("position {i} does not describe: {error}"),
+                );
+                return out;
+            }
+        }
+        if positions.len() != planned.images().len() {
+            push(
+                Loss::Lost,
+                Category::Document,
+                Address::Document,
+                format!(
+                    "{} images reread, {} planned",
+                    positions.len(),
+                    planned.images().len()
+                ),
+            );
+        }
+        let images = planned.images().iter().zip(reports).zip(&positions);
+        for (i, ((spec, report), (header, samples))) in images.enumerate() {
+            image(i, spec, report, header, samples, written.get(i), &mut push);
+        }
+        keywords(planned, &reread, &mut push);
+        properties(None, planned.properties(), reread.properties(), &mut push);
+        for (i, (p, q)) in planned.images().iter().zip(reread.images()).enumerate() {
+            properties(Some(i), p.properties(), q.properties(), &mut push);
+        }
+        out
+    }
+
+    /// Every category of one image but its keywords and properties.
+    fn image(
+        i: usize,
+        spec: &ImageSpec,
+        report: &ImageReport,
+        header: &Header,
+        samples: &Native,
+        written: Option<&Native>,
+        push: &mut impl FnMut(Loss, Category, Address, String),
+    ) {
+        // Samples: § Sample encoding's round-trip statement, the flip in integer arithmetic.
+        if header.sample_format() != Some(report.stored_format()) {
+            push(
+                Loss::Lost,
+                Category::Samples,
+                Address::Samples(i),
+                format!(
+                    "image {i} rereads as {:?}, planned stored as {:?}",
+                    header.sample_format(),
+                    report.stored_format()
+                ),
+            );
+        } else if let Some(written) = written {
+            let want = if report.unsigned_offset() {
+                written.flipped()
+            } else {
+                written.clone()
+            };
+            if *samples != want {
+                push(
+                    Loss::Lost,
+                    Category::Samples,
+                    Address::Samples(i),
+                    format!("image {i}'s samples reread otherwise"),
+                );
+            }
+        }
+        // Scaling: the stated pair by its bits, absent and (1, 0) one statement, and the
+        // Table 11 pair under the flip.
+        let stated = match spec.scaling() {
+            Some(Scaling::Fits { bscale, bzero }) => (bscale, bzero),
+            _ => (1.0, 0.0),
+        };
+        let want = if report.unsigned_offset() {
+            let bits = report.stored_format().bytes() * 8;
+            (1.0, 2f64.powi(bits as i32 - 1))
+        } else {
+            stated
+        };
+        let got = match header.scaling() {
+            Some(Scaling::Fits { bscale, bzero }) => (bscale, bzero),
+            _ => (1.0, 0.0),
+        };
+        if (got.0.to_bits(), got.1.to_bits()) != (want.0.to_bits(), want.1.to_bits()) {
+            push(
+                Loss::Lost,
+                Category::Scaling,
+                Address::Samples(i),
+                format!("image {i} rereads the pair {got:?}, planned {want:?}"),
+            );
+        }
+        // Bounds: the stated range as the same two `f64`s, `Declared`; the format's default,
+        // or none, when none was stated.
+        let equal = |a: &SampleRange, b: &SampleRange| {
+            a.lo().to_bits() == b.lo().to_bits() && a.hi().to_bits() == b.hi().to_bits()
+        };
+        let bounds = match (spec.bounds, header.bounds()) {
+            (Some(stated), Bounds::Declared(got)) if equal(&stated, got) => None,
+            (Some(stated), Bounds::FormatDefault(got)) if equal(&stated, got) => {
+                Some(Loss::Restated)
+            }
+            (None, Bounds::FormatDefault(_))
+            | (None, Bounds::Unavailable(BoundsUnavailable::NoFormatDefault)) => None,
+            _ => Some(Loss::Lost),
+        };
+        if let Some(loss) = bounds {
+            push(
+                loss,
+                Category::Bounds,
+                Address::Attribute(i, "bounds"),
+                format!(
+                    "image {i} rereads bounds {:?}, planned {:?}",
+                    header.bounds(),
+                    spec.bounds
+                ),
+            );
+        }
+        // Colour space: `Gray` on one channel is what no statement means.
+        let channels = spec.channels();
+        let colour = |c: Option<ColorSpace>| match c {
+            Some(ColorSpace::Gray) if channels == 1 => None,
+            other => other,
+        };
+        if colour(spec.color_space) != colour(header.color_space()) {
+            push(
+                Loss::Lost,
+                Category::ColorSpace,
+                Address::Attribute(i, "color_space"),
+                format!(
+                    "image {i} rereads colour space {:?}, planned {:?}",
+                    header.color_space(),
+                    spec.color_space
+                ),
+            );
+        }
+        // Channel layout: the geometry exactly, and `Planar` is what no statement means.
+        let geometry = header.geometry().map(|g| (g.width, g.height, g.channels));
+        if geometry != Some((spec.width(), spec.height(), channels)) {
+            push(
+                Loss::Lost,
+                Category::ChannelLayout,
+                Address::Samples(i),
+                format!("image {i} rereads the geometry {geometry:?}"),
+            );
+        }
+        let storage = |s: Option<PixelStorage>| s.unwrap_or(PixelStorage::Planar);
+        if storage(spec.pixel_storage) != storage(header.pixel_storage()) {
+            push(
+                Loss::Lost,
+                Category::ChannelLayout,
+                Address::Attribute(i, "pixel_storage"),
+                format!(
+                    "image {i} rereads pixel storage {:?}, planned {:?}",
+                    header.pixel_storage(),
+                    spec.pixel_storage
+                ),
+            );
+        }
+        // CFA: the same pattern, width, height and name.
+        let cfa = |c: Option<&astroframe::Cfa>| {
+            c.map(|c| {
+                (
+                    c.pattern().to_owned(),
+                    c.width(),
+                    c.height(),
+                    c.name().map(str::to_owned),
+                )
+            })
+        };
+        if cfa(spec.cfa.as_ref()) != cfa(header.cfa()) {
+            push(
+                Loss::Lost,
+                Category::Cfa,
+                Address::Attribute(i, "cfa"),
+                format!("image {i} rereads the CFA {:?}", header.cfa()),
+            );
+        }
+        // Other attributes: each accessor's value, floats by bit pattern; a value equal bit
+        // for bit to the XISF default is what no statement means.
+        let mut other = |name: &'static str, same: bool| {
+            if !same {
+                push(
+                    Loss::Lost,
+                    Category::OtherAttributes,
+                    Address::Attribute(i, name),
+                    format!("image {i} rereads its {name} otherwise"),
+                );
+            }
+        };
+        let offset = |o: Option<f64>| o.unwrap_or(0.0).to_bits();
+        other("offset", offset(spec.offset) == offset(header.offset()));
+        let orientation = |o: Option<&Orientation>| o.cloned().unwrap_or(Orientation::Identity);
+        other(
+            "orientation",
+            orientation(spec.orientation.as_ref()) == orientation(header.orientation()),
+        );
+        other(
+            "image_type",
+            spec.image_type.as_ref() == header.image_type(),
+        );
+        other("id", spec.id.as_deref() == header.image_id());
+        other("uuid", spec.uuid.as_deref() == header.image_uuid());
+        let resolution = |r: Option<&Resolution>| {
+            let r = r.cloned().unwrap_or_default();
+            (
+                r.horizontal().to_bits(),
+                r.vertical().to_bits(),
+                format!("{:?}", r.unit()),
+            )
+        };
+        other(
+            "resolution",
+            resolution(spec.resolution.as_ref()) == resolution(header.resolution()),
+        );
+        let display = |d: Option<DisplayFunction>| {
+            let d = d.unwrap_or_default();
+            [
+                d.midtones(),
+                d.shadows(),
+                d.highlights(),
+                d.low_range(),
+                d.high_range(),
+            ]
+            .map(|c| [c.red_gray, c.green, c.blue, c.lightness].map(f64::to_bits))
+        };
+        other(
+            "display_function",
+            display(spec.display_function) == display(header.display_function()),
+        );
+    }
+
+    /// The keywords, scope by scope: those the writer does not own as the same tuples in
+    /// order, duplicates included; a copy of an owned card as the fact it states; the cards
+    /// the writer originates that restate the description as no difference.
+    fn keywords(
+        planned: &Document,
+        reread: &Document,
+        push: &mut impl FnMut(Loss, Category, Address, String),
+    ) {
+        let document = planned.keywords();
+        // A data-less primary holds the document keywords, and the reread has them as its
+        // document scope. Without one they are the first image's, after its own: the reading
+        // `FitsLayout::PrimaryImage` gives them, which its document `Note` names.
+        let in_primary = !reread.keywords().is_empty() || document.is_empty();
+        if !in_primary {
+            push(
+                Loss::Restated,
+                Category::Keywords,
+                Address::Document,
+                "the document keywords reread as the first image's".to_owned(),
+            );
+        } else if document.is_empty() && !reread.keywords().is_empty() {
+            push(
+                Loss::Restated,
+                Category::Document,
+                Address::Document,
+                "the reread holds a data-less primary the document does not state".to_owned(),
+            );
+        }
+        let mut scopes: Vec<(Option<usize>, Vec<Planned<'_>>, &[Keyword])> = Vec::new();
+        if in_primary {
+            scopes.push((None, listed(None, document), reread.keywords()));
+        }
+        for (i, spec) in planned.images().iter().enumerate() {
+            let mut list = listed(Some(i), spec.keywords());
+            if i == 0 && !in_primary {
+                list.extend(listed(None, document));
+            }
+            let got = reread.images().get(i).map_or(&[][..], |q| q.keywords());
+            scopes.push((Some(i), list, got));
+        }
+        let mut sums = false;
+        for (scope, list, got) in scopes {
+            compare(scope, &list, got, &mut sums, push);
+        }
+        if sums {
+            push(
+                Loss::Restated,
+                Category::Keywords,
+                Address::Setting("fits_checksum"),
+                "the reread holds CHECKSUM and DATASUM cards the document does not".to_owned(),
+            );
+        }
+    }
+
+    /// One reread scope against the planned keywords that land in it.
+    fn compare(
+        scope: Option<usize>,
+        list: &[Planned<'_>],
+        got: &[Keyword],
+        sums: &mut bool,
+        push: &mut impl FnMut(Loss, Category, Address, String),
+    ) {
+        let rest: Vec<Tuple> = got.iter().filter(|k| !owned(k.name())).map(tuple).collect();
+        let mut at = 0;
+        let mut extra = 0;
+        for p in list.iter().filter(|p| !owned(p.keyword.name())) {
+            let want = tuple(p.keyword);
+            match rest[at..].iter().position(|t| *t == want) {
+                Some(k) => {
+                    extra += k;
+                    at += k + 1;
+                }
+                None => push(
+                    Loss::Lost,
+                    Category::Keywords,
+                    Address::Keyword(p.scope, p.position),
+                    format!("{want:?} does not reread"),
+                ),
+            }
+        }
+        extra += rest.len() - at;
+        if extra > 0 {
+            push(
+                Loss::Lost,
+                Category::Keywords,
+                Address::Extra(scope),
+                format!("{extra} reread keywords of scope {scope:?} are not as planned"),
+            );
+        }
+        for p in list.iter().filter(|p| owned(p.keyword.name())) {
+            let k = p.keyword;
+            let rereads = got.iter().any(|g| {
+                g.name() == k.name()
+                    && same_fact(g.value(), k.value())
+                    && g.comment() == k.comment()
+            });
+            if !rereads {
+                push(
+                    Loss::Lost,
+                    Category::Keywords,
+                    Address::Keyword(p.scope, p.position),
+                    format!("the copy {:?} does not reread as its fact", tuple(k)),
+                );
+            }
+        }
+        let stated = |name: &str| list.iter().any(|p| p.keyword.name() == name);
+        if got
+            .iter()
+            .any(|g| matches!(g.name(), "CHECKSUM" | "DATASUM") && !stated(g.name()))
+        {
+            *sums = true;
+        }
+    }
+
+    /// A property as the reread compares it: (id, type, value, format, comment), a block value
+    /// by its bytes, dimensions and byte order.
+    fn property(p: &Property) -> String {
+        let value = match p.value() {
+            PropertyValue::Text(text) => format!("text {text:?}"),
+            PropertyValue::Bytes(b) => {
+                format!(
+                    "bytes {:?} {:?} {:?}",
+                    b.as_slice(),
+                    b.dimensions(),
+                    b.byte_order()
+                )
+            }
+            other => format!("{other:?}"),
+        };
+        format!(
+            "{} {:?} {value} {:?} {:?}",
+            p.id(),
+            p.property_type(),
+            p.format(),
+            p.comment()
+        )
+    }
+
+    /// One scope's properties, in order.
+    fn properties(
+        scope: Option<usize>,
+        planned: &[Property],
+        got: &[Property],
+        push: &mut impl FnMut(Loss, Category, Address, String),
+    ) {
+        let got: Vec<String> = got.iter().map(property).collect();
+        let mut at = 0;
+        for (position, p) in planned.iter().enumerate() {
+            let want = property(p);
+            match got[at..].iter().position(|g| *g == want) {
+                Some(k) => at += k + 1,
+                None => push(
+                    Loss::Lost,
+                    Category::Properties,
+                    Address::Property(scope, position),
+                    format!("{want} does not reread"),
+                ),
+            }
+        }
+    }
+}

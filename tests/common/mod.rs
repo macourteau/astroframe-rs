@@ -33,6 +33,10 @@ pub mod independent;
 #[cfg(feature = "write")]
 pub mod generate;
 
+// Criteria 27 and 28: the plan, the file it writes and a reread of it agree.
+#[cfg(all(feature = "read", feature = "write"))]
+pub mod agree;
+
 use astroframe::{Error, Granularity};
 
 // ------------------------------------------------------------------ grading
