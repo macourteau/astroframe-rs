@@ -923,6 +923,8 @@ impl<W: Write> Out<W> {
         let expected = self.start + self.written;
         seek(&mut self.sink, SeekFrom::Start(self.start + at))?;
         self.sink.write_all(bytes)?;
+        // Back by the distance, not to the absolute end: an appending sink would land at the
+        // expected position after an absolute seek too, and the check below would not see it.
         let now = seek(&mut self.sink, SeekFrom::Current(back))?;
         if now != expected {
             return Err(Fault::Io(io::Error::other(format!(

@@ -829,6 +829,55 @@ fn the_cards_may_open_a_header_block() {
     }
 }
 
+/// The cards are patched relative to where the sink stood when the writer was built: 1000
+/// bytes ahead of the unit are untouched, the unit is the one a fresh sink gets, and bytes the
+/// sink holds past the unit's end are still there.
+#[test]
+fn the_patch_is_relative_to_where_the_sink_began() {
+    let document = document(SampleFormat::U16, 2, true);
+    let all = samples_for(&document, 21);
+    let alone = write(&summed(), &document, &all, true, Supply::Whole);
+    let before: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+    let mut held = before.clone();
+    held.extend(std::iter::repeat_n(0xA5u8, alone.len() + 777));
+    let mut cursor = Cursor::new(held);
+    cursor.seek(SeekFrom::Start(1000)).expect("seeks");
+    let mut writer = plan(&summed(), &document)
+        .seekable(&mut cursor)
+        .expect("opens");
+    feed(&mut writer, &document, &all, Supply::Runs(5));
+    writer.finish().expect("finishes");
+    let bytes = cursor.into_inner();
+    assert_eq!(bytes[..1000], before[..]);
+    assert!(bytes[1000..1000 + alone.len()] == alone[..]);
+    assert!(bytes[1000 + alone.len()..].iter().all(|&b| b == 0xA5));
+    verify(&bytes[1000..1000 + alone.len()], "after 1000 bytes");
+}
+
+/// `DATASUM` follows the string padding like any string card: a data-less primary's `'0'` is
+/// padded to eight characters inside its quotes under `Eight` and written as it is under
+/// `Natural`. `CHECKSUM`, sixteen characters, is the same under both.
+#[test]
+fn datasum_follows_the_string_padding() {
+    let document = document(SampleFormat::U8, 1, true);
+    let all = samples_for(&document, 13);
+    for (padding, want) in [
+        (FitsStringPadding::Eight, "DATASUM = '0       '"),
+        (FitsStringPadding::Natural, "DATASUM = '0'"),
+    ] {
+        let options = summed().with_fits_string_padding(padding);
+        for seekable in [false, true] {
+            let bytes = write(&options, &document, &all, seekable, Supply::Whole);
+            verify(&bytes, &format!("{padding:?}"));
+            let primary = &hdus(&bytes)[0];
+            assert_eq!(
+                primary.record("DATASUM"),
+                Some(format!("{want:<80}").as_str())
+            );
+        }
+    }
+}
+
 /// The reader reports both cards as string keywords with the values written, and verifies
 /// neither: a file whose data unit no longer matches its `DATASUM` decodes as before.
 #[cfg(feature = "read")]
