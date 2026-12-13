@@ -2984,6 +2984,8 @@ mod bytes {
         fn the_pixel_data_and_fills_on_bytes_row() {
             let nan = f32::from_bits(0x7FA0_0001);
             let wide_nan = f64::from_bits(0xFFF0_0000_0000_0007);
+            let floats = [-0.0, nan];
+            let doubles = [f64::from_bits(1), wide_nan];
             let cases: [(SampleFormat, SampleSlice<'_>, Vec<u8>); 5] = [
                 (
                     SampleFormat::I16,
@@ -3002,12 +3004,12 @@ mod bytes {
                 ),
                 (
                     SampleFormat::F32,
-                    SampleSlice::F32(&[-0.0, nan]),
+                    SampleSlice::F32(&floats),
                     vec![0x80, 0, 0, 0, 0x7F, 0xA0, 0x00, 0x01],
                 ),
                 (
                     SampleFormat::F64,
-                    SampleSlice::F64(&[f64::from_bits(1), wide_nan]),
+                    SampleSlice::F64(&doubles),
                     [1u64.to_be_bytes(), 0xFFF0_0000_0000_0007u64.to_be_bytes()].concat(),
                 ),
             ];
