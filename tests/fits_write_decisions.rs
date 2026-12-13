@@ -3265,6 +3265,80 @@ mod reread {
         reader.current_header().expect("a header")
     }
 
+    /// Named fixture `hdus_per_advance`: the plan's `ReaderLimits` note at a cap, and what a
+    /// reader at that cap makes of the written file. A data-less primary is one HDU the walk
+    /// steps over to reach the first image, so a cap of 0 refuses it and a cap of 1 admits
+    /// it; a primary holding the image needs no step.
+    fn hdus_per_advance(layout: FitsLayout, cap: u32) -> (bool, Result<bool, Error>) {
+        let mut limits = Limits::default();
+        limits.hdus_per_advance = cap;
+        let options = fits(Strict).with_limits(limits).with_fits_layout(layout);
+        let document = Document::from(u16_image());
+        let noted = notes(&options, &document) == ["hdus_per_advance"];
+        let samples = astroframe::Samples::zeroed(SampleFormat::U16, 12);
+        let bytes = written(&options, &document, &[samples.as_slice()]);
+        let mut reader = astroframe::DecodeOptions::new()
+            .with_limits(limits)
+            .sequential(Cursor::new(bytes))
+            .expect("the primary header parses");
+        (noted, reader.next_image())
+    }
+
+    #[test]
+    fn hdus_per_advance_0_behind_a_data_less_primary_is_noted_and_refused() {
+        let (noted, advance) = hdus_per_advance(FitsLayout::Extensions, 0);
+        assert!(noted, "the ReaderLimits note");
+        let err = advance.expect_err("the cap trips");
+        assert_eq!(common::kind(&err), "LimitExceeded", "{err}");
+    }
+
+    #[test]
+    fn hdus_per_advance_1_behind_a_data_less_primary_is_not_noted_and_reads() {
+        let (noted, advance) = hdus_per_advance(FitsLayout::Extensions, 1);
+        assert!(!noted, "a ReaderLimits note");
+        assert!(advance.expect("the walk reaches the image"));
+    }
+
+    #[test]
+    fn hdus_per_advance_0_with_the_image_in_the_primary_is_not_noted_and_reads() {
+        let (noted, advance) = hdus_per_advance(FitsLayout::Derived, 0);
+        assert!(!noted, "a ReaderLimits note");
+        assert!(advance.expect("the primary is the image"));
+    }
+
+    /// A carried `INHERIT` card, `Lenient`: no finding, the plan conforming, and the extension
+    /// rereads with the scaling pair and the `row_order()` its own header states.
+    #[test]
+    fn a_carried_inherit_rereads_with_the_stated_pair_and_row_order() {
+        let rows = || string("ROWORDER", "TOP-DOWN");
+        let document = two(
+            with(u16_image(), &[rows()]),
+            with(u16_image(), &[lit("INHERIT", "T"), rows()]),
+        );
+        let plan = plan(&fits(Lenient), &document);
+        assert_eq!(on(&plan, Some(1), 0), []);
+        assert!(plan.report().is_conforming(), "{}", plan.report());
+        let samples = astroframe::Samples::zeroed(SampleFormat::U16, 12);
+        let bytes = written(
+            &fits(Lenient),
+            &document,
+            &[samples.as_slice(), samples.as_slice()],
+        );
+        let mut reader = Reader::sequential(Cursor::new(bytes)).expect("reads");
+        assert!(reader.next_image().expect("image 0"));
+        assert!(reader.next_image().expect("image 1"));
+        let header = reader.current_header().expect("a header");
+        assert!(
+            header.keywords().iter().any(|k| k.name() == "INHERIT"),
+            "the card is carried"
+        );
+        assert_eq!(fits_pair(header.scaling()), pair_bits((1.0, 32_768.0)));
+        assert_eq!(
+            header.row_order().and_then(|r| r.as_str()),
+            Some("TOP-DOWN")
+        );
+    }
+
     /// Whether a writer-owned copy agrees is the reader's lexers' verdict: each spelling of a
     /// caller's `BZERO` copy beside a `U16` image agrees with the Table 11 `bzero` of 2^15
     /// exactly when this crate's reader, given the same text in a file, reports that `bzero`.
