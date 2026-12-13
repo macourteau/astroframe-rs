@@ -5117,8 +5117,9 @@ mod fits_cards {
          refuses the whole header; not written";
     const GROUPS_T: &str = "GROUPS = T makes the data unit random groups (FITS 4.0 §6), and the \
          reader declines such an image; not written";
-    const BLANK_UNREAD: &str = "a BLANK that is not an integer the reader lexes, for which it \
-         declines the image (FITS 4.0 §4.4.2.5); not written";
+    const BLANK_UNREAD: &str = "the first BLANK of the header, the one the reader consults, \
+         is not an integer it lexes, for which it declines the image (FITS 4.0 §4.4.2.5); not \
+         written";
     const NO_NAME_FORM: &str = "a name outside FITS 4.0 §4.1.2.1 that no HIERARCH record gives \
          back and that the name field does not hold (at most eight characters, non-blank at both \
          ends, not END or CONTINUE); not written";
@@ -5515,6 +5516,8 @@ mod fits_cards {
         let mut placed: Vec<(Owned, FitsCard)> = Vec::new();
         let mut listed: Vec<FitsCard> = Vec::new();
         let mut judged: Vec<Option<Vec<Finding>>> = Vec::with_capacity(own.len());
+        // Whether a `BLANK` is written yet, across the image's keywords and then its guests.
+        let mut blank = false;
         for (at, keyword) in own.iter().enumerate() {
             let on = On { scope, at, keyword };
             match owned(keyword) {
@@ -5538,10 +5541,11 @@ mod fits_cards {
                     judged.push(Some(findings));
                 }
                 None => {
-                    let verdict = judge(on, hdu, lenient, pad, open);
+                    let verdict = judge(on, hdu, lenient, pad, open, blank);
                     if verdict.records > 0 {
                         records += verdict.records;
                         open = verdict.open;
+                        blank |= keyword.name() == "BLANK";
                         roworder |= keyword.name() == "ROWORDER";
                     }
                     listed.extend(verdict.card);
@@ -5582,10 +5586,11 @@ mod fits_cards {
                     GUEST_DISAGREES,
                 )),
                 None => {
-                    let verdict = judge(on, hdu, lenient, pad, open);
+                    let verdict = judge(on, hdu, lenient, pad, open, blank);
                     if verdict.records > 0 {
                         records += verdict.records;
                         open = verdict.open;
+                        blank |= keyword.name() == "BLANK";
                         // The primary's header holds the guests: a `ROWORDER` among them
                         // reaches an extension as the first image's own would.
                         roworder |= keyword.name() == "ROWORDER";
@@ -5839,8 +5844,37 @@ mod fits_cards {
         (measured, open)
     }
 
-    /// The rule tiers of a keyword the writer does not own, going to FITS.
-    fn judge(on: On<'_>, hdu: &Hdu, lenient: bool, pad: bool, open: bool) -> Judged {
+    /// Whether the `HIERARCH` record of `keyword`'s name cannot hold its value or its comment
+    /// where the name-field form holds it.
+    fn hierarch_loses(keyword: &Keyword, pad: bool) -> bool {
+        let value = if keyword.value_kind() == ValueKind::CharacterString {
+            Value::String(keyword.value())
+        } else {
+            Value::Bare(keyword.value())
+        };
+        let holds = |name: Name<'_>| {
+            let card = |comment| Card {
+                name,
+                value,
+                comment,
+                mandatory: false,
+                pad,
+                spans: true,
+            };
+            let value = lay_out(&card(None)).is_ok();
+            let comment = keyword
+                .comment()
+                .is_none_or(|text| lay_out(&card(Some(text))).is_ok_and(|l| l.comment));
+            (value, comment)
+        };
+        let (hierarch_value, hierarch_comment) = holds(Name::Hierarch(keyword.name()));
+        let (field_value, field_comment) = holds(Name::Field(keyword.name()));
+        (field_value && !hierarch_value) || (field_comment && !hierarch_comment)
+    }
+
+    /// The rule tiers of a keyword the writer does not own, going to FITS. `blank` says
+    /// whether the HDU already writes a `BLANK`: the reader consults the first alone.
+    fn judge(on: On<'_>, hdu: &Hdu, lenient: bool, pad: bool, open: bool, blank: bool) -> Judged {
         let keyword = on.keyword;
         let name = keyword.name();
         let kind = keyword.value_kind();
@@ -5857,7 +5891,7 @@ mod fits_cards {
         if name == "GROUPS" && lexed(keyword).and_then(lex_logical) == Some(true) {
             return Judged::lost(on.lost(Cause::TargetFormat, GROUPS_T));
         }
-        if name == "BLANK" && lexed(keyword).is_some_and(|v| lex_integer(v).is_none()) {
+        if name == "BLANK" && !blank && lexed(keyword).is_some_and(|v| lex_integer(v).is_none()) {
             return Judged::lost(on.lost(Cause::TargetFormat, BLANK_UNREAD));
         }
         if is_commentary_name(name) {
@@ -5869,9 +5903,12 @@ mod fits_cards {
             return commentary(on, lenient, open, by_name);
         }
 
-        // The name's form: the field, a `HIERARCH` record, or the name-field fallback.
+        // The name's form: the field, a `HIERARCH` record, or the name-field fallback, which
+        // `Lenient` also takes where the `HIERARCH` record would lose what the field keeps.
         let field = is_name(name);
-        let hierarch = !field && holds_hierarch(name);
+        let hierarch = !field
+            && holds_hierarch(name)
+            && !(lenient && name_field_holds(name) && hierarch_loses(keyword, pad));
         let fallback = !field && !hierarch;
         if fallback && !name_field_holds(name) {
             return Judged::lost(on.lost(Cause::TargetFormat, NO_NAME_FORM));

@@ -922,6 +922,37 @@ fn groups_t_and_an_unreadable_blank_are_never_written() {
     assert_eq!(alone(Strict, lit("BLANK", "99999")), []);
 }
 
+/// The reader consults the first `BLANK` an image's header holds and no other, so only the
+/// first written is held to `lex_integer`: a later one is an ordinary keyword, which the type
+/// rule holds like any reserved keyword (`Strict` leaves it out, `Lenient` writes it
+/// `NonConforming`). A `BLANK` the rule leaves out makes the next one the first.
+#[test]
+fn only_the_first_blank_is_the_one_the_reader_consults() {
+    for conformance in BOTH {
+        let typed = if conformance == Strict {
+            LOST_CONF
+        } else {
+            NONCONF
+        };
+        let after_an_integer = [lit("BLANK", "5"), lit("BLANK", "5.0")];
+        assert_eq!(judged(conformance, &after_an_integer, 0), []);
+        assert_eq!(judged(conformance, &after_an_integer, 1), [typed]);
+        // `structural_value` passes over a string `BLANK` and consults nothing. `Lenient`
+        // writes the string, so the later one is ordinary; `Strict` leaves the string out by
+        // its type, which makes the later one the first.
+        let after_a_string = [string("BLANK", "x"), lit("BLANK", "5.0")];
+        let later = if conformance == Strict {
+            LOST_TF
+        } else {
+            typed
+        };
+        assert_eq!(judged(conformance, &after_a_string, 1), [later]);
+        let after_one_left_out = [lit("BLANK", "5.0"), lit("BLANK", "x")];
+        assert_eq!(judged(conformance, &after_one_left_out, 0), [LOST_TF]);
+        assert_eq!(judged(conformance, &after_one_left_out, 1), [LOST_TF]);
+    }
+}
+
 /// A name outside section 4.1.2.1 that no `HIERARCH` record gives back and that the name field
 /// does not hold, valued or commentary, has no form under either value.
 #[test]
@@ -1181,6 +1212,65 @@ fn a_hierarch_name_is_a_note_under_both_values() {
         assert_eq!(
             alone(conformance, lit("LONGER NAME", "1").with_comment(&comment)),
             [LOST_TF]
+        );
+    }
+}
+
+/// The records `keyword` is written in, alone on a `UInt16` image, under `conformance`.
+fn written(conformance: Conformance, keyword: Keyword) -> Vec<String> {
+    let document = Document::from(with(u16_image(), &[keyword]));
+    let mut writer = fits(conformance)
+        .plan(&document)
+        .sequential(Vec::new())
+        .expect("opens");
+    writer
+        .write_image(astroframe::SampleSlice::U16(&[0; 12]))
+        .expect("writes");
+    let (bytes, _) = writer.finish().expect("finishes");
+    bytes
+        .chunks(80)
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect()
+}
+
+/// A name the `HIERARCH` record holds, beside a value or comment that only the name-field form
+/// holds: `Lenient` writes the name-field form, `NonConforming` as every name-field name is, and
+/// keeps all of it; `Strict` writes the `HIERARCH` form with its fit, the comment alone
+/// `NotWritten` and a value by the value rules. A name the field does not hold keeps the
+/// `HIERARCH` fit under both.
+#[test]
+fn lenient_takes_the_name_field_form_where_hierarch_cannot_hold_the_item() {
+    // `ET CHIP = 1 / ` is 14 bytes and leaves 66 for the comment; `HIERARCH ET CHIP=1/`
+    // leaves 61.
+    let comment = "c".repeat(66);
+    let commented = lit("ET CHIP", "1").with_comment(&comment);
+    assert_eq!(alone(Lenient, commented.clone()), [NONCONF]);
+    let records = written(Lenient, commented.clone());
+    assert!(
+        records.contains(&format!("ET CHIP = 1 / {comment}")),
+        "{records:?}"
+    );
+    assert_eq!(alone(Strict, commented.clone()), [LOST_TF]);
+    let records = written(Strict, commented);
+    assert!(
+        records
+            .iter()
+            .any(|r| r.starts_with("HIERARCH ET CHIP = 1")),
+        "{records:?}"
+    );
+    // A 70-byte value fills the name-field record and no `HIERARCH` record.
+    let long = lit("ET CHIP", &"1".repeat(70));
+    assert_eq!(alone(Lenient, long.clone()), [NONCONF]);
+    assert!(written(Lenient, long.clone()).contains(&format!("ET CHIP = {}", "1".repeat(70))));
+    assert_eq!(alone(Strict, long), [LOST_TF]);
+    // Where `HIERARCH` holds everything, it is the form under both values.
+    for conformance in BOTH {
+        assert_eq!(
+            alone(
+                conformance,
+                lit("ET CHIP", "1").with_comment(&"c".repeat(61))
+            ),
+            [NOTE_TF]
         );
     }
 }

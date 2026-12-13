@@ -255,3 +255,83 @@ fn a_lenient_fits_copy_of_every_moved_rule_drops_nothing() {
     );
     assert_rereads_as_the_source(&source, &bytes);
 }
+
+/// A `copy_lenient` reproducer: a name outside the keyword alphabet in
+/// the name field, beside a comment its 80-byte record holds and the `HIERARCH` record of the
+/// same name does not. `Lenient` keeps the name-field form, so the copy rereads as the source;
+/// `Strict` keeps the `HIERARCH` form, and the comment alone is not written.
+#[test]
+fn a_lenient_copy_keeps_the_name_field_form_where_hierarch_drops_the_comment() {
+    let comment = format!("CCD-1' / the chip{}HISTORY calibr", " ".repeat(38));
+    let record = format!("ET CHIP = /{comment}");
+    assert_eq!(record.len(), 80);
+    let source = file(&[Hdu::primary()
+        .image_2d(8, 1, 1)
+        .raw(record.as_bytes())
+        .data_u8(&[7])]);
+    let (plan, bytes) = copy(&source, Conformance::Lenient);
+    let losses: Vec<_> = plan
+        .report()
+        .findings()
+        .iter()
+        .filter(|f| matches!(f.effect(), Effect::NotWritten | Effect::Altered))
+        .collect();
+    assert!(losses.is_empty(), "{}", plan.report());
+    assert!(
+        !plan.report().is_conforming(),
+        "the name field holds a blank"
+    );
+    assert_rereads_as_the_source(&source, &bytes);
+
+    let (plan, bytes) = copy(&source, Conformance::Strict);
+    let effects: Vec<_> = plan
+        .report()
+        .findings()
+        .iter()
+        .map(|f| (f.effect(), f.cause()))
+        .collect();
+    assert_eq!(
+        effects,
+        [(Effect::NotWritten, Some(astroframe::Cause::TargetFormat))]
+    );
+    let written = &read(&bytes)[0].0;
+    let chip = written.keyword("ET CHIP").expect("the keyword");
+    assert_eq!(chip.comment(), None);
+    assert!(
+        bytes
+            .chunks(80)
+            .any(|r| r.starts_with(b"HIERARCH ET CHIP = ")),
+        "Strict writes the HIERARCH form"
+    );
+}
+
+/// The other `copy_lenient` reproducer: the reader consults the first `BLANK` alone, so a
+/// later one whose value no integer lexes is an ordinary keyword. `Lenient` writes it, and the
+/// copy rereads as the source; `Strict` holds it to its type, as any reserved keyword.
+#[test]
+fn a_later_blank_the_reader_does_not_consult_is_an_ordinary_keyword() {
+    let source = file(&[Hdu::primary()
+        .image_2d(16, 2, 1)
+        .card("BLANK", "5")
+        .raw(b"BLANK   =                    5                        *")
+        .data_i16(&[1, -2])]);
+    let effects = |plan: &WritePlan| -> Vec<_> {
+        plan.report()
+            .findings()
+            .iter()
+            .filter(|f| f.position() == Some(6))
+            .map(|f| (f.effect(), f.cause()))
+            .collect()
+    };
+    let (plan, bytes) = copy(&source, Conformance::Lenient);
+    assert_eq!(
+        effects(&plan),
+        [(Effect::NonConforming, Some(astroframe::Cause::Conformance))]
+    );
+    assert_rereads_as_the_source(&source, &bytes);
+    let (plan, _) = copy(&source, Conformance::Strict);
+    assert_eq!(
+        effects(&plan),
+        [(Effect::NotWritten, Some(astroframe::Cause::Conformance))]
+    );
+}
