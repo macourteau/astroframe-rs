@@ -190,6 +190,20 @@ pub fn assert_same_samples(got: impl Into<Native>, want: impl Into<Native>, what
     }
 }
 
+/// The rule for native samples across formats: `U8`, `F32` and `F64` reread as the same type,
+/// every sample `to_bits()` equal; an image under a Table 11 pair rereads as its counterpart,
+/// and `want` is flipped here, in integer arithmetic, so that the integer each sample denotes
+/// is compared and the crate is never asked to flip it. The normalized half of the rule is the
+/// caller's, through [`super::assert_same_bits`], since it needs the reader.
+#[track_caller]
+pub fn assert_crossed_samples(got: &Native, want: &Native, what: &str) {
+    if got.format() == want.format() {
+        assert_same_samples(got.clone(), want.clone(), what);
+    } else {
+        assert_same_samples(got.clone(), want.flipped(), &format!("{what}, flipped"));
+    }
+}
+
 /// A keyword as the reader reports it: (name, value text, `ValueKind`, comment).
 pub type Tuple = (String, String, ValueKind, Option<String>);
 
@@ -954,6 +968,21 @@ mod diff {
         }
     }
 
+    /// The `Metadata` properties an XISF writer generates (§11.4), whose copies describe how a
+    /// source was encoded.
+    const GENERATED: [&str; 10] = [
+        "XISF:CreationTime",
+        "XISF:CreatorApplication",
+        "XISF:CreatorModule",
+        "XISF:CreatorOS",
+        "XISF:CompressionCodecs",
+        "XISF:CompressionLevel",
+        "XISF:ChecksumAlgorithms",
+        "XISF:BlockAlignmentSize",
+        "XISF:MaxInlineBlockSize",
+        "XISF:OutputHints",
+    ];
+
     /// A property as the reread compares it: (id, type, value, format, comment), a block value
     /// by its bytes, dimensions and byte order.
     fn property(p: &Property) -> String {
@@ -989,10 +1018,18 @@ mod diff {
         let mut at = 0;
         for (position, p) in planned.iter().enumerate() {
             let want = property(p);
+            // A copy of a property an XISF writer generates states a fact about the source's
+            // header and encoder, which the output does not have: compared as that fact, it is
+            // restated whatever the reread holds under its identifier.
+            let loss = if scope.is_none() && GENERATED.contains(&p.id()) {
+                Loss::Restated
+            } else {
+                Loss::Lost
+            };
             match got[at..].iter().position(|g| *g == want) {
                 Some(k) => at += k + 1,
                 None => push(
-                    Loss::Lost,
+                    loss,
                     Category::Properties,
                     Address::Property(scope, position),
                     format!("{want} does not reread"),
