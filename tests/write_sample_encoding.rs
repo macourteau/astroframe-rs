@@ -204,6 +204,12 @@ fn every_row_of_the_sample_encoding_table_holds() {
                             "Unsupported"
                         };
                         assert_eq!(kind(&error), want, "{case}");
+                        // And the opener returns the same class.
+                        let opened = WriteOptions::new(target)
+                            .plan(&Document::from(image.clone()))
+                            .sequential(Vec::new());
+                        let error = opened.map(drop).expect_err("refused");
+                        assert_eq!(kind(&error), want, "{case}: the opener");
                     }
                     Row::Held {
                         stored,
