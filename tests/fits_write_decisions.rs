@@ -2665,6 +2665,66 @@ mod bytes {
             assert_eq!(records[5..7], want, "({bscale}, {bzero})");
         }
     }
+
+    /// The `HIERARCH` record tries its three shapes in order; both scaling cards are written
+    /// for a pair other than (1, 0), `BZERO = 0` included; a caller's `BSCALE = 1` and
+    /// `BZERO = 0` are written as its cards; and a caller's `NAXIS3 = 1` beside one channel
+    /// makes no third axis.
+    #[test]
+    fn hierarch_shapes_scaling_cards_and_a_degenerate_axis() {
+        let mut keywords: Vec<Keyword> = [50, 51, 52, 53, 54]
+            .iter()
+            .map(|&n| string("ESO DET CHIP", "x").with_comment(&"c".repeat(n)))
+            .collect();
+        keywords.push(lit("NAXIS3", "1"));
+        let spec = with(
+            ImageSpec::new(1, 1, 1, SampleFormat::I16).expect("sizes"),
+            &keywords,
+        )
+        .with_fits_scaling(2.0, 0.0)
+        .expect("pair");
+        let bytes = written(
+            &fits(Strict),
+            &Document::from(spec),
+            &[SampleSlice::I16(&[0])],
+        );
+        let c = |n: usize| "c".repeat(n);
+        assert_eq!(
+            headers(&bytes)[0],
+            [
+                "SIMPLE  =                    T".to_owned(),
+                "BITPIX  =                   16".to_owned(),
+                "NAXIS   =                    2".to_owned(),
+                "NAXIS1  =                    1".to_owned(),
+                "NAXIS2  =                    1".to_owned(),
+                "BSCALE  =                    2".to_owned(),
+                "BZERO   =                    0".to_owned(),
+                format!("HIERARCH ESO DET CHIP = 'x' / {}", c(50)),
+                format!("HIERARCH ESO DET CHIP = 'x'/{}", c(51)),
+                format!("HIERARCH ESO DET CHIP = 'x'/{}", c(52)),
+                format!("HIERARCH ESO DET CHIP='x'/{}", c(53)),
+                format!("HIERARCH ESO DET CHIP='x'/{}", c(54)),
+                "END".to_owned(),
+            ]
+        );
+        let spec = with(
+            ImageSpec::new(1, 1, 1, SampleFormat::I16).expect("sizes"),
+            &[lit("BSCALE", "1"), lit("BZERO", "0")],
+        );
+        let bytes = written(
+            &fits(Strict),
+            &Document::from(spec),
+            &[SampleSlice::I16(&[0])],
+        );
+        assert_eq!(
+            headers(&bytes)[0][5..],
+            [
+                "BSCALE  =                    1",
+                "BZERO   =                    0",
+                "END"
+            ]
+        );
+    }
 }
 
 /// What the bytes read back as through this crate's reader: the same-format round trip for

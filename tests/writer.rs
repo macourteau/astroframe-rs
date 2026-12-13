@@ -984,3 +984,39 @@ fn a_failed_flush_in_finish_is_io() {
     let error = writer.finish().expect_err("the flush fails");
     assert_eq!(kind(&error), "Io", "{error}");
 }
+
+/// `write` is forward-only whatever its sink can do, and a file the caller created before a
+/// refused `write` is still there; `create` leaves no other file beside the one it writes.
+#[test]
+fn write_never_seeks_and_create_leaves_one_file() {
+    let (sink, log) = Recording::new();
+    fits()
+        .write(sink, &small(), SampleSlice::U16(&ramp(15)))
+        .expect("writes");
+    assert!(
+        log.borrow()
+            .calls
+            .iter()
+            .all(|c| !matches!(c, Call::Seek(_)))
+    );
+
+    let scratch = Scratch::new("write-file");
+    let path = scratch.path("callers.fits");
+    let file = std::fs::File::create(&path).expect("the caller's file");
+    let refused = Document::from(u16_spec(5, 3, 1).with_fits_scaling(0.5, 0.0).expect("pair"));
+    fits()
+        .write(file, &refused, SampleSlice::U16(&ramp(15)))
+        .expect_err("refused");
+    assert!(path.exists());
+
+    let written = scratch.path("written.fits");
+    fits()
+        .write_file(&written, &small(), SampleSlice::U16(&ramp(15)))
+        .expect("writes");
+    let mut names: Vec<_> = std::fs::read_dir(&scratch.0)
+        .expect("lists")
+        .map(|e| e.expect("an entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["callers.fits", "written.fits"]);
+}
