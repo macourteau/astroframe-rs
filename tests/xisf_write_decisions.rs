@@ -2236,6 +2236,52 @@ mod same_format {
         }
     }
 
+    /// The creator statements and the creation time reread as stated, as `Metadata`
+    /// properties; an unstated `creator_os` writes no `XISF:CreatorOS`; two writes with a
+    /// stated time are byte-identical.
+    #[test]
+    fn the_creator_statements_reread_as_stated() {
+        let document = Document::from(u8_image());
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let reread = |options: &WriteOptions| {
+            let bytes = super::written::unit(options, &document);
+            let mut reader = Reader::seekable(Cursor::new(bytes)).expect("reads");
+            assert!(reader.next_image().expect("an image"));
+            let header = reader.current_header().expect("a header");
+            let value = |id: &str| {
+                header.property(id).map(|p| match p.value() {
+                    astroframe::PropertyValue::Text(t) => t.to_string(),
+                    other => panic!("{id}: {other:?}"),
+                })
+            };
+            (
+                value("XISF:CreatorApplication"),
+                value("XISF:CreationTime"),
+                value("XISF:CreatorOS"),
+            )
+        };
+        for conformance in BOTH {
+            let stated = xisf(conformance)
+                .with_creator_application("stacker 2.1")
+                .with_creation_time(time)
+                .with_creator_os("Haiku R1");
+            assert_eq!(
+                reread(&stated),
+                (
+                    Some("stacker 2.1".to_owned()),
+                    Some("2001-09-09T01:46:40Z".to_owned()),
+                    Some("Haiku R1".to_owned())
+                )
+            );
+            let unstated = xisf(conformance).with_creation_time(time);
+            assert_eq!(reread(&unstated).2, None);
+            assert_eq!(
+                super::written::unit(&stated, &document),
+                super::written::unit(&stated, &document)
+            );
+        }
+    }
+
     fn unit_of(document: &Document, conformance: Conformance) -> Vec<u8> {
         super::written::unit(&super::written::stated(conformance), document)
     }
