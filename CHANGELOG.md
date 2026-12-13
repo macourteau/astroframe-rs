@@ -182,6 +182,20 @@ release that ships the writer, and the version stays 0.4.1 until then.
   `trim_end_lossy`, moved to `src/keyword_text.rs` with their bodies unchanged, so the plan asks that split of the records it lays out. No
   decoded output moves: no function the reader calls changed body, and the suite under
   `--all-features` and under `fits,xisf` passes as it did.
+- The XISF half of the write plan, under `write` and `xisf`. The plan notes what an XISF
+  output reports differently from the document: document keywords, which XISF writes under
+  every image, keywords without a comment, which are written with an empty one, properties at
+  both scopes, which a reread merges, and the `XISF:` `Metadata` properties the writer
+  generates. Every keyword and property passes through the rule
+  tiers, the image attributes are judged against XISF §11.5, and the block settings are resolved
+  as they fall on each image. The header is counted by `xisf/encode.rs` without being rendered,
+  and its closed bound `F + 20n` is the `H` of an XISF residency. Every size is computed in
+  checked `u64`, and the output is measured against `WriteOptions::limits` as the reader
+  measures it. The strict scalar predicates the plan uses sit beside the reader's lexers in
+  `src/xisf/scalars.rs`, gated on `write`, and the XISF item size of a property type moved onto
+  `PropertyType` with its body unchanged, so the plan and the reader read one table. No decoded
+  output moves: no function the reader calls changed body, and the suite under
+  `--all-features` and under `fits,xisf` passes as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
   edits the plan's copy of the document before any rule runs, and
   `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and
