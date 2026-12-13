@@ -642,7 +642,7 @@ fn physical_values_at_32_and_64_bits_and_in_the_floats() {
     assert!(matches!(nan, Samples::F64(ref v) if v[0].is_nan()));
     // `F64` narrows to 24 bits, and past `f32::MAX` to an infinity.
     let f64s = [
-        1.0 + 2f64.powi(-30),
+        f64::from_bits(0x3FF0_0000_0040_0000), // 1 + 2^-30
         -0.0,
         1e300,
         -1e300,
