@@ -1357,9 +1357,8 @@ fn xisf_layout(
         fill: first - header_end,
         end: first,
     }];
-    // Attached property blocks precede the pixel blocks (`Header::attachments`).
-    let pixels = laid_out.positions.len() - header.images.len().min(laid_out.positions.len());
-    let positions = &laid_out.positions[pixels..];
+    // The opener admits no attached property block, so every attachment is a pixel block.
+    let positions = &laid_out.positions;
     if positions.len() != header.images.len() {
         return Err(Observed::Attachments {
             images: header.images.len() as u64,
@@ -1670,7 +1669,7 @@ enum Observed {
     /// The XISF layout took `steps` steps over `blocks` attached blocks, past `19n + 1`.
     #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
     Convergence { steps: u64, blocks: u64 },
-    /// The XISF layout placed another number of pixel blocks than the unit has images.
+    /// The XISF layout placed another number of blocks than the unit has images.
     #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
     Attachments { images: u64, placed: u64 },
     /// The XISF header renders another length than the layout fixed.
@@ -1753,10 +1752,9 @@ impl fmt::Display for Observed {
                  at most {}",
                 blocks.saturating_mul(19).saturating_add(1)
             ),
-            Observed::Attachments { images, placed } => write!(
-                f,
-                "the layout placed {placed} pixel blocks for {images} images"
-            ),
+            Observed::Attachments { images, placed } => {
+                write!(f, "the layout placed {placed} blocks for {images} images")
+            }
             Observed::HeaderLength { rendered, laid_out } => write!(
                 f,
                 "the rendered header is {rendered} bytes and the layout fixed {laid_out}"
@@ -2111,8 +2109,8 @@ impl fmt::Display for Failure {
 #[cfg(doctest)]
 struct WriterShape;
 
-// The internal checks a write reaches are FITS's: an XISF plan is not written by this version,
-// and a build without `fits` refuses every FITS plan before a writer exists.
+// The FITS checks need `fits`, since a build without it refuses every FITS plan before a writer
+// exists; the XISF checks, in `xisf_tests` below, need `xisf` for the same reason.
 #[cfg(all(test, feature = "fits"))]
 mod tests {
     use std::io::{self, Write};
@@ -2701,5 +2699,282 @@ mod tests {
             other => panic!("{other:?}"),
         }
         writer.finish().expect("finishes");
+    }
+}
+
+#[cfg(all(test, feature = "xisf"))]
+mod xisf_tests {
+    use std::io::{self, Write};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::{POISONED, Writer};
+    use crate::error::Error;
+    use crate::header::Format;
+    use crate::metadata::{Cfa, Keyword, Property, PropertyType};
+    use crate::samples::{SampleFormat, SampleSlice};
+    use crate::spec::{Document, ImageSpec};
+    use crate::write::{SampleConverter, WriteOptions, WritePlan};
+
+    /// A sink that records every call made on it.
+    #[derive(Default)]
+    struct Recording {
+        bytes: Vec<u8>,
+        calls: usize,
+    }
+
+    impl Write for Recording {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.calls += 1;
+            Ok(())
+        }
+    }
+
+    /// One text in every field of the document and the options that holds text on an XISF
+    /// target this version writes, and none of it may reach the message. A block-valued
+    /// property is not among them: the openers refuse one on XISF.
+    const SENTINEL: &str = "SENTINEL-OBSERVATORY-49.3N";
+
+    /// The samples' sentinel: a value no number of the message is.
+    const SAMPLE: u16 = 48_879;
+
+    fn document() -> Document {
+        let mut spec = ImageSpec::new(5, 3, 1, SampleFormat::U16).expect("sizes");
+        spec.id = Some(SENTINEL.into());
+        spec.uuid = Some(SENTINEL.into());
+        spec.keywords_mut()
+            .push(Keyword::string("OBSERVER", SENTINEL).with_comment(SENTINEL));
+        spec.keywords_mut()
+            .push(Keyword::commentary("HISTORY", SENTINEL));
+        spec.properties_mut().push(
+            Property::new("Observation:Location:Name", PropertyType::String, SENTINEL)
+                .with_comment(SENTINEL),
+        );
+        spec.cfa = Some(Cfa::new(SENTINEL, SENTINEL.len() as u32, 1).with_name(SENTINEL));
+        let mut document = Document::from(spec);
+        document
+            .keywords_mut()
+            .push(Keyword::string("ORIGIN", SENTINEL));
+        document.properties_mut().push(Property::new(
+            "Observation:Object:Name",
+            PropertyType::String,
+            SENTINEL,
+        ));
+        document
+    }
+
+    /// Lenient, so that the sentinel CFA pattern is written; a stated time, so that the header
+    /// is the same in every test.
+    fn options() -> WriteOptions {
+        WriteOptions::new(Format::Xisf)
+            .with_conformance(crate::write::Conformance::Lenient)
+            .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .with_creator_application(SENTINEL)
+            .with_creator_os(SENTINEL)
+            .with_metadata_converter(SENTINEL, |_, _| {})
+            .with_sample_converter(SampleConverter::new(SENTINEL, |_, _| {
+                crate::write::Conversion::unchanged()
+            }))
+    }
+
+    fn plan() -> WritePlan {
+        let plan = options().plan(&document());
+        assert!(!plan.is_refused(), "{}", plan.report());
+        assert!(plan.admit().is_ok());
+        plan
+    }
+
+    /// The message a failed check on the sentinel's plan gives, with what this build supplies
+    /// spliced in.
+    fn expected(check: &str, observed: &str, sink: &str, supply: &str) -> String {
+        let features: Vec<&str> = [
+            ("read", cfg!(feature = "read")),
+            ("write", cfg!(feature = "write")),
+            ("fits", cfg!(feature = "fits")),
+            ("xisf", cfg!(feature = "xisf")),
+            ("checksum", cfg!(feature = "checksum")),
+        ]
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(name, _)| *name)
+        .collect();
+        format!(
+            "astroframe internal check failed: {check}: {observed}. This is a defect in \
+             astroframe, not in the calling program, its data or the sink. The output is \
+             incomplete and must be discarded. Please report it at \
+             https://github.com/macourteau/astroframe-rs/issues and paste this message whole. It \
+             carries what the report needs: astroframe {}; features {}; {}-{}, {}-bit; target \
+             XISF; options format=Xisf conformance=Lenient limits=default compression=none \
+             checksum=none byte_order=Little location=Attachment block_alignment=0 \
+             max_inline_block_bytes=0 creator_application=set creator_os=set \
+             creation_time=set fits_layout=Derived fits_string_padding=Eight \
+             fits_checksum=false metadata-converters=1 sample-converters=1 observer=none; sink \
+             {sink}, supply {supply}; images 1: 5x3x1 U16>U16 planar planar 2kw 1pr. Do not \
+             add pixel data, the input or output file, or any keyword, property or attribute \
+             text: they can carry observatory coordinates.",
+            env!("CARGO_PKG_VERSION"),
+            features.join(","),
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            usize::BITS,
+        )
+    }
+
+    fn message(error: &Error) -> String {
+        match error {
+            Error::Io(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::Other);
+                e.to_string()
+            }
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    /// `xisf-layout-convergence`, tripped by a header the plan counted one byte long: the
+    /// layout fixes a header a byte longer than the one rendered, the opener finds it before
+    /// any byte reaches the sink, and the error is `Io` with the fixed message.
+    #[test]
+    fn layout_convergence_is_io_before_the_header() {
+        let mut counted = plan();
+        counted.xisf.as_mut().expect("an XISF header").counted += 1;
+        let mut writer = Writer::from_plan(counted, Recording::default(), None, 0).expect("opens");
+        let laid_out = writer.hdus[0].header - 16;
+        let error = writer
+            .at_open()
+            .expect_err("the header is not the layout's");
+        let observed = format!(
+            "the rendered header is {} bytes and the layout fixed {laid_out}",
+            laid_out - 1
+        );
+        assert_eq!(
+            message(&error),
+            expected(
+                "xisf-layout-convergence",
+                &observed,
+                "sequential",
+                "not started"
+            )
+        );
+        assert_eq!(writer.out.sink.calls, 0, "nothing before the check");
+        // The same plan, uncounted, writes.
+        let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer
+            .write_image(SampleSlice::U16(&[SAMPLE; 15]))
+            .expect("writes");
+        writer.finish().expect("finishes");
+    }
+
+    /// `xisf-layout-convergence` for a unit whose attachments are not one per image, which the
+    /// openers never admit: a block-valued property's attachment ahead of the pixel block.
+    #[test]
+    fn layout_convergence_on_an_attachment_that_is_not_a_pixel_block() {
+        use crate::metadata::{BlockBytes, BlockDimensions, ByteOrder};
+        let mut document = document();
+        let bytes = BlockBytes::new(
+            vec![1; 100],
+            BlockDimensions::Vector { length: 100 },
+            ByteOrder::Little,
+        );
+        document.images_mut()[0].properties_mut().push(
+            Property::new("Observation:Object:RA", PropertyType::UI8Vector, "").with_bytes(bytes),
+        );
+        let plan = options().plan(&document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        assert!(
+            matches!(plan.admit(), Err(Error::Unsupported(_))),
+            "{}",
+            plan.report()
+        );
+        let error = Writer::from_plan(plan, Recording::default(), None, 0)
+            .map(drop)
+            .expect_err("the layout is not of pixel blocks alone");
+        assert_eq!(
+            message(&error),
+            expected(
+                "xisf-layout-convergence",
+                "the layout placed 2 blocks for 1 images",
+                "sequential",
+                "not started"
+            )
+            .replace("2kw 1pr", "2kw 2pr")
+        );
+    }
+
+    /// `position-overflow` on an XISF unit, tripped by a bound lowered under the writer: the
+    /// pixel block that would pass it is never handed to the sink, and every later call is
+    /// `InvalidRequest`.
+    #[test]
+    fn position_overflow_before_a_pixel_block() {
+        let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        let (calls, header) = (writer.out.sink.calls, writer.out.written);
+        writer.out.bound = header + 10;
+        let error = writer
+            .write_image(SampleSlice::U16(&[SAMPLE; 15]))
+            .expect_err("the block passes the lowered bound");
+        let observed = format!(
+            "a write of 30 bytes at byte {header} passes the unit's {} bytes",
+            header + 10
+        );
+        assert_eq!(
+            message(&error),
+            expected("position-overflow", &observed, "sequential", "whole")
+        );
+        assert_eq!(writer.out.sink.calls, calls, "nothing after the check");
+        match writer.write_image(SampleSlice::U16(&[SAMPLE; 15])) {
+            Err(Error::InvalidRequest(reason)) => assert_eq!(reason, POISONED),
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+        assert!(matches!(writer.finish(), Err(Error::InvalidRequest(_))));
+    }
+
+    /// The message carries no text of the document, the options, the converters, the output
+    /// path or the samples, at each check an XISF write reaches: the sentinel's document trips
+    /// each, the last through `create` at a path holding it.
+    #[test]
+    fn the_message_says_nothing_it_must_not() {
+        let samples = [SAMPLE; 15];
+        let mut errors = Vec::new();
+        let mut counted = plan();
+        counted.xisf.as_mut().expect("an XISF header").counted += 1;
+        let mut writer = Writer::from_plan(counted, Recording::default(), None, 0).expect("opens");
+        errors.push(writer.at_open());
+        let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.out.bound = writer.out.written;
+        errors.push(writer.write_image(SampleSlice::U16(&samples)));
+        let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.out.buffer = Vec::with_capacity(1);
+        errors.push(writer.write_image(SampleSlice::U16(&samples)));
+        let path =
+            std::env::temp_dir().join(format!("astroframe-{SENTINEL}-{}.xisf", std::process::id()));
+        let mut writer = plan().create(&path).expect("creates");
+        writer.out.bound = writer.out.written;
+        errors.push(writer.write_image(SampleSlice::U16(&samples)));
+        std::fs::remove_file(&path).expect("removes the file");
+        assert_eq!(errors.len(), 4);
+        for (i, error) in errors.into_iter().enumerate() {
+            let text = message(&error.expect_err("trips"));
+            let check = if i == 0 {
+                "xisf-layout-convergence"
+            } else {
+                "position-overflow"
+            };
+            assert!(
+                text.starts_with(&format!("astroframe internal check failed: {check}: ")),
+                "{text}"
+            );
+            assert!(text.contains("target XISF;"), "{text}");
+            assert!(!text.contains(SENTINEL), "{text}");
+            assert!(!text.contains(&SAMPLE.to_string()), "{text}");
+            assert!(!text.contains(&format!("{SAMPLE:x}")), "{text}");
+        }
     }
 }

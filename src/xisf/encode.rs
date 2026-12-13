@@ -960,6 +960,12 @@ pub(crate) enum LayoutFault {
 /// past `19n + 1` is the failed internal check. `plan` never calls this: it uses the closed
 /// bound [`Length::bound`], and an opener runs it.
 pub(crate) fn layout(f: u64, sizes: &[u64], alignment: u16) -> Result<Layout, LayoutFault> {
+    let n = sizes.len() as u64;
+    settle(f, sizes, alignment, n.saturating_mul(19).saturating_add(1))
+}
+
+/// [`layout`]'s iteration, a step past `limit` the fault.
+fn settle(f: u64, sizes: &[u64], alignment: u16, limit: u64) -> Result<Layout, LayoutFault> {
     let a = u64::from(alignment.max(1));
     let n = sizes.len() as u64;
     let round = |x: u64| x.checked_next_multiple_of(a).ok_or(LayoutFault::Overflow);
@@ -972,7 +978,6 @@ pub(crate) fn layout(f: u64, sizes: &[u64], alignment: u16) -> Result<Layout, La
         }
         Ok(out)
     };
-    let limit = n.saturating_mul(19).saturating_add(1);
     let mut u = f.checked_add(n).ok_or(LayoutFault::Overflow)?;
     let mut steps = 0;
     loop {
@@ -1134,6 +1139,24 @@ mod tests {
                     assert_ne!(sum, shorter, "f {f} alignment {alignment}");
                 }
                 assert!(header <= f + 20 * sizes.len() as u64);
+            }
+        }
+    }
+
+    /// A step past the limit is the fault `xisf-layout-convergence` reports. `983` needs one
+    /// step: from `983 + 1` the block lands at `1000`, a digit more than `999`.
+    #[test]
+    fn a_step_past_the_limit_is_the_convergence_fault() {
+        assert_eq!(
+            settle(983, &[1], 0, 0),
+            Err(LayoutFault::Convergence { steps: 1 })
+        );
+        assert!(settle(983, &[1], 0, 1).is_ok());
+        // The worst a header can do is a digit per block per step, which `19n + 1` covers.
+        for n in [1usize, 2, 5, 50] {
+            let sizes = vec![0; n];
+            for f in [0, 9, 99, 983, 9_983, 99_983, u64::MAX / 4] {
+                assert!(layout(f, &sizes, 0).is_ok(), "f {f} n {n}");
             }
         }
     }
