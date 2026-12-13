@@ -241,6 +241,80 @@ fn every_row_of_the_sample_encoding_table_holds() {
     assert_eq!(rows, targets().len() * FORMATS.len() * PAIRS.len());
 }
 
+/// The five scaling states of the verdict test, for one sample format: none; (1, 0); the
+/// Table 11 pair of the type's width, the 16-bit pair for a type with none; another integral
+/// pair; a fractional pair.
+fn five_states(format: SampleFormat) -> [Option<(f64, f64)>; 5] {
+    let table_pair = (1.0, table_11(format).unwrap_or(P15));
+    [
+        None,
+        Some((1.0, 0.0)),
+        Some(table_pair),
+        Some((2.0, 7.0)),
+        Some((0.5, 0.25)),
+    ]
+}
+
+/// Nine sample formats × five scaling states × two targets, 90 cases, each graded on the plan
+/// alone: `stored_format()`, `scaling()` and `unsigned_offset()`, or the `Refused` finding with
+/// its cause. The images are some 137 GB of `F64` at their widest (a quarter of that where
+/// `usize` has 32 bits), so no case can have built a pixel buffer.
+#[test]
+fn every_sample_format_under_five_scaling_states() {
+    let (w, h) = if usize::BITS > 32 {
+        (65_535, 65_535)
+    } else {
+        (16_384, 16_384)
+    };
+    let mut cases = 0;
+    for target in targets() {
+        for format in FORMATS {
+            for (state, pair) in five_states(format).into_iter().enumerate() {
+                let case = format!("{target:?} {format:?} state {state} {pair:?}");
+                let spec = ImageSpec::new(w, h, 4, format).expect("sizes");
+                let spec = match pair {
+                    None => spec,
+                    Some((bscale, bzero)) => spec.with_fits_scaling(bscale, bzero).expect("finite"),
+                };
+                let plan = WriteOptions::new(target).plan(&Document::from(spec));
+                let report = &plan.report().images()[0];
+                let unsigned_wide = matches!(
+                    format,
+                    SampleFormat::U16 | SampleFormat::U32 | SampleFormat::U64
+                );
+                if unsigned_wide && state >= 2 {
+                    assert_eq!(
+                        table(target, format, pair),
+                        Row::Refused(Cause::Invalid),
+                        "{case}"
+                    );
+                }
+                match table(target, format, pair) {
+                    Row::Refused(cause) => {
+                        let found: Vec<_> = samples(&plan)
+                            .iter()
+                            .map(|f| (f.effect(), f.cause()))
+                            .collect();
+                        assert_eq!(found, [(Effect::Refused, Some(cause))], "{case}");
+                    }
+                    Row::Held {
+                        stored,
+                        flip,
+                        scaling,
+                    } => {
+                        assert!(samples(&plan).is_empty(), "{case}: {}", plan.report());
+                        assert_eq!(report.stored_format(), stored, "{case}");
+                        assert_eq!(report.unsigned_offset(), flip, "{case}");
+                        assert_eq!(bits(pair_of(report.scaling())), bits(scaling), "{case}");
+                    }
+                }
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 45 * targets().len());
+}
+
 /// The detail of a pair beside an unsigned type says the library writes the Table 11 pair, and
 /// a signed image going to XISF without its pair names the pair XISF needs.
 #[test]
