@@ -653,7 +653,7 @@ mod xisf_written {
     #[test]
     fn each_lenient_row_is_written_as_stated() {
         let p = Property::new;
-        let mut repeated_id = Document::from(with_image(|s| s.id = Some(Arc::from("same"))));
+        let mut repeated_id = with_image(|s| s.id = Some(Arc::from("same")));
         repeated_id.push(with_image(|s| s.id = Some(Arc::from("same"))).images()[0].clone());
         let mut metadata = Document::from(u8_image());
         metadata
