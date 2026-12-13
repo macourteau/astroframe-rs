@@ -3227,6 +3227,7 @@ mod xisf_items {
         self, Dimensions, Encoding, ImageText, Length, Location, PropertyText, Stored,
     };
     use crate::xisf::scalars;
+    use crate::xisf::wire;
 
     /// The text `XISF:CreatorApplication` and `XISF:CreatorModule` state when nothing else does.
     const CREATOR: &str = concat!("astroframe ", env!("CARGO_PKG_VERSION"));
@@ -4555,9 +4556,10 @@ mod xisf_items {
         if let Some(c) = unit.coding {
             // Every spelling the unit can use: a block of one-byte samples, or a property
             // block, is stored under the plain name beside shuffled ones.
+            let name = codec_name(c.codec);
             let codecs = match c.shuffle {
-                true => format!("{},{}", c.codec.as_str(), codec_name(c.codec, true)),
-                false => c.codec.as_str().to_owned(),
+                true => format!("{name},{name}{}", wire::codec::SHUFFLED),
+                false => name.to_owned(),
             };
             out.push(("XISF:CompressionCodecs", "String", Cow::Owned(codecs)));
             let level = c.level.unwrap_or(1);
@@ -4578,7 +4580,7 @@ mod xisf_items {
             out.push((
                 "XISF:ChecksumAlgorithms",
                 "String",
-                Cow::Borrowed(digest.as_str()),
+                Cow::Borrowed(checksum_name(digest)),
             ));
         }
         let attached = unit.place.location == BlockLocation::Attachment;
@@ -4599,14 +4601,23 @@ mod xisf_items {
         out
     }
 
-    fn codec_name(codec: Codec, shuffled: bool) -> &'static str {
-        match (codec, shuffled) {
-            (Codec::Zlib, false) => "zlib",
-            (Codec::Zlib, true) => "zlib+sh",
-            (Codec::Lz4, false) => "lz4",
-            (Codec::Lz4, true) => "lz4+sh",
-            (Codec::Zstd, false) => "zstd",
-            (Codec::Zstd, true) => "zstd+sh",
+    /// The codec's name in a `compression` attribute, before any `+sh`.
+    fn codec_name(codec: Codec) -> &'static str {
+        match codec {
+            Codec::Zlib => wire::codec::ZLIB,
+            Codec::Lz4 => wire::codec::LZ4,
+            Codec::Zstd => wire::codec::ZSTD,
+        }
+    }
+
+    /// The digest's algorithm name in a `checksum` attribute.
+    fn checksum_name(checksum: Checksum) -> &'static str {
+        match checksum {
+            Checksum::Sha1 => wire::checksum::SHA1,
+            Checksum::Sha256 => wire::checksum::SHA256,
+            Checksum::Sha512 => wire::checksum::SHA512,
+            Checksum::Sha3_256 => wire::checksum::SHA3_256,
+            Checksum::Sha3_512 => wire::checksum::SHA3_512,
         }
     }
 
@@ -4716,11 +4727,11 @@ mod xisf_items {
         Stored {
             location,
             bytes,
-            codec: coding.map(|c| (codec_name(c.codec, c.shuffle), item.filter(|_| c.shuffle))),
+            codec: coding.map(|c| (codec_name(c.codec), c.shuffle, item.filter(|_| c.shuffle))),
             subblock: coding
                 .map(|c| subblock(c.subblocks, bytes))
                 .filter(|&n| n > 0 && n < bytes),
-            checksum: unit.digest.map(|d| (d.as_str(), digest_hex(d))),
+            checksum: unit.digest.map(|d| (checksum_name(d), digest_hex(d))),
         }
     }
 
@@ -4742,13 +4753,16 @@ mod xisf_items {
     ) -> ImageText<'a> {
         ImageText {
             geometry: (image.width(), image.height(), image.channels()),
-            sample_format: xisf_name(report.stored_format),
+            sample_format: wire::spelling(wire::SAMPLE_FORMATS, report.stored_format)
+                .unwrap_or_else(|| xisf_name(report.stored_format)),
             bounds: image.bounds.map(|r| (r.lo(), r.hi())),
             color_space: match image.color_space {
                 Some(ColorSpace::Gray) | None => None,
-                Some(other) => Some(other.as_str()),
+                Some(other) => wire::spelling(wire::COLOR_SPACES, other),
             },
-            pixel_storage: (image.pixel_storage == Some(PixelStorage::Normal)).then_some("Normal"),
+            pixel_storage: (image.pixel_storage == Some(PixelStorage::Normal))
+                .then(|| wire::spelling(wire::PIXEL_STORAGES, PixelStorage::Normal))
+                .flatten(),
             image_type: image.image_type.as_ref().map(ImageType::as_str),
             offset: image.offset.filter(|o| o.to_bits() != 0f64.to_bits()),
             orientation: image
@@ -4978,6 +4992,33 @@ mod xisf_items {
             3..=8 => 1 << 21,
             9..=16 => 1 << 22,
             _ => 1 << 23,
+        }
+    }
+
+    /// The names are literals here: the tables hold the spellings, and this holds the mapping
+    /// from each option value to its entry.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn each_codec_and_digest_is_written_under_its_own_name() {
+            for (codec, name) in [
+                (Codec::Zlib, "zlib"),
+                (Codec::Lz4, "lz4"),
+                (Codec::Zstd, "zstd"),
+            ] {
+                assert_eq!(codec_name(codec), name);
+            }
+            for (digest, name) in [
+                (Checksum::Sha1, "sha-1"),
+                (Checksum::Sha256, "sha-256"),
+                (Checksum::Sha512, "sha-512"),
+                (Checksum::Sha3_256, "sha3-256"),
+                (Checksum::Sha3_512, "sha3-512"),
+            ] {
+                assert_eq!(checksum_name(digest), name);
+            }
         }
     }
 }

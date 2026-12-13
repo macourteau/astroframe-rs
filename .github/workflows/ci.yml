@@ -412,6 +412,18 @@ jobs:
             [ -z "$hits" ] || fail "$f names $(echo "$hits" | tr '\n' ' ')of normalize beyond SampleRange, Sample and Scaling"
           done
 
+          # The XISF spellings come from one source. `src/xisf/wire.rs` holds the tables and
+          # constants, and neither the reader's match arms nor the emitter hold a spelling of
+          # their own: a string literal that is exactly a spelling, outside tests and comments,
+          # is a second copy. `codec.rs` is not listed: its two such literals are labels in a
+          # decline reason, not spellings the file matches or writes.
+          spellings='UInt8|UInt16|UInt32|UInt64|Float32|Float64|Complex32|Complex64|Gray|RGB|CIELab|Planar|Normal|little|big|embedded|base64|hex|zlib|lz4|lz4hc|zstd|[+]sh|sha-?1|sha-?256|sha-?512|sha3-256|sha3-512|xisf|Metadata|Image|Reference|FITSKeyword|Property|ColorFilterArray|Resolution|DisplayFunction|Data|ICCProfile|RGBWorkingSpace|Table|Structure|Thumbnail|attachment:|attached:|inline:|url[(]|path[(]'
+          for f in src/xisf/attributes.rs src/xisf/block.rs src/xisf/image.rs src/xisf/xml.rs src/xisf/encode.rs; do
+            hits="$(awk '/^#\[cfg\(test\)\]/ { exit } { print FILENAME ":" FNR ":" $0 }' "$f" \
+                    | sed 's|//.*||' | grep -E "\"($spellings)\"" || true)"
+            [ -z "$hits" ] || { echo "$hits"; fail "$f holds an XISF spelling that src/xisf/wire.rs owns"; }
+          done
+
           # The quoting routine is the one formatter in a file the reader calls, and it stays
           # there only because it sits under a `write` gate: the reader neither calls nor
           # compiles it. It must be defined in `src/keyword_text.rs`, directly under that gate,

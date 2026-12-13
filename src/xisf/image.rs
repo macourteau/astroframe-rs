@@ -26,6 +26,7 @@ use crate::xisf::cache::{Cache, decline_from, malformed, memoized};
 use crate::xisf::codec;
 use crate::xisf::keywords::{RawKeyword, fold_records, read_keyword};
 use crate::xisf::scalars::{parse_float, parse_u32, parse_u64, split_fields};
+use crate::xisf::wire::element;
 use crate::xisf::xml::Doc;
 use std::sync::Arc;
 
@@ -185,9 +186,9 @@ pub(crate) fn walk_occurrences(
         // image is not a metadata element of another image, and counting a nested one would
         // make the walk depend on nesting.
         let (image, referenced) = match doc.name(child) {
-            "Image" => (child, false),
-            "Reference" => match doc.resolve(child) {
-                Some(target) if doc.name(target) == "Image" => (target, true),
+            element::IMAGE => (child, false),
+            element::REFERENCE => match doc.resolve(child) {
+                Some(target) if doc.name(target) == element::IMAGE => (target, true),
                 _ => continue,
             },
             _ => continue,
@@ -493,7 +494,11 @@ fn read_block_site(doc: &Doc, image: usize) -> BlockSite {
             )));
         }
         Location::Embedded => {
-            match doc.children(image).iter().find(|&&c| doc.name(c) == "Data") {
+            match doc
+                .children(image)
+                .iter()
+                .find(|&&c| doc.name(c) == element::DATA)
+            {
                 None => {
                     site.fault = Some(malformed(
                         "location embedded: §10.3 serializes the block in a child Data element, \
@@ -712,7 +717,7 @@ fn collect_children<'a>(doc: &'a Doc, image: usize, cache: &mut Cache) -> Collec
     // — 275 MB from a one-megabyte header for a root `<ColorFilterArray>` at the
     // `Attribute value length` cap.
     for &child in doc.children(image) {
-        let (node, origin) = if doc.name(child) == "Reference" {
+        let (node, origin) = if doc.name(child) == element::REFERENCE {
             match doc.resolve(child) {
                 Some(target) => (target, KeywordOrigin::Reference),
                 None => continue,
@@ -723,12 +728,12 @@ fn collect_children<'a>(doc: &'a Doc, image: usize, cache: &mut Cache) -> Collec
 
         let referenced = origin == KeywordOrigin::Reference;
         match doc.name(node) {
-            "FITSKeyword" => {
+            element::FITS_KEYWORD => {
                 if let Some(keyword) = read_keyword(doc, node, origin) {
                     out.keywords.push(keyword);
                 }
             }
-            "Property" => {
+            element::PROPERTY => {
                 // Tagged with the scope of the element it attaches *to*, not the root — which
                 // is `Image` on both paths here, and the scope is part of the memo key, so a
                 // hit needs no adjustment.
@@ -742,14 +747,14 @@ fn collect_children<'a>(doc: &'a Doc, image: usize, cache: &mut Cache) -> Collec
             // and §11.9 each associate one element with one image, and choosing among
             // well-formed elements states nothing the file does not — so unlike an element
             // that cannot be read, a discarded second one is not a decline.
-            "ColorFilterArray" => {
+            element::COLOR_FILTER_ARRAY => {
                 if out.cfa.is_none() {
                     out.cfa = Some(memoized(&mut cache.cfa, node, referenced, || {
                         read_cfa(doc, node)
                     }));
                 }
             }
-            "Resolution" => {
+            element::RESOLUTION => {
                 if out.resolution.is_none() {
                     out.resolution =
                         Some(memoized(&mut cache.resolution, node, referenced, || {
@@ -757,7 +762,7 @@ fn collect_children<'a>(doc: &'a Doc, image: usize, cache: &mut Cache) -> Collec
                         }));
                 }
             }
-            "DisplayFunction" => {
+            element::DISPLAY_FUNCTION => {
                 if out.display_function.is_none() {
                     // Memoized for a transient rather than a retained copy: a
                     // `DisplayFunction` is five `f64` quadruples and holds no text, but
@@ -778,8 +783,13 @@ fn collect_children<'a>(doc: &'a Doc, image: usize, cache: &mut Cache) -> Collec
             // routinely, so treating it as frame-level would refuse a large share of real RGB
             // files. `Data` is the embedded block, read at the location step; an `Image`
             // reached from inside an image is not an occurrence and contributes nothing.
-            "ICCProfile" | "RGBWorkingSpace" | "Table" | "Structure" | "Thumbnail" | "Data"
-            | "Image" => {}
+            element::ICC_PROFILE
+            | element::RGB_WORKING_SPACE
+            | element::TABLE
+            | element::STRUCTURE
+            | element::THUMBNAIL
+            | element::DATA
+            | element::IMAGE => {}
             // Unknown elements are ignored, which §7 requires: XML elements, attributes and
             // properties a decoder does not recognize *shall* be ignored. It is also the only
             // reading under which a 1.0 decoder survives a later revision.
@@ -1065,7 +1075,11 @@ fn read_block_value(
         Ok(Location::Attachment { position, size }) => (Site::Attachment { position, size }, node),
         Ok(Location::Inline(encoding)) => (Site::Held(HeldForm::Inline, encoding), node),
         Ok(Location::Embedded) => {
-            let Some(&data) = doc.children(node).iter().find(|&&c| doc.name(c) == "Data") else {
+            let Some(&data) = doc
+                .children(node)
+                .iter()
+                .find(|&&c| doc.name(c) == element::DATA)
+            else {
                 return invalid;
             };
             let Some(Ok(encoding)) = doc.attr(data, "encoding").map(parse_encoding) else {
@@ -1213,11 +1227,11 @@ fn metadata_properties(doc: &Doc, cache: &mut Cache) -> (Vec<usize>, Vec<Propert
     // root-level `<Property>`. The `Metadata` scope is part of the key, so an image-scope read
     // of the same node neither hits this nor is hit by it.
     for &child in doc.children(doc.root) {
-        if doc.name(child) != "Metadata" {
+        if doc.name(child) != element::METADATA {
             continue;
         }
         for &node in doc.children(child) {
-            let (target, referenced) = if doc.name(node) == "Reference" {
+            let (target, referenced) = if doc.name(node) == element::REFERENCE {
                 match doc.resolve(node) {
                     Some(target) => (target, true),
                     None => continue,
@@ -1225,7 +1239,7 @@ fn metadata_properties(doc: &Doc, cache: &mut Cache) -> (Vec<usize>, Vec<Propert
             } else {
                 (node, false)
             };
-            if doc.name(target) != "Property" {
+            if doc.name(target) != element::PROPERTY {
                 continue;
             }
             let property =

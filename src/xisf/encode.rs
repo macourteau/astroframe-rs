@@ -11,6 +11,8 @@
 //! uncompressed one, and an embedded or inline block's text at the encoding of its
 //! uncompressed bytes. The plan judges every text it hands over; nothing here refuses.
 
+use super::wire::{self, element};
+
 /// The emitter's nesting depth: the root, `Image` or `Metadata`, `Property`, `Data`.
 pub(crate) const DEPTH: u32 = 4;
 
@@ -94,8 +96,8 @@ impl Encoding {
 
     fn name(self) -> &'static str {
         match self {
-            Encoding::Base64 => "base64",
-            Encoding::Base16 => "hex",
+            Encoding::Base64 => wire::encoding::BASE64,
+            Encoding::Base16 => wire::encoding::BASE16,
         }
     }
 }
@@ -117,8 +119,9 @@ pub(crate) struct Stored {
     pub(crate) location: Location,
     /// The block's bytes before compression.
     pub(crate) bytes: u64,
-    /// The codec's spelling, `+sh` included, and the item size when shuffled.
-    pub(crate) codec: Option<(&'static str, Option<u8>)>,
+    /// The codec's name, whether the block is shuffled (the name then carries the `+sh`
+    /// suffix), and the item size when shuffled.
+    pub(crate) codec: Option<(&'static str, bool, Option<u8>)>,
     /// The subblock size when the block is split into more than one.
     pub(crate) subblock: Option<u64>,
     /// The digest's algorithm name and the length of its Base16 text.
@@ -219,7 +222,7 @@ impl Length {
 
     /// The root's end tag.
     pub(crate) fn epilog(&mut self) {
-        self.end("xisf");
+        self.end(element::ROOT);
     }
 
     /// The line feed between two children of the root.
@@ -228,18 +231,18 @@ impl Length {
     }
 
     pub(crate) fn metadata_start(&mut self) {
-        self.open("Metadata");
+        self.open(element::METADATA);
         self.add(1);
     }
 
     pub(crate) fn metadata_end(&mut self) {
-        self.end("Metadata");
+        self.end(element::METADATA);
     }
 
     /// One `FITSKeyword`: its three attributes, always present. `value` is the text as the
     /// writer renders it: a character string through the quoting routine, commentary empty.
     pub(crate) fn keyword(&mut self, name: &str, value: &str, comment: &str) {
-        self.open("FITSKeyword");
+        self.open(element::FITS_KEYWORD);
         self.attribute("name", name);
         self.attribute("value", value);
         self.attribute("comment", comment);
@@ -276,7 +279,7 @@ impl Length {
     /// The start of a `Property`: `id`, `type`, then `value`, `format` and `comment` where they
     /// are written.
     fn property_start(&mut self, p: &PropertyText<'_>) {
-        self.open("Property");
+        self.open(element::PROPERTY);
         self.attribute("id", p.id);
         self.attribute("type", p.type_name);
         if let Some(value) = p.value {
@@ -298,7 +301,7 @@ impl Length {
             Some(text) => {
                 self.markup(">");
                 self.add(data_bytes(text));
-                self.end("Property");
+                self.end(element::PROPERTY);
             }
             None => self.markup("/>"),
         }
@@ -322,14 +325,14 @@ impl Length {
             }
         }
         if big_endian {
-            self.attribute("byteOrder", "big");
+            self.attribute("byteOrder", wire::byte_order::BIG);
         }
-        self.block(stored, "Property");
+        self.block(stored, element::PROPERTY);
     }
 
     /// The start of an `Image`, through its byte order: every attribute before the block's.
     pub(crate) fn image_start(&mut self, image: &ImageText<'_>) {
-        self.open("Image");
+        self.open(element::IMAGE);
         let (w, h, c) = image.geometry;
         self.attribute_len(
             "geometry",
@@ -364,7 +367,7 @@ impl Length {
             }
         }
         if image.big_endian {
-            self.attribute("byteOrder", "big");
+            self.attribute("byteOrder", wire::byte_order::BIG);
         }
     }
 
@@ -385,11 +388,11 @@ impl Length {
         if let Location::Embedded(encoding) = stored.location {
             self.data_element(stored, encoding);
         }
-        self.end("Image");
+        self.end(element::IMAGE);
     }
 
     pub(crate) fn color_filter_array(&mut self, pattern: &str, w: u32, h: u32, name: Option<&str>) {
-        self.open("ColorFilterArray");
+        self.open(element::COLOR_FILTER_ARRAY);
         self.attribute("pattern", pattern);
         self.attribute_len("width", digits(w.into()));
         self.attribute_len("height", digits(h.into()));
@@ -401,7 +404,7 @@ impl Length {
 
     /// A `Resolution`; `unit` is written when it is not `inch`, the default.
     pub(crate) fn resolution(&mut self, horizontal: f64, vertical: f64, unit: Option<&str>) {
-        self.open("Resolution");
+        self.open(element::RESOLUTION);
         self.attribute("horizontal", &float(horizontal));
         self.attribute("vertical", &float(vertical));
         if let Some(unit) = unit {
@@ -412,7 +415,7 @@ impl Length {
 
     /// A `DisplayFunction`: `m`, `s`, `h`, `l` and `r`, each four floats joined by colons.
     pub(crate) fn display_function(&mut self, parameters: [[f64; 4]; 5]) {
-        self.open("DisplayFunction");
+        self.open(element::DISPLAY_FUNCTION);
         for (name, values) in ["m", "s", "h", "l", "r"].into_iter().zip(parameters) {
             let len: u64 = values.iter().map(|v| float(*v).len() as u64).sum();
             self.attribute_len(name, len + 3);
@@ -449,24 +452,31 @@ impl Length {
                 self.attachments = self.attachments.saturating_add(1);
                 // `attachment:` and the colon before the size; the position's digits are the
                 // layout's, and the size is at most the digits of the uncompressed one.
-                self.attribute_len("location", 12 + digits(stored.bytes));
+                let prefix = wire::location::ATTACHMENT.len() as u64;
+                self.attribute_len("location", prefix + 1 + digits(stored.bytes));
             }
-            Location::Embedded(_) => self.attribute("location", "embedded"),
+            Location::Embedded(_) => self.attribute("location", wire::location::EMBEDDED),
             Location::Inline(encoding) => {
-                self.attribute_len("location", 7 + encoding.name().len() as u64);
+                let prefix = wire::location::INLINE.len() as u64;
+                self.attribute_len("location", prefix + encoding.name().len() as u64);
             }
         }
     }
 
     /// `compression` and `subblocks`, on the block's own element or on its `Data`.
     fn compression(&mut self, stored: &Stored) {
-        let Some((codec, item)) = stored.codec else {
+        let Some((codec, shuffled, item)) = stored.codec else {
             return;
+        };
+        let suffix = if shuffled {
+            wire::codec::SHUFFLED.len()
+        } else {
+            0
         };
         let item = item.map_or(0, |i| 1 + digits(i.into()));
         self.attribute_len(
             "compression",
-            codec.len() as u64 + 1 + digits(stored.bytes) + item,
+            (codec.len() + suffix) as u64 + 1 + digits(stored.bytes) + item,
         );
         if let Some(size) = stored.subblock.filter(|&n| n > 0 && n < stored.bytes) {
             // Every pair is `c,u`, with `c` at most the digits of `u`, joined by colons.
@@ -494,12 +504,12 @@ impl Length {
 
     /// An embedded block's `Data` child: its encoding, its compression attributes, its text.
     fn data_element(&mut self, stored: &Stored, encoding: Encoding) {
-        self.open("Data");
+        self.open(element::DATA);
         self.attribute("encoding", encoding.name());
         self.compression(stored);
         self.markup(">");
         self.text(encoding, stored.bytes);
-        self.end("Data");
+        self.end(element::DATA);
     }
 
     fn text(&mut self, encoding: Encoding, bytes: u64) {
@@ -768,7 +778,7 @@ mod tests {
         let stored = Stored {
             location: Location::Embedded(Encoding::Base64),
             bytes: 10,
-            codec: Some(("zlib+sh", Some(2))),
+            codec: Some((wire::codec::ZLIB, true, Some(2))),
             subblock: Some(4),
             checksum: Some(("sha-1", 40)),
         };

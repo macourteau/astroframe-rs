@@ -24,6 +24,10 @@ pub(crate) mod image;
 pub(crate) mod keywords;
 // The §8.3 grammars serve either direction, so they carry no gate of their own.
 pub(crate) mod scalars;
+// Each direction calls the half of the lookups it needs, so with one direction off the other
+// half is unused.
+#[cfg_attr(not(all(feature = "read", feature = "write")), allow(dead_code))]
+pub(crate) mod wire;
 #[cfg(feature = "read")]
 pub(crate) mod xml;
 
