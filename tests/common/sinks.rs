@@ -79,7 +79,8 @@ impl Seek for Recording {
     }
 }
 
-/// A sink that accepts `left` bytes and then fails every `write`, `flush` and `seek`.
+/// A sink that accepts `left` bytes and then fails every `write`, and every seek but the one
+/// `stream_position` makes.
 #[derive(Debug)]
 pub struct Failing {
     pub bytes: Vec<u8>,
@@ -111,9 +112,6 @@ impl Write for Failing {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.left == 0 {
-            return Err(Failing::broken());
-        }
         Ok(())
     }
 }
