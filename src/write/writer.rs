@@ -723,12 +723,43 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             header.add(&buffer);
             let total = ones_add(header.value(), data);
             // `CHECKSUM` is the record before `END`; the plan counted both.
-            let at = record_offset(records.saturating_sub(2));
-            if let Some(record) = buffer.get_mut(at..at + RECORD) {
-                seal(record, !total);
-            }
+            let at = self.sum_records(h, records, &buffer, 2, 1)?;
+            seal(&mut buffer[at], !total);
         }
         Ok(buffer)
+    }
+
+    /// Where, in HDU `h`'s rendered header of `records` records, the `count` checksum records
+    /// that start `back` records from its end lie. Their place follows from the plan's count;
+    /// a header where they are not is the `position-overflow` check, so that no other record
+    /// is sealed or patched in their place.
+    fn sum_records(
+        &self,
+        h: usize,
+        records: u64,
+        header: &[u8],
+        back: u64,
+        count: u64,
+    ) -> Result<std::ops::Range<usize>> {
+        let range = records
+            .checked_sub(back)
+            .and_then(|first| {
+                let from = first.checked_mul(RECORD as u64)?;
+                Some(from..from.checked_add(count.checked_mul(RECORD as u64)?)?)
+            })
+            .filter(|range| range.end <= header.len() as u64)
+            .and_then(|range| {
+                Some(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+            });
+        range.ok_or_else(|| {
+            self.failed(Observed::SumCards {
+                hdu: h,
+                count,
+                back,
+                records,
+                bytes: header.len() as u64,
+            })
+        })
     }
 
     /// Accepts samples of the current image at channel-planar `offset`, checked by station 3.
@@ -751,10 +782,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let (flip, stored) = (report.unsigned_offset(), report.stored_format());
         if accumulate && self.held.is_empty() {
             let bytes = self.hdus.get(image + dataless).map_or(0, |h| h.samples);
-            let mut held = allocate(bytes, &format!("the accumulated samples of image {image}"))?;
-            // `allocate` reserved exactly this many bytes, so the length narrows.
-            held.resize(usize::try_from(bytes).unwrap_or(0), 0);
-            self.held = held;
+            self.held = zeroed(bytes, &format!("the accumulated samples of image {image}"))?;
         }
         let place = Place {
             flip,
@@ -906,11 +934,15 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let records = self.plan.fits.get(h).map_or(0, |p| p.records);
         let begin = self.hdus.get(h).map_or(0, |hdu| hdu.begin);
         // `DATASUM` and `CHECKSUM` are the two records before `END`.
-        let at = record_offset(records.saturating_sub(3));
-        let cards = header.get(at..at + 2 * RECORD).unwrap_or_default();
-        let position = begin.saturating_add(at as u64);
+        let cards = self.sum_records(h, records, &header, 3, 2)?;
+        let Some(position) = begin.checked_add(cards.start as u64) else {
+            return Err(self.failed(Observed::Position {
+                base: begin,
+                offset: cards.start as u64,
+            }));
+        };
         self.out
-            .patch(position, cards, seek)
+            .patch(position, &header[cards], seek)
             .map_err(|f| self.fault(f))
     }
 
@@ -980,20 +1012,41 @@ impl Place {
         samples: SampleSlice<'_>,
     ) -> std::result::Result<(), Fault> {
         if self.accumulate {
-            // Station 3 put the run inside the image, whose bytes `held` is.
-            let from = offset * self.width;
-            let to = from + samples.len() * self.width;
-            if let Some(into) = held.get_mut(from..to) {
-                store(samples, self.flip, ByteOrder::Big, into);
-            }
+            // Station 3 put the run inside the image, whose bytes `held` is; a run outside them
+            // is the check, never a run left unstored.
+            let range = offset.checked_mul(self.width).and_then(|from| {
+                Some(from..from.checked_add(samples.len().checked_mul(self.width)?)?)
+            });
+            let Some(into) = range.and_then(|range| held.get_mut(range)) else {
+                return Err(Fault::Check(Observed::Held {
+                    offset: offset as u64,
+                    samples: samples.len() as u64,
+                    width: self.width as u64,
+                    held: held.len() as u64,
+                }));
+            };
+            store(samples, self.flip, ByteOrder::Big, into);
             return Ok(());
         }
+        // The run buffer holds whole samples, at least one: `RUN_BUFFER` is a multiple of
+        // every width.
         let per_buffer = out.buffer.capacity() / self.width;
+        let unfit = Fault::Check(Observed::RunBuffer {
+            samples: samples.len() as u64,
+            width: self.width as u64,
+            capacity: out.buffer.capacity() as u64,
+        });
+        if per_buffer == 0 {
+            return Err(unfit);
+        }
         let mut at = 0;
         while at < samples.len() {
-            let to = samples.len().min(at + per_buffer);
+            let to = samples.len().min(at.saturating_add(per_buffer));
             let piece = part(samples, at, to);
-            let into = out.buffered(piece.len() * self.width)?;
+            let Some(bytes) = piece.len().checked_mul(self.width) else {
+                return Err(unfit);
+            };
+            let into = out.buffered(bytes)?;
             store(piece, self.flip, ByteOrder::Big, into);
             at = to;
         }
@@ -1047,9 +1100,19 @@ impl<W: Write> Out<W> {
                 bound: self.written,
             }));
         };
-        // `start + written` fits: the opener checked `start + bound`.
-        let expected = self.start + self.written;
-        seek(&mut self.sink, SeekFrom::Start(self.start + at))?;
+        // Both fit, since the opener checked `start + bound`; checked regardless, before the
+        // seek they would aim.
+        let past = |offset: u64| {
+            self.start
+                .checked_add(offset)
+                .ok_or(Fault::Check(Observed::Position {
+                    base: self.start,
+                    offset,
+                }))
+        };
+        let expected = past(self.written)?;
+        let target = past(at)?;
+        seek(&mut self.sink, SeekFrom::Start(target))?;
         self.sink.write_all(bytes)?;
         // Back by the distance, not to the absolute end: an appending sink would land at the
         // expected position after an absolute seek too, and the check below would not see it.
@@ -1099,11 +1162,6 @@ enum Sums {
 
 /// One header record.
 const RECORD: usize = 80;
-
-/// Where record `n` of a header starts.
-fn record_offset(n: u64) -> usize {
-    usize::try_from(n).map_or(usize::MAX, |n| n.saturating_mul(RECORD))
-}
 
 /// The ones' complement sum of bytes read as big-endian 32-bit unsigned integers (FITS 4.0
 /// Appendix J.1): a carry out of bit 31 is added back into bit 0. The bytes may arrive in any
@@ -1189,12 +1247,25 @@ fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
 /// A buffer of `bytes` bytes' capacity, allocated fallibly: a refusal is [`Error::Io`] with
 /// [`io::ErrorKind::OutOfMemory`], naming the size and what it was for.
 fn allocate(bytes: u64, what: &str) -> Result<Vec<u8>> {
+    reserve(bytes, what).map(|(buffer, _)| buffer)
+}
+
+/// A buffer of `bytes` zero bytes, allocated as [`allocate`] allocates one.
+fn zeroed(bytes: u64, what: &str) -> Result<Vec<u8>> {
+    let (mut buffer, length) = reserve(bytes, what)?;
+    buffer.resize(length, 0);
+    Ok(buffer)
+}
+
+/// An empty buffer with room for `bytes` bytes, and that size narrowed to `usize`: the one
+/// narrowing of a size the writer allocates.
+fn reserve(bytes: u64, what: &str) -> Result<(Vec<u8>, usize)> {
     let mut buffer = Vec::new();
     let reserved = usize::try_from(bytes)
         .ok()
-        .and_then(|n| buffer.try_reserve_exact(n).ok());
+        .filter(|&n| buffer.try_reserve_exact(n).is_ok());
     match reserved {
-        Some(()) => Ok(buffer),
+        Some(length) => Ok((buffer, length)),
         None => Err(out_of_memory(bytes, what)),
     }
 }
@@ -1379,6 +1450,30 @@ enum Observed {
     HduEnd { hdu: usize, at: u64, planned: u64 },
     /// The unit's size does not compute in 64 bits.
     UnitSize,
+    /// `offset` bytes past byte `base` is past `u64`.
+    Position { base: u64, offset: u64 },
+    /// A run of an image held whole does not lie within the bytes held for it.
+    Held {
+        offset: u64,
+        samples: u64,
+        width: u64,
+        held: u64,
+    },
+    /// A run's samples do not fit the run buffer at their width.
+    RunBuffer {
+        samples: u64,
+        width: u64,
+        capacity: u64,
+    },
+    /// `count` checksum records, `back` records from the end of an HDU's rendered header, are
+    /// not within it.
+    SumCards {
+        hdu: usize,
+        count: u64,
+        back: u64,
+        records: u64,
+        bytes: u64,
+    },
 }
 
 impl Observed {
@@ -1407,6 +1502,40 @@ impl fmt::Display for Observed {
                 "HDU {hdu} ends at byte {at} and the plan placed its end at byte {planned}"
             ),
             Observed::UnitSize => f.write_str("the unit's size does not compute in 64 bits"),
+            Observed::Position { base, offset } => write!(
+                f,
+                "{offset} bytes past byte {base} does not compute in 64 bits"
+            ),
+            Observed::Held {
+                offset,
+                samples,
+                width,
+                held,
+            } => write!(
+                f,
+                "a run of {samples} samples of {width} bytes at sample {offset} passes the \
+                 {held} bytes held"
+            ),
+            Observed::RunBuffer {
+                samples,
+                width,
+                capacity,
+            } => write!(
+                f,
+                "a run of {samples} samples of {width} bytes does not fit the run buffer of \
+                 {capacity} bytes"
+            ),
+            Observed::SumCards {
+                hdu,
+                count,
+                back,
+                records,
+                bytes,
+            } => write!(
+                f,
+                "{count} checksum records {back} from the end of the {records} records of HDU \
+                 {hdu} are not within its {bytes} rendered bytes"
+            ),
         }
     }
 }
@@ -1766,9 +1895,11 @@ mod tests {
     use super::{POISONED, Writer};
     use crate::error::Error;
     use crate::header::Format;
-    use crate::metadata::{Cfa, Keyword, Property, PropertyType};
+    use crate::metadata::{
+        BlockBytes, BlockDimensions, ByteOrder, Cfa, Keyword, Property, PropertyType,
+    };
     use crate::samples::{SampleFormat, SampleSlice};
-    use crate::spec::{Document, ImageSpec};
+    use crate::spec::{Document, FeedOrder, ImageSpec};
     use crate::write::{SampleConverter, WriteOptions, WritePlan};
 
     /// A sink that records every call made on it.
@@ -1809,7 +1940,14 @@ mod tests {
     const SAMPLE: u16 = 48_879;
 
     fn document() -> Document {
-        let mut spec = ImageSpec::new(5, 3, 1, SampleFormat::U16).expect("sizes");
+        document_of(1, FeedOrder::Planar)
+    }
+
+    /// The sentinel's document, of `channels` channels fed in `feed` order.
+    fn document_of(channels: u32, feed: FeedOrder) -> Document {
+        let mut spec = ImageSpec::new(5, 3, channels, SampleFormat::U16)
+            .expect("sizes")
+            .with_feed_order(feed);
         spec.id = Some(SENTINEL.into());
         spec.uuid = Some(SENTINEL.into());
         spec.keywords_mut()
@@ -1820,7 +1958,15 @@ mod tests {
             Property::new("Observation:Location:Name", PropertyType::String, SENTINEL)
                 .with_comment(SENTINEL),
         );
-        spec.cfa = Some(Cfa::new("RGGB", 2, 2).with_name(SENTINEL));
+        let bytes = BlockBytes::new(
+            SENTINEL.as_bytes().to_vec(),
+            BlockDimensions::Unspecified,
+            ByteOrder::Little,
+        );
+        spec.properties_mut().push(
+            Property::new("Observation:Object:Name", PropertyType::String, "").with_bytes(bytes),
+        );
+        spec.cfa = Some(Cfa::new(SENTINEL, SENTINEL.len() as u32, 1).with_name(SENTINEL));
         let mut document = Document::from(spec);
         document
             .keywords_mut()
@@ -1828,13 +1974,20 @@ mod tests {
         document
     }
 
-    fn plan() -> WritePlan {
-        let options = WriteOptions::new(Format::Fits)
+    /// Options holding the sentinel in every text they can: both creator texts and both kinds
+    /// of converter name.
+    fn options() -> WriteOptions {
+        WriteOptions::new(Format::Fits)
+            .with_creator_application(SENTINEL)
+            .with_creator_os(SENTINEL)
             .with_metadata_converter(SENTINEL, |_, _| {})
             .with_sample_converter(SampleConverter::new(SENTINEL, |_, _| {
                 crate::write::Conversion::unchanged()
-            }));
-        let plan = options.plan(&document());
+            }))
+    }
+
+    fn plan() -> WritePlan {
+        let plan = options().plan(&document());
         assert!(!plan.is_refused(), "{}", plan.report());
         plan
     }
@@ -1861,10 +2014,10 @@ mod tests {
              carries what the report needs: astroframe {}; features {}; {}-{}, {}-bit; target \
              FITS; options format=Fits conformance=Strict limits=default compression=none \
              checksum=none byte_order=Little location=Attachment block_alignment=0 \
-             max_inline_block_bytes=0 creator_application=unset creator_os=unset \
+             max_inline_block_bytes=0 creator_application=set creator_os=set \
              creation_time=unset fits_layout=Derived fits_string_padding=Eight \
              fits_checksum=false metadata-converters=1 sample-converters=1 observer=none; sink \
-             sequential, supply {supply}; images 1: 5x3x1 U16>I16 planar planar 2kw 1pr. Do not \
+             sequential, supply {supply}; images 1: 5x3x1 U16>I16 planar planar 2kw 2pr. Do not \
              add pixel data, the input or output file, or any keyword, property or attribute \
              text: they can carry observatory coordinates.",
             env!("CARGO_PKG_VERSION"),
@@ -1976,6 +2129,139 @@ mod tests {
         ));
     }
 
+    /// `position-overflow` at the seek of a patch: a sink start that puts the cards, or the end
+    /// of the unit, past `u64` is the check, before any seek or write, and never a wrapped
+    /// seek.
+    #[test]
+    fn position_overflow_before_a_patch_seeks_past_u64() {
+        use super::{Fault, Observed};
+        use std::io::Seek;
+        let plan = WriteOptions::new(Format::Fits)
+            .with_fits_checksum(true)
+            .plan(&Document::from(
+                ImageSpec::new(5, 3, 1, SampleFormat::U16).expect("sizes"),
+            ));
+        let seek = <Recording as Seek>::seek;
+        let mut writer =
+            Writer::from_plan(plan, Recording::default(), Some(seek), 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        let calls = writer.out.sink.calls;
+        writer.out.start = u64::MAX - 100;
+        let written = writer.out.written;
+        match writer.out.patch(written - 160, &[0; 160], seek) {
+            Err(Fault::Check(observed @ Observed::Position { .. })) => assert_eq!(
+                observed.to_string(),
+                format!(
+                    "{written} bytes past byte {} does not compute in 64 bits",
+                    u64::MAX - 100
+                )
+            ),
+            Err(Fault::Check(other)) => panic!("another check: {other}"),
+            Err(Fault::Io(e)) => panic!("a sink fault, not the check: {e}"),
+            Ok(()) => panic!("patched past u64"),
+        }
+        assert_eq!(
+            writer.out.sink.calls, calls,
+            "no seek and no write after the check"
+        );
+    }
+
+    /// `position-overflow` on a run of an accumulated image whose bytes miss what is held: the
+    /// run is never silently dropped, the error is the check, and nothing reaches the sink.
+    #[test]
+    fn position_overflow_on_a_run_outside_the_held_image() {
+        use crate::spec::FeedOrder;
+        let spec = ImageSpec::new(5, 3, 2, SampleFormat::U16)
+            .expect("sizes")
+            .with_feed_order(FeedOrder::RowInterleaved);
+        let plan = WriteOptions::new(Format::Fits).plan(&Document::from(spec));
+        let mut writer = Writer::from_plan(plan, Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        let calls = writer.out.sink.calls;
+        // Four bytes held where the image's sixty belong.
+        writer.held = vec![0; 4];
+        let error = writer
+            .write_at(0, SampleSlice::U16(&[SAMPLE; 5]))
+            .expect_err("the run misses what is held");
+        let text = message(&error);
+        assert!(
+            text.starts_with(
+                "astroframe internal check failed: position-overflow: a run of 5 samples of 2 \
+                 bytes at sample 0 passes the 4 bytes held."
+            ),
+            "{text}"
+        );
+        assert_eq!(writer.out.sink.calls, calls, "nothing after the check");
+        assert!(matches!(
+            writer.write_at(0, SampleSlice::U16(&[SAMPLE; 5])),
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+
+    /// `position-overflow` on a run buffer that holds no sample of the image's width: the check,
+    /// not a loop that never advances.
+    #[test]
+    fn position_overflow_on_a_run_buffer_narrower_than_a_sample() {
+        let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        let calls = writer.out.sink.calls;
+        writer.out.buffer = Vec::with_capacity(1);
+        let capacity = writer.out.buffer.capacity();
+        let error = writer
+            .write_image(SampleSlice::U16(&[SAMPLE; 15]))
+            .expect_err("no sample fits");
+        let text = message(&error);
+        assert!(
+            text.starts_with(&format!(
+                "astroframe internal check failed: position-overflow: a run of 15 samples of 2 \
+                 bytes does not fit the run buffer of {capacity} bytes."
+            )),
+            "{text}"
+        );
+        assert_eq!(writer.out.sink.calls, calls, "nothing after the check");
+    }
+
+    /// `position-overflow` where the checksum cards are not where the plan counted them: the
+    /// header is never sealed at another record, and the cards are never patched from another.
+    /// Here headers of one record, `END` alone, which has room for neither card, and of two,
+    /// which has room for `CHECKSUM` and not for `DATASUM` before it.
+    #[test]
+    fn position_overflow_when_the_checksum_cards_are_not_counted() {
+        use super::{SeekFn, Sums};
+        use std::io::Seek;
+        let seek: SeekFn<Recording> = <Recording as Seek>::seek;
+        let writer = |records: u64| {
+            let mut plan = WriteOptions::new(Format::Fits).plan(&Document::from(
+                ImageSpec::new(5, 3, 1, SampleFormat::U16).expect("sizes"),
+            ));
+            plan.fits[0].cards.truncate(records as usize - 1);
+            plan.fits[0].records = records;
+            Writer::from_plan(plan, Recording::default(), Some(seek), 0).expect("opens")
+        };
+        let one = writer(1);
+        let sealed = one
+            .render(0, Sums::Summed(0))
+            .expect_err("no CHECKSUM record");
+        let mut two = writer(2);
+        let patched = two.patch(0, 0, seek).expect_err("no DATASUM record");
+        for (error, count, back, records) in [(sealed, 1, 2, 1), (patched, 2, 3, 2)] {
+            let text = message(&error);
+            assert!(
+                text.starts_with(&format!(
+                    "astroframe internal check failed: position-overflow: {count} checksum \
+                     records {back} from the end of the {records} records of HDU 0 are not \
+                     within its 2880 rendered bytes."
+                )),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            one.out.sink.calls + two.out.sink.calls,
+            0,
+            "no seek and no write"
+        );
+    }
+
     /// The data sum is the same however the bytes are cut: every piece length from one to
     /// seven bytes, at every offset, against the whole.
     #[test]
@@ -2002,20 +2288,65 @@ mod tests {
         assert_eq!(carries.value(), 2);
     }
 
-    /// The message carries no text of the document, the options, the converters or the
-    /// samples, whatever check fails and wherever.
+    /// The message carries no text of the document, the options, the converters, the output
+    /// path or the samples, whatever check fails and wherever: each site of `position-overflow`
+    /// is tripped on the sentinel's document, the last through `create` at a path holding it.
     #[test]
     fn the_message_says_nothing_it_must_not() {
+        use super::{SeekFn, Sums};
+        use std::io::Seek;
+        let samples = [SAMPLE; 30];
+        let mut errors = Vec::new();
+        // A bound lowered under a write.
         let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
         writer.at_open().expect("the header goes out");
         writer.out.bound = writer.out.written;
-        let error = writer
-            .write_image(SampleSlice::U16(&[SAMPLE; 15]))
-            .expect_err("trips");
-        let text = message(&error);
-        assert!(!text.contains(SENTINEL), "{text}");
-        assert!(!text.contains(&SAMPLE.to_string()), "{text}");
-        assert!(!text.contains(&format!("{SAMPLE:x}")), "{text}");
+        errors.push(writer.write_image(SampleSlice::U16(&samples[..15])));
+        // A header the plan counted a record short, in the opener.
+        let mut short = plan();
+        short.fits[0].records += 1;
+        let mut writer = Writer::from_plan(short, Recording::default(), None, 0).expect("opens");
+        errors.push(writer.at_open());
+        // A run outside the image held whole.
+        let held = options().plan(&document_of(2, FeedOrder::RowInterleaved));
+        let mut writer = Writer::from_plan(held, Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.held = vec![0; 4];
+        errors.push(writer.write_at(0, SampleSlice::U16(&samples[..5])));
+        // A run buffer narrower than a sample.
+        let mut writer = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.out.buffer = Vec::with_capacity(1);
+        errors.push(writer.write_image(SampleSlice::U16(&samples[..15])));
+        // Checksum records not where they were counted, and a patch past `u64`.
+        let seek: SeekFn<Recording> = <Recording as Seek>::seek;
+        let mut none = plan();
+        none.fits[0].cards.clear();
+        none.fits[0].records = 1;
+        let writer = Writer::from_plan(none, Recording::default(), Some(seek), 0).expect("opens");
+        errors.push(writer.render(0, Sums::Summed(0)).map(drop));
+        let mut writer =
+            Writer::from_plan(plan(), Recording::default(), Some(seek), 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.out.start = u64::MAX - 100;
+        let written = writer.out.written;
+        let patched = writer.out.patch(written - 160, &[0; 160], seek);
+        errors.push(patched.map_err(|f| writer.fault(f)));
+        // Through `create`, at a path holding the sentinel.
+        let path =
+            std::env::temp_dir().join(format!("astroframe-{SENTINEL}-{}.fits", std::process::id()));
+        let mut writer = plan().create(&path).expect("creates");
+        writer.out.bound = writer.out.written;
+        errors.push(writer.write_image(SampleSlice::U16(&samples[..15])));
+        std::fs::remove_file(&path).expect("removes the file");
+        assert_eq!(errors.len(), 7);
+        for error in errors {
+            let text = message(&error.expect_err("trips"));
+            assert!(text.starts_with("astroframe internal check failed: position-overflow"));
+            assert!(!text.contains(SENTINEL), "{text}");
+            assert!(!text.contains(&SAMPLE.to_string()), "{text}");
+            assert!(!text.contains(&format!("{SAMPLE:x}")), "{text}");
+        }
     }
 
     /// Past sixteen images the message counts the rest.
