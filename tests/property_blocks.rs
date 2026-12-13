@@ -553,7 +553,8 @@ fn unavailable_rows() -> Vec<(&'static str, String, PropertyUnavailable)> {
 /// Criterion *What is unavailable says why*: `url(…)` and `path(…)` report `External`, each
 /// `InvalidDeclared` row reports that reason, and in every case the image decodes and the other
 /// properties are reported. No read lands beyond the header before the pixels are asked for, so
-/// nothing the file names was fetched.
+/// nothing the file names was fetched, and the address an external location names is reported
+/// nowhere.
 #[test]
 fn what_is_unavailable_says_why() {
     for (what, element, reason) in unavailable_rows() {
@@ -583,6 +584,14 @@ fn what_is_unavailable_says_why() {
             "{what}"
         );
         assert!(header.decline_reason().is_none(), "{what}");
+        // The address an external location names is reported nowhere.
+        let printed = format!("{header:?}");
+        for address in ["example.invalid", "x.bin"] {
+            assert!(
+                !printed.contains(address),
+                "{what}: the header reports {address}"
+            );
+        }
         let image = reader.read_image().expect("the image decodes");
         common::assert_same_bits(
             &image.into_samples(),
