@@ -1874,8 +1874,10 @@ fn property_values_survive_in_all_three_of_their_shapes() {
             columns: 4
         }
     );
-    // Carrying its type is what lets a consumer tell a missing astrometric solution from one
-    // this version cannot read.
+    // No `byteOrder` attribute is little-endian (§10.4), reported as the file's statement.
+    assert_eq!(block.byte_order(), astroframe::ByteOrder::Little);
+    // Carrying its type, dimensions and byte order is what tells a consumer how to read the
+    // bytes a fetch returns.
     assert_eq!(solution.property_type(), &PropertyType::F64Matrix);
 
     // The three `type` cases, which is what "graded on all three" means.

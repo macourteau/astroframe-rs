@@ -14,7 +14,7 @@
 //! | Read monolithic XISF files | `reads_several_images_of_different_shapes_from_one_monolithic_file` |
 //! | Read 8/16/32/64-bit scalar properties | `scalar_properties_of_every_width` |
 //! | Read multiple `Image` elements from one file | `reads_several_images_of_different_shapes_from_one_monolithic_file` |
-//! | Read inline, embedded and attachment block locations | `reads_both_pixel_locations_that_an_image_may_use` — partial, see below |
+//! | Read inline, embedded and attachment block locations | `reads_both_pixel_locations_that_an_image_may_use`, and inline through a property, `reads_an_inline_block_through_a_property` — pixel data partial, see below |
 //! | Read little-endian and big-endian data blocks | `data_blocks_in_both_byte_orders` |
 //! | Decompress all standard codecs, including blocks with uncompressed subblocks | `reads_every_standard_codec_and_its_shuffled_variant`, `reads_data_blocks_with_uncompressed_subblocks` |
 //! | Verify SHA-1, SHA-256 and SHA-512 checksums | `the_three_checksum_algorithms_every_decoder_must_verify` |
@@ -32,7 +32,7 @@
 //! serialize pixel data as an inline XISF data block", the restriction being that Image
 //! elements can have child XML elements. Neither Revision 1 nor Revision 2 resolved it. This
 //! crate follows §11.5 — inline pixel data is `Malformed`, graded in `tests/xisf_decisions.rs` —
-//! and reads inline blocks everywhere else they are legal.
+//! and reads inline blocks where they are legal: a block-valued property's, in both encodings.
 //!
 //! §7.1's baseline **encoder** bullets are not graded anywhere: this crate is decode-only and
 //! claims no encoder conformance.
@@ -58,9 +58,9 @@ use common::kind;
 #[cfg(feature = "checksum")]
 use common::xisf::checksum_attr;
 use common::xisf::{
-    Unit, attached_image, attached_u16, base64, be_u16, decodes_to, embedded_u16, expected_f32,
-    expected_u8, expected_u16, image_element, le_f32, le_u8, le_u16, lz4, read_one, repeating_u16,
-    samples, seekable, shuffle, zlib, zstd_raw,
+    PropertyBlock, Stored, Unit, attached_image, attached_u16, base64, be_u16, decodes_to,
+    embedded_u16, expected_f32, expected_u8, expected_u16, image_element, le_f32, le_u8, le_u16,
+    lz4, read_one, repeating_u16, samples, seekable, shuffle, zlib, zstd_raw,
 };
 
 /// The property a fixture declares under `id`, or a panic naming what it did declare.
@@ -243,6 +243,44 @@ fn reads_both_pixel_locations_that_an_image_may_use() {
     let (_, from_embedded) = read_one(embedded_u16("", r#"encoding="base64""#, &base64(&stored)));
     assert_same_bits(&from_attachment, &expected_u16(&levels), "attachment");
     assert_same_bits(&from_embedded, &from_attachment, "the two locations agree");
+}
+
+/// §7.2's *inline* location, read where §11.5 lets a block be inline: through a property.
+///
+/// One `F64Vector` stored `inline:base64` and `inline:hex` beside the image, each fetched and
+/// compared byte for byte with what was stored. The image decodes beside them.
+#[test]
+fn reads_an_inline_block_through_a_property() {
+    let levels = samples();
+    let stored: Vec<u8> = [1.5f64, -2.25, 1e300]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let attrs = |id: &str| format!(r#"id="{id}" type="F64Vector" length="3""#);
+    let unit = Unit::new()
+        .image_with_properties(
+            r#"geometry="4:3:1" sampleFormat="UInt16""#,
+            le_u16(&levels),
+            &[
+                PropertyBlock::new(&attrs("Test:Base64"), &stored, Stored::InlineBase64),
+                PropertyBlock::new(&attrs("Test:Hex"), &stored, Stored::InlineHex),
+            ],
+        )
+        .build();
+    let mut reader = seekable(unit).expect("the unit constructs");
+    assert!(reader.next_image().expect("the walk advances"));
+    let header = reader.current_header().expect("the advanced position");
+    for id in ["Test:Base64", "Test:Hex"] {
+        let block = property(&header, id)
+            .value()
+            .as_block()
+            .expect("an inline block is a block in the file");
+        assert_eq!(block.position(), None, "{id}: held in the header");
+        let bytes = reader.read_property_block(block).expect("the block reads");
+        assert_eq!(bytes.as_slice(), stored.as_slice(), "{id}");
+    }
+    let image = reader.read_image().expect("the image decodes beside them");
+    assert_same_bits(&image.into_samples(), &expected_u16(&levels), "the image");
 }
 
 /// §7.2's *`Planar` and `Normal` pixel storage* bullet, and its *`Gray` and `RGB` colour
