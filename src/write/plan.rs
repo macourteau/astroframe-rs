@@ -6171,6 +6171,7 @@ mod tests {
 
     const R: u64 = RUN_BUFFER;
     /// A FITS header of these documents: under 36 records, one block, held while it is laid out.
+    #[cfg(feature = "fits")]
     const H: u64 = FITS_BLOCK;
     const SINKS: [SinkKind; 2] = [SinkKind::Seekable, SinkKind::Sequential];
     const SUPPLIES: [Supply; 2] = [Supply::Whole, Supply::Runs];
@@ -6219,6 +6220,7 @@ mod tests {
         encoder_state(resolve(Compression::new(codec), SampleFormat::U16, 1))
     }
 
+    #[cfg(feature = "fits")]
     #[test]
     fn fits_streams_except_a_summed_unit_on_a_pipe() {
         let document = two_images();
@@ -6408,17 +6410,27 @@ mod tests {
     fn runs_in_an_order_the_storage_does_not_have_are_accumulated() {
         let rgb = spec(4, 4, 3);
         let s = 96;
-        let fits = WriteOptions::new(Format::Fits);
-        let interleaved = Document::from(rgb.clone().with_feed_order(FeedOrder::RowInterleaved));
-        assert_eq!(
-            residency(&fits, &interleaved, SinkKind::Seekable, Supply::Runs),
-            Residency::Image { bytes: R + s + H },
-            "a planar target fed rows"
-        );
-        assert_eq!(
-            residency(&fits, &interleaved, SinkKind::Seekable, Supply::Whole),
-            Residency::Streaming { bytes: R + H }
-        );
+        // FITS stores channels as planes; one channel has one order.
+        #[cfg(feature = "fits")]
+        {
+            let fits = WriteOptions::new(Format::Fits);
+            let interleaved =
+                Document::from(rgb.clone().with_feed_order(FeedOrder::RowInterleaved));
+            assert_eq!(
+                residency(&fits, &interleaved, SinkKind::Seekable, Supply::Runs),
+                Residency::Image { bytes: R + s + H },
+                "a planar target fed rows"
+            );
+            assert_eq!(
+                residency(&fits, &interleaved, SinkKind::Seekable, Supply::Whole),
+                Residency::Streaming { bytes: R + H }
+            );
+            let gray = Document::from(spec(4, 4, 1).with_feed_order(FeedOrder::RowInterleaved));
+            assert_eq!(
+                residency(&fits, &gray, SinkKind::Seekable, Supply::Runs),
+                Residency::Streaming { bytes: R + H }
+            );
+        }
         let xisf = WriteOptions::new(Format::Xisf);
         let mut normal = rgb.clone();
         normal.pixel_storage = Some(PixelStorage::Normal);
@@ -6440,12 +6452,6 @@ mod tests {
                 "Normal storage fed rows holds one row of every channel"
             );
         }
-        // One channel has one order.
-        let gray = Document::from(spec(4, 4, 1).with_feed_order(FeedOrder::RowInterleaved));
-        assert_eq!(
-            residency(&fits, &gray, SinkKind::Seekable, Supply::Runs),
-            Residency::Streaming { bytes: R + H }
-        );
     }
 
     fn with_block(document: &mut Document, length: usize) {
