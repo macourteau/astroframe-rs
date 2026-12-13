@@ -13,6 +13,8 @@
 
 #![allow(dead_code)] // each integration test binary uses a different subset
 
+// Its builders hand their bytes to a reader; a suite without `read` grades with the rest.
+#[cfg(feature = "read")]
 pub mod xisf;
 
 use astroframe::{Error, Granularity};

@@ -108,6 +108,10 @@ pub(crate) mod xisf;
 )]
 pub(crate) mod keyword_text;
 
+// The writing direction.
+#[cfg(feature = "write")]
+pub(crate) mod spec;
+
 /// The `read` gate, graded. A disabled direction removes its types, so with `read` off none of
 /// these lines compiles. Each item has its own block: a block fails as a whole, and one item
 /// left ungated would otherwise hide behind another.
@@ -150,6 +154,114 @@ pub(crate) mod keyword_text;
 #[cfg(all(doctest, not(feature = "read")))]
 struct ReadGate;
 
+/// The `write` gate, graded as the `read` gate is: with `write` off none of these lines
+/// compiles. The description types are the writer's, and the constructors on the shared
+/// metadata types exist to build writer input, so a read-only build has none of them: there a
+/// reader is the only source of a `Keyword`, a `Property` or a `Cfa`, and `Resolution` and
+/// `DisplayFunction` have only `Default`.
+///
+/// ```compile_fail
+/// use astroframe::ImageSpec;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Document;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::FeedOrder;
+/// ```
+///
+/// ```compile_fail
+/// let _ = astroframe::Keyword::string("A", "x");
+/// ```
+///
+/// ```compile_fail
+/// let _ = astroframe::Keyword::literal("A", "1");
+/// ```
+///
+/// ```compile_fail
+/// let _ = astroframe::Keyword::commentary("HISTORY", "x");
+/// ```
+///
+/// ```compile_fail
+/// fn f(k: astroframe::Keyword) { let _ = k.with_comment("c"); }
+/// ```
+///
+/// ```compile_fail
+/// let _ = astroframe::Property::new("A", astroframe::PropertyType::String, "x");
+/// ```
+///
+/// ```compile_fail
+/// fn f(b: astroframe::BlockBytes) {
+///     let _ = astroframe::Property::block("A", astroframe::PropertyType::UI8Vector, b);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn f(p: astroframe::Property, b: astroframe::BlockBytes) { let _ = p.with_bytes(b); }
+/// ```
+///
+/// ```compile_fail
+/// fn f(p: astroframe::Property) { let _ = p.with_comment("c"); }
+/// ```
+///
+/// ```compile_fail
+/// fn f(p: astroframe::Property) { let _ = p.with_format("f"); }
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::{BlockBytes, BlockDimensions, ByteOrder};
+/// let _ = BlockBytes::new(Vec::new(), BlockDimensions::Unspecified, ByteOrder::Little);
+/// ```
+///
+/// ```compile_fail
+/// let _ = astroframe::Cfa::new("RGGB", 2, 2);
+/// ```
+///
+/// ```compile_fail
+/// fn f(c: astroframe::Cfa) { let _ = c.with_name("n"); }
+/// ```
+///
+/// ```compile_fail
+/// let _ = astroframe::Resolution::new(1.0, 1.0, astroframe::ResolutionUnit::Inch);
+/// ```
+///
+/// ```compile_fail
+/// let d = astroframe::DisplayFunction::default();
+/// let _ = d.with_midtones(d.midtones());
+/// ```
+///
+/// ```compile_fail
+/// let d = astroframe::DisplayFunction::default();
+/// let _ = d.with_shadows(d.shadows());
+/// ```
+///
+/// ```compile_fail
+/// let d = astroframe::DisplayFunction::default();
+/// let _ = d.with_highlights(d.highlights());
+/// ```
+///
+/// ```compile_fail
+/// let d = astroframe::DisplayFunction::default();
+/// let _ = d.with_low_range(d.low_range());
+/// ```
+///
+/// ```compile_fail
+/// let d = astroframe::DisplayFunction::default();
+/// let _ = d.with_high_range(d.high_range());
+/// ```
+///
+/// What a read-only build keeps of the two: `Default`, the values XISF §11.11 and §11.9 name.
+///
+/// ```
+/// let resolution = astroframe::Resolution::default();
+/// assert_eq!((resolution.horizontal(), resolution.vertical()), (72.0, 72.0));
+/// assert_eq!(astroframe::DisplayFunction::default().midtones().red_gray, 0.5);
+/// ```
+#[cfg(all(doctest, not(feature = "write")))]
+struct WriteGate;
+
 pub use error::{Error, Result};
 pub use header::{
     Bounds, BoundsUnavailable, ColorSpace, DeclineClass, DeclineReason, Format, Geometry,
@@ -172,3 +284,5 @@ pub use reader::{Chunk, Chunks, Reader};
 pub use samples::{F64Iter, SampleFormat, SampleSlice, Samples};
 #[cfg(feature = "read")]
 pub use source::{Seekable, Sequential, Source};
+#[cfg(feature = "write")]
+pub use spec::{Document, FeedOrder, ImageSpec};

@@ -107,7 +107,7 @@ release that ships the writer, and the version stays 0.4.1 until then.
 ### Changed
 
 - **A `write` feature exists, on by default.** It enables `lz4_flex`'s `safe-encode` when `xisf`
-  has brought that crate in, and gates no item of this version.
+  has brought that crate in, and gates the description of an output listed under Added.
 - **The examples live in `examples/read/`** under the names they had, each declared in
   `Cargo.toml`. `cargo run --example 01_header` is unchanged.
 
@@ -139,6 +139,23 @@ release that ships the writer, and the version stays 0.4.1 until then.
   block's stored and decoded sizes, each; the second bounds the sum of every fetch a reader
   admits, each charged the larger of its two sizes when it is admitted, whether or not it then
   succeeds. Neither image cap governs a property block.
+- `ImageSpec`, `Document` and `FeedOrder`, under `write`: the description of an output. An
+  `ImageSpec` states one image's geometry and sample format, fixed when it is built and checked
+  then (a zero axis, a sample count beyond `usize` and a byte count beyond `u64` are each
+  `InvalidRequest`), its FITS scaling, the order its samples arrive in, eleven optional
+  attributes and its own keywords and properties. A `Document` holds the images in order and the
+  keywords and properties that belong to the file. `ImageSpec::from_header`,
+  `Document::from_header` and `Document::push_header` build either from a header the reader
+  reported, the image at image scope only and the document's lists at document scope, without
+  copying a list. Building a description reads and decodes nothing, so no decoded output moves:
+  no function the reader calls changed, and the suite under `--all-features` and under
+  `read,fits,xisf,checksum` passes as it did.
+- Constructors on the shared metadata types, under `write`: `Keyword::string`,
+  `Keyword::literal`, `Keyword::commentary` and `Keyword::with_comment`; `Property::new`,
+  `Property::block`, `Property::with_bytes`, `Property::with_comment` and
+  `Property::with_format`; `BlockBytes::new`; `Cfa::new` and `Cfa::with_name`;
+  `Resolution::new`; and one setter per parameter of `DisplayFunction`. They validate nothing:
+  what a value may hold is the writer's to judge.
 
 ### Documentation
 
