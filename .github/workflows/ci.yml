@@ -387,6 +387,44 @@ jobs:
             fail "a converted specification file is committed under reference/: $(echo "$converted" | tr '\n' ' ')"
           fi
 
+          # One file names the normalizer. Under `src/write/` only `sample_convert.rs` may name
+          # `Normalizer`; no other write file, neither `encode` module and not `compress.rs`
+          # names anything of `src/normalize.rs` beyond `SampleRange`, `Sample` and `Scaling`
+          # (the last because `ImageReport::scaling` returns it). A file that does not exist
+          # yet is not listed by `git ls-files`, so it is skipped. Comments are stripped before
+          # the `Normalizer` search for the reason given for the numeric ban above; the import
+          # scan reads whole files, so a rustfmt-wrapped `use` list is one unit.
+          normalizer_files="$(git ls-files 'src/write/*.rs' src/fits/encode.rs src/xisf/encode.rs \
+                              src/xisf/compress.rs | grep -vFx src/write/sample_convert.rs || true)"
+          for f in $normalizer_files; do
+            sed 's|//.*||' "$f" | grep -qw Normalizer && fail "$f names Normalizer"
+            hits="$(sed 's|//.*||' "$f" | perl -0777 -ne '
+                while (/\bnormalize::(\{[^}]*\}|\w+)/g) {
+                  for my $n ($1 =~ /\w+/g) {
+                    print "$n\n" unless $n =~ /^(SampleRange|Sample|Scaling|self)$/;
+                  }
+                }')"
+            [ -z "$hits" ] || fail "$f names $(echo "$hits" | tr '\n' ' ')of normalize beyond SampleRange, Sample and Scaling"
+          done
+
+          # The quoting routine is the one formatter in a file the reader calls, and it stays
+          # there only because it sits under a `write` gate: the reader neither calls nor
+          # compiles it. It must be defined in `src/keyword_text.rs`, directly under that gate,
+          # and no file that is not a writer may import it.
+          grep -B1 -E '^pub\(crate\) fn escape\b' src/keyword_text.rs \
+            | grep -qFx '#[cfg(feature = "write")]' \
+            || fail "the quoting routine is not 'escape' under #[cfg(feature = \"write\")] in src/keyword_text.rs"
+          stray="$(git ls-files 'src/*.rs' | grep -vFx src/keyword_text.rs \
+                   | xargs grep -nE '^\s*(pub(\([a-z]+\))? )?fn escape\b' || true)"
+          [ -z "$stray" ] || { echo "$stray"; fail "a second quoting routine outside src/keyword_text.rs"; }
+          for f in $(git ls-files 'src/*.rs'); do
+            case "$f" in
+              src/keyword_text.rs|src/spec.rs|src/write/*|src/fits/encode.rs|src/xisf/encode.rs|src/xisf/compress.rs) continue ;;
+            esac
+            sed 's|//.*||' "$f" | perl -0777 -ne 'exit(/keyword_text::(escape\b|\{[^}]*\bescape\b)/ ? 1 : 0)' \
+              || fail "$f, which the reader calls, imports the quoting routine"
+          done
+
           echo "all grep-shaped criteria pass"
 
   deps-greps:

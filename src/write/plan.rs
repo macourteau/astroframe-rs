@@ -3489,7 +3489,7 @@ mod fits_cards {
                 text.is_empty()
                     || match declared {
                         Declared::String => false,
-                        Declared::Logical => text == "T" || text == "F",
+                        Declared::Logical => lex_logical(text).is_some(),
                         Declared::Integer => lex_integer(text).is_some(),
                         Declared::Real => lex_integer(text).is_some() || lex_number(text).is_some(),
                     }

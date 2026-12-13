@@ -1260,6 +1260,18 @@ fn keywords_the_writer_does_not_own_pass_through() {
     }
 }
 
+/// A reserved logical keyword is typed by the reader's logical lexer: `T` and `F` both state a
+/// logical, and no spelling the lexer refuses does.
+#[test]
+fn a_reserved_logical_keyword_is_typed_by_the_readers_lexer() {
+    for conformance in BOTH {
+        assert!(alone(conformance, lit("BLOCKED", "T")).is_empty());
+        assert!(alone(conformance, lit("BLOCKED", "F")).is_empty());
+        assert!(!alone(conformance, lit("BLOCKED", "t")).is_empty());
+        assert!(!alone(conformance, lit("BLOCKED", "1")).is_empty());
+    }
+}
+
 /// A keyword built by a constructor is judged as one a reader produced with the same name,
 /// kind, text and comment. The origin is not part of that tuple: a data-less primary's cards,
 /// reported `PrimaryHeader`, are judged as the same keywords built with `Image`.
