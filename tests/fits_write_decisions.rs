@@ -2608,3 +2608,312 @@ mod bytes {
         assert!(headers(&bytes)[1].iter().all(|r| !r.starts_with("INHERIT")));
     }
 }
+
+/// What the bytes read back as through this crate's reader: the same-format round trip for
+/// every sample format, the keyword tuples under both paddings, the walk of a file with a
+/// data-less primary, and a file cut short by a failing sink.
+#[cfg(feature = "read")]
+mod reread {
+    use super::bytes::written;
+    use super::*;
+    use astroframe::{Error, KeywordOrigin, Reader, SampleSlice, ValueKind};
+    use std::io::Cursor;
+
+    /// Every sample of a slice as the bits of a `u64`: the comparison that sees a sign of zero
+    /// and a NaN payload.
+    fn bits(samples: SampleSlice<'_>) -> Vec<u64> {
+        match samples {
+            SampleSlice::U8(v) => v.iter().map(|&x| u64::from(x)).collect(),
+            SampleSlice::U16(v) => v.iter().map(|&x| u64::from(x)).collect(),
+            SampleSlice::U32(v) => v.iter().map(|&x| u64::from(x)).collect(),
+            SampleSlice::U64(v) => v.to_vec(),
+            SampleSlice::I16(v) => v.iter().map(|&x| u64::from(x as u16)).collect(),
+            SampleSlice::I32(v) => v.iter().map(|&x| u64::from(x as u32)).collect(),
+            SampleSlice::I64(v) => v.iter().map(|&x| x as u64).collect(),
+            SampleSlice::F32(v) => v.iter().map(|&x| u64::from(x.to_bits())).collect(),
+            SampleSlice::F64(v) => v.iter().map(|&x| x.to_bits()).collect(),
+        }
+    }
+
+    /// A FITS pair by its bits; the reader states (1, 0) where none is written.
+    fn pair(scaling: Option<Scaling>) -> Option<(u64, u64)> {
+        match scaling {
+            Some(Scaling::Fits { bscale, bzero }) => Some((bscale.to_bits(), bzero.to_bits())),
+            None => None,
+            Some(other) => panic!("not a FITS pair: {other:?}"),
+        }
+    }
+
+    /// Each format over its extremes, mid-range values and 257, and the floats over both
+    /// zeros, a subnormal, the infinities and quiet and signalling NaNs: written unscaled and
+    /// under (0.5, -3), reread to the same bits at the same position, the stated pair as its
+    /// two `f64`s. The unsigned formats reread as the stored signed type under their Table 11
+    /// pair, each value its sign bit flipped.
+    #[test]
+    fn a_same_format_round_trip_is_bit_identical() {
+        use astroframe::Samples;
+        let cases: Vec<(Samples, Option<(SampleFormat, u64)>)> = vec![
+            (Samples::U8(vec![0, 1, 127, 128, 254, 255]), None),
+            (Samples::I16(vec![i16::MIN, -1, 0, 1, 257, i16::MAX]), None),
+            (Samples::I32(vec![i32::MIN, -1, 0, 1, 257, i32::MAX]), None),
+            (Samples::I64(vec![i64::MIN, -1, 0, 1, 257, i64::MAX]), None),
+            (
+                Samples::F32(vec![
+                    -0.0,
+                    0.0,
+                    f32::from_bits(1),
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::from_bits(0x7F80_0001),
+                ]),
+                None,
+            ),
+            (
+                Samples::F64(vec![
+                    -0.0,
+                    f64::from_bits(1),
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::from_bits(0x7FF8_0000_0000_1234),
+                    f64::from_bits(0x7FF0_0000_0000_0001),
+                ]),
+                None,
+            ),
+            (
+                Samples::U16(vec![0, 1, 257, 32767, 32768, u16::MAX]),
+                Some((SampleFormat::I16, 1 << 15)),
+            ),
+            (
+                Samples::U32(vec![0, 1, 257, (1 << 31) - 1, 1 << 31, u32::MAX]),
+                Some((SampleFormat::I32, 1 << 31)),
+            ),
+            (
+                Samples::U64(vec![0, 1, 257, (1 << 63) - 1, 1 << 63, u64::MAX]),
+                Some((SampleFormat::I64, 1 << 63)),
+            ),
+        ];
+        for (samples, unsigned) in cases {
+            let format = samples.format();
+            let stated: &[Option<(f64, f64)>] = if unsigned.is_some() {
+                &[None]
+            } else {
+                &[None, Some((0.5, -3.0))]
+            };
+            for &pair_stated in stated {
+                let mut spec = ImageSpec::new(3, 1, 2, format).expect("sizes");
+                if let Some((s, z)) = pair_stated {
+                    spec = spec.with_fits_scaling(s, z).expect("pair");
+                }
+                let what = format!("{format:?} under {pair_stated:?}");
+                let bytes = written(&fits(Strict), &Document::from(spec), &[samples.as_slice()]);
+                let mut reader = Reader::sequential(Cursor::new(&bytes)).expect("reads");
+                assert!(reader.next_image().expect("an image"), "{what}");
+                let header = reader.current_header().expect("a header");
+                assert_eq!(
+                    header.geometry().map(|g| (g.width, g.height, g.channels)),
+                    Some((3, 1, 2)),
+                    "{what}"
+                );
+                let back = reader.read_samples().expect("samples");
+                match unsigned {
+                    None => {
+                        assert_eq!(back.format(), format, "{what}");
+                        assert_eq!(bits(back.as_slice()), bits(samples.as_slice()), "{what}");
+                        // The reader states (1, 0) where no pair is written.
+                        let (s, z) = pair_stated.unwrap_or((1.0, 0.0));
+                        assert_eq!(
+                            pair(header.scaling()),
+                            Some((s.to_bits(), z.to_bits())),
+                            "{what}"
+                        );
+                    }
+                    Some((stored, offset)) => {
+                        assert_eq!(back.format(), stored, "{what}");
+                        let flipped: Vec<u64> = bits(samples.as_slice())
+                            .iter()
+                            .map(|v| v ^ offset)
+                            .collect();
+                        assert_eq!(bits(back.as_slice()), flipped, "{what}");
+                        let bzero = offset as f64;
+                        assert_eq!(
+                            pair(header.scaling()),
+                            Some((1f64.to_bits(), bzero.to_bits())),
+                            "{what}"
+                        );
+                    }
+                }
+                assert!(!reader.next_image().expect("the end"), "{what}");
+            }
+        }
+    }
+
+    fn tuples(header: &astroframe::Header) -> Vec<(String, String, ValueKind, Option<String>)> {
+        header
+            .keywords()
+            .iter()
+            .filter(|k| k.origin() == KeywordOrigin::Image)
+            .map(|k| {
+                (
+                    k.name().to_owned(),
+                    k.value().to_owned(),
+                    k.value_kind(),
+                    k.comment().map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    /// The keywords the writer does not own reread as the same tuples, in order with
+    /// duplicates, under both paddings: a padded string, the null string, an absent and an
+    /// empty comment kept apart, a literal as given, a `CONTINUE` chain and commentary.
+    #[test]
+    fn keywords_reread_as_the_same_tuples() {
+        let keywords = vec![
+            string("OBJECT", "M31"),
+            string("OBJECT", "M31"),
+            string("EMPTY", ""),
+            string("NOCOM", "a"),
+            string("EMPTYC", "a").with_comment(""),
+            lit("EXPTIME", "300.0").with_comment("[s] exposure"),
+            lit("RATIO", "3.0E2"),
+            string("LONG", &"x'y".repeat(40)).with_comment("long"),
+            commentary("HISTORY", "calibrated"),
+        ];
+        for padding in [FitsStringPadding::Eight, FitsStringPadding::Natural] {
+            let document = Document::from(with(image(SampleFormat::U8, 1), &keywords));
+            let options = fits(Strict).with_fits_string_padding(padding);
+            let bytes = written(&options, &document, &[SampleSlice::U8(&[0; 12])]);
+            let mut reader = Reader::sequential(Cursor::new(&bytes)).expect("reads");
+            assert!(reader.next_image().expect("an image"));
+            let header = reader.current_header().expect("a header");
+            let got: Vec<_> = tuples(&header)
+                .into_iter()
+                .filter(|(name, ..)| {
+                    !matches!(
+                        name.as_str(),
+                        "SIMPLE" | "BITPIX" | "NAXIS" | "NAXIS1" | "NAXIS2"
+                    )
+                })
+                .collect();
+            let want: Vec<_> = keywords
+                .iter()
+                .map(|k| {
+                    (
+                        k.name().to_owned(),
+                        k.value().to_owned(),
+                        k.value_kind(),
+                        k.comment().map(str::to_owned),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{padding:?}");
+        }
+    }
+
+    /// The reader steps over a written data-less primary, reports its cards behind each
+    /// extension's, and walks as many images as the document holds, in order; each HDU has its
+    /// own scaling, so nothing leaks from one image to the next.
+    #[test]
+    fn a_data_less_primary_rereads_behind_each_extension() {
+        let mut document = Document::from(with(
+            ImageSpec::new(2, 2, 1, SampleFormat::U16).expect("sizes"),
+            &[string("IMG0", "a")],
+        ));
+        document.push(ImageSpec::new(3, 1, 1, SampleFormat::F32).expect("sizes"));
+        document.push(
+            ImageSpec::new(1, 1, 1, SampleFormat::I16)
+                .expect("sizes")
+                .with_fits_scaling(2.0, 0.0)
+                .expect("pair"),
+        );
+        document.keywords_mut().push(string("ORIGIN", "test"));
+        let bytes = written(
+            &fits(Strict),
+            &document,
+            &[
+                SampleSlice::U16(&[1, 2, 3, 4]),
+                SampleSlice::F32(&[0.5, -0.0, 2.0]),
+                SampleSlice::I16(&[-7]),
+            ],
+        );
+        let mut reader = Reader::sequential(Cursor::new(&bytes)).expect("reads");
+        let mut walked = Vec::new();
+        while reader.next_image().expect("walks") {
+            let header = reader.current_header().expect("a header");
+            let inherited: Vec<_> = header
+                .keywords()
+                .iter()
+                .filter(|k| k.origin() == KeywordOrigin::PrimaryHeader && k.name() == "ORIGIN")
+                .map(|k| k.value().to_owned())
+                .collect();
+            assert_eq!(inherited, ["test"]);
+            walked.push((header.sample_format(), pair(header.scaling())));
+        }
+        assert_eq!(
+            walked,
+            [
+                (
+                    Some(SampleFormat::I16),
+                    Some((1f64.to_bits(), 32768f64.to_bits()))
+                ),
+                (
+                    Some(SampleFormat::F32),
+                    Some((1f64.to_bits(), 0f64.to_bits()))
+                ),
+                (
+                    Some(SampleFormat::I16),
+                    Some((2f64.to_bits(), 0f64.to_bits()))
+                ),
+            ]
+        );
+    }
+
+    /// A file cut by a failing sink is whole HDUs then possibly one cut short: cut on an HDU
+    /// boundary it is a valid file of fewer images, and cut inside a data unit the complete
+    /// images decode and the cut one is `Malformed` at the pixel call.
+    #[test]
+    fn a_cut_file_is_whole_hdus_and_one_cut_short() {
+        use common::sinks::Failing;
+        let spec = || ImageSpec::new(5, 3, 1, SampleFormat::U16).expect("sizes");
+        let mut document = Document::from(spec());
+        document.push(spec());
+        let samples: Vec<u16> = (0..15).collect();
+        for (cut, images, malformed) in [(2 * 2880, 1, false), (3 * 2880 + 10, 1, true)] {
+            // A sink passed by reference stays the caller's after the failure.
+            let mut sink = Failing::after(cut);
+            let plan = fits(Strict).plan(&document);
+            let mut writer = plan.sequential(&mut sink).expect("opens");
+            writer
+                .write_image(SampleSlice::U16(&samples))
+                .expect("image 0");
+            let error = writer
+                .write_image(SampleSlice::U16(&samples))
+                .expect_err("the sink fails");
+            assert!(matches!(error, Error::Io(_)), "{error}");
+            drop(writer);
+            let mut reader = Reader::sequential(Cursor::new(&sink.bytes)).expect("reads");
+            let mut complete = 0;
+            loop {
+                match reader.next_image() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => panic!("cut at {cut}: {e}"),
+                }
+                match reader.read_samples() {
+                    Ok(back) => {
+                        let want: Vec<u64> =
+                            samples.iter().map(|&v| u64::from(v ^ 0x8000)).collect();
+                        assert_eq!(bits(back.as_slice()), want, "cut at {cut}");
+                        complete += 1;
+                    }
+                    Err(e) => {
+                        assert!(malformed, "cut at {cut}: {e}");
+                        assert!(matches!(e, Error::Malformed(_)), "cut at {cut}: {e}");
+                        break;
+                    }
+                }
+            }
+            assert_eq!(complete, images, "cut at {cut}");
+        }
+    }
+}
