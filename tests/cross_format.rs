@@ -915,3 +915,122 @@ fn fits_to_xisf_needs_only_a_colour_space() {
         Some(astroframe::ColorSpace::Rgb)
     );
 }
+
+// ------------------------------------------------------------------ criterion 32
+
+/// A one-image XISF unit of two `UInt16` samples (one sample per channel), its `<Image>`
+/// carrying `attributes` and `children`.
+fn xisf_stating(attributes: &str, children: &str, channels: u16) -> Vec<u8> {
+    let template = format!(
+        r#"<Image geometry="1:1:{channels}" sampleFormat="UInt16" {attributes} {{loc}}>{children}</Image>"#
+    );
+    let levels: Vec<u16> = (0..channels).collect();
+    Unit::new()
+        .attached(&template, le(&levels, u16::to_le_bytes))
+        .build()
+}
+
+/// Every file criterion 32 names, by what its header reports.
+fn files_a_reader_reports() -> Vec<(&'static str, Vec<u8>)> {
+    let repeated = {
+        let template = r#"<Image geometry="1:1:1" sampleFormat="UInt16" id="same" {loc}></Image>"#;
+        Unit::new()
+            .attached(template, le(&[1u16], u16::to_le_bytes))
+            .attached(template, le(&[2u16], u16::to_le_bytes))
+            .build()
+    };
+    vec![
+        (
+            "an imageType outside Table 12",
+            xisf_stating(r#"imageType="Weird""#, "", 1),
+        ),
+        (
+            "an orientation outside its eight spellings",
+            xisf_stating(r#"orientation="45""#, "", 1),
+        ),
+        (
+            "a Resolution unit neither inch nor cm",
+            xisf_stating(
+                "",
+                r#"<Resolution horizontal="300" vertical="300" unit="furlong"/>"#,
+                1,
+            ),
+        ),
+        (
+            "colorSpace RGB on one channel",
+            xisf_stating(r#"colorSpace="RGB""#, "", 1),
+        ),
+        ("an image id repeated across two images", repeated),
+        (
+            "BITPIX 16 with BZERO 0",
+            file(&[Hdu::primary()
+                .image_2d(16, 2, 1)
+                .card("BZERO", "0")
+                .data_i16(&[-1, 1])]),
+        ),
+        (
+            "a FITS float image, which states no bounds",
+            file(&[Hdu::primary().image_2d(-32, 2, 1).data_f32(&[0.5, 2.0])]),
+        ),
+        ("an XISF float image with no bounds", {
+            let template = r#"<Image geometry="2:1:1" sampleFormat="Float32" {loc}></Image>"#;
+            Unit::new()
+                .attached(template, le(&[0.5f32, 2.0], f32::to_le_bytes))
+                .build()
+        }),
+    ]
+}
+
+/// Criterion 32: the document a file's headers give, planned for either target under either
+/// conformance setting with each built-in sample converter or none, never makes an opener
+/// return `InvalidRequest`: each returns `Ok` or an error whose `decline_class()` is `Some`.
+#[test]
+fn a_file_never_causes_invalid_request() {
+    use astroframe::{Conformance, SampleConverter};
+    type Attach = Option<fn() -> SampleConverter>;
+    let converters: [(&str, Attach); 4] = [
+        ("none", None),
+        ("normalize", Some(SampleConverter::normalize)),
+        ("physical_f32", Some(SampleConverter::physical_f32)),
+        ("physical_f64", Some(SampleConverter::physical_f64)),
+    ];
+    let path = std::env::temp_dir().join(format!(
+        "astroframe-criterion-32-{}.out",
+        std::process::id()
+    ));
+    let mut failures = Vec::new();
+    for (what, source) in files_a_reader_reports() {
+        let document = describe(&read(&source));
+        for target in [Format::Fits, Format::Xisf] {
+            for conformance in [Conformance::Strict, Conformance::Lenient] {
+                for (converter, attach) in converters {
+                    let mut options = options(target).with_conformance(conformance);
+                    if let Some(attach) = attach {
+                        options = options.with_sample_converter(attach());
+                    }
+                    let plan = || options.plan(&document);
+                    let opened = [
+                        ("sequential", plan().sequential(Vec::new()).map(drop)),
+                        (
+                            "seekable",
+                            plan().seekable(std::io::Cursor::new(Vec::new())).map(drop),
+                        ),
+                        ("create", plan().create(&path).map(drop)),
+                    ];
+                    let _ = std::fs::remove_file(&path);
+                    for (opener, result) in opened {
+                        if let Err(error) = result
+                            && error.decline_class().is_none()
+                        {
+                            failures.push(format!(
+                                "{what}, {target:?}, {conformance:?}, {converter}, {opener}: \
+                                 {error}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

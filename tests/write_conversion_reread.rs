@@ -984,3 +984,218 @@ fn the_observers_taps_are_the_supplied_and_the_reread_samples() {
         assert_same_samples(after, reread(&bytes), &format!("{name}: after_conversion"));
     }
 }
+
+// ------------------------------------------------------------------ criteria 36 and 37
+
+/// Every native image of `bytes`, reread.
+fn natives(bytes: &[u8]) -> Vec<Native> {
+    let mut reader = Reader::sequential(Cursor::new(bytes)).expect("reads");
+    let mut out = Vec::new();
+    while reader.next_image().expect("walks") {
+        out.push(Native::from(reader.read_samples().expect("samples")));
+    }
+    out
+}
+
+/// Criterion 37 on both targets: beside a converted image the copies of `BITPIX`, `BSCALE`,
+/// `BZERO` and `BLANK` the plan keeps are what the written file rereads, and the reread equals
+/// `WritePlan::document()` under the comparison rules, a difference only where one of the four
+/// equivalences restates it. The samples are compared by criteria 12 and 13 above, so the diff
+/// is given the reread's own.
+#[test]
+fn the_conversion_keywords_reread_as_the_plans_document() {
+    use astroframe::{Conversion, Keyword};
+    use common::roundtrip::{Category, Loss, diff_fits};
+    let card = |name: &str, value: &str| Keyword::literal(name, value).with_comment("c");
+    let mut cases = Vec::new();
+    let mut i = image(2, SampleFormat::U16, None);
+    *i.keywords_mut() = vec![
+        card("BITPIX", "16"),
+        card("BZERO", "32768"),
+        card("BSCALE", "1"),
+        card("BLANK", "0"),
+        card("BITPIX", "8"),
+        card("DATAMIN", "0"),
+    ];
+    let float = SampleConverter::new("float", |_, _| {
+        Conversion::map(|v: u16| f32::from(v))
+            .with_bounds(SampleRange::new(0.0, 65_535.0).expect("a range"))
+    });
+    cases.push((
+        "U16 to F32",
+        Document::from(i),
+        float,
+        Native::U16(vec![0, u16::MAX]),
+    ));
+    let mut i = image(2, SampleFormat::I16, Some((1.0, 32768.0)));
+    *i.keywords_mut() = vec![
+        card("BITPIX", "16"),
+        card("BSCALE", "1"),
+        card("BZERO", "32768"),
+        card("BLANK", "-32768"),
+        Keyword::string("BUNIT", "ADU").with_comment("c"),
+    ];
+    cases.push((
+        "physical-f32 on I16 under the pair",
+        Document::from(i),
+        SampleConverter::physical_f32(),
+        Native::I16(vec![i16::MIN, i16::MAX]),
+    ));
+    let targets: &[Format] = if cfg!(feature = "xisf") {
+        &[Format::Fits, Format::Xisf]
+    } else {
+        &[Format::Fits]
+    };
+    for (what, document, converter, samples) in cases {
+        for &target in targets {
+            let options = WriteOptions::new(target)
+                .with_creation_time(time())
+                .with_sample_converter(converter.clone());
+            let plan = options.plan(&document);
+            assert!(!plan.is_refused(), "{what}, {target:?}: {}", plan.report());
+            let mut writer = options
+                .plan(&document)
+                .sequential(Vec::new())
+                .expect("opens");
+            writer
+                .write_image(samples.to_samples().as_slice())
+                .expect("writes");
+            let (bytes, _) = writer.finish().expect("finishes");
+            let back = natives(&bytes);
+            let diff = match target {
+                Format::Fits => diff_fits(plan.document(), plan.report().images(), &bytes, &back),
+                _ => xisf_diff(plan.document(), plan.report().images(), &bytes, &back),
+            };
+            // The stated range FITS has no home for is a `NotWritten` of its own, criterion 27's.
+            let lost: Vec<_> = diff
+                .iter()
+                .filter(|d| d.loss == Loss::Lost)
+                .filter(|d| matches!(d.category, Category::Keywords | Category::Scaling))
+                .collect();
+            assert!(lost.is_empty(), "{what}, {target:?}: {lost:?}");
+        }
+    }
+}
+
+#[cfg(feature = "xisf")]
+use common::roundtrip::diff_xisf as xisf_diff;
+
+#[cfg(not(feature = "xisf"))]
+fn xisf_diff(
+    _: &Document,
+    _: &[astroframe::ImageReport],
+    _: &[u8],
+    _: &[Native],
+) -> Vec<common::roundtrip::Difference> {
+    unreachable!("no XISF target in this build")
+}
+
+/// XISF to XISF and FITS to XISF: the reread of a converted image, under the conversions a
+/// caller and the built-ins state.
+#[cfg(feature = "xisf")]
+mod xisf {
+    use super::*;
+    use astroframe::Conversion;
+    use common::xisf::Unit;
+
+    fn options() -> WriteOptions {
+        WriteOptions::new(Format::Xisf).with_creation_time(time())
+    }
+
+    /// The one image of `bytes`: its header, native samples, and normalized samples.
+    fn read(bytes: &[u8]) -> (astroframe::Header, Samples, Vec<f32>) {
+        let mut reader = Reader::seekable(Cursor::new(bytes)).expect("reads");
+        assert!(reader.next_image().expect("an image"));
+        let header = reader.current_header().expect("a header");
+        let samples = reader.read_samples().expect("samples");
+        let mut images = Reader::seekable(Cursor::new(bytes)).expect("reads");
+        assert!(images.next_image().expect("an image"));
+        let mut normalized = vec![0f32; samples.len()];
+        images.read_image_into(&mut normalized).expect("normalizes");
+        (header, samples, normalized)
+    }
+
+    fn write(options: &WriteOptions, document: &Document, samples: SampleSlice<'_>) -> Vec<u8> {
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        writer.write_image(samples).expect("writes");
+        writer.finish().expect("finishes").0
+    }
+
+    /// Every 8- and 16-bit image that denotes unsigned integers, FITS and XISF.
+    fn unsigned_sources() -> Vec<(&'static str, Vec<u8>)> {
+        let u8s: Vec<u8> = (0..=u8::MAX).collect();
+        let i16s: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+        let u16s: Vec<u16> = (0..=u16::MAX).collect();
+        let xisf = |format: &str, count: usize, data: Vec<u8>| {
+            let template =
+                format!(r#"<Image geometry="{count}:1:1" sampleFormat="{format}" {{loc}}/>"#);
+            Unit::new().attached(&template, data).build()
+        };
+        vec![
+            ("FITS BITPIX 8", fits_source(8, 256, &[], u8s.clone())),
+            (
+                "FITS BITPIX 16 under BZERO 32768",
+                fits_source(16, 65_536, &[("BZERO", "32768")], be!(i16s)),
+            ),
+            ("XISF UInt8", xisf("UInt8", 256, u8s)),
+            (
+                "XISF UInt16",
+                xisf(
+                    "UInt16",
+                    65_536,
+                    u16s.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ),
+            ),
+        ]
+    }
+
+    /// An 8- or 16-bit image that denotes unsigned integers, converted to physical values on an
+    /// XISF target, normalizes to the bits the source normalizes to, at every value.
+    #[test]
+    fn physical_values_normalize_as_the_source_does() {
+        for (what, source) in unsigned_sources() {
+            let (header, samples, normalized) = read(&source);
+            let document = Document::from_header(&header).expect("describable");
+            for converter in [
+                SampleConverter::physical_f32(),
+                SampleConverter::physical_f64(),
+            ] {
+                let name = format!("{what}, {converter:?}");
+                let options = options().with_sample_converter(converter);
+                let bytes = write(&options, &document, samples.as_slice());
+                let (_, written, again) = read(&bytes);
+                assert!(
+                    matches!(written.format(), SampleFormat::F32 | SampleFormat::F64),
+                    "{name}"
+                );
+                assert_same_samples(Samples::F32(again), Native::f32s(normalized.clone()), &name);
+            }
+        }
+    }
+
+    /// A `Conversion::map(..).with_bounds(range)` on an XISF target writes the range it states.
+    #[test]
+    fn a_stated_converted_range_is_written() {
+        let mut image = image(3, SampleFormat::U16, None);
+        image.bounds = SampleRange::new(0.0, 65_535.0);
+        let document = Document::from(image);
+        for (lo, hi) in [(0.0, 1.0), (-2.5, 7.0)] {
+            let converter = SampleConverter::new("stating", move |_, _| {
+                Conversion::map(|v: u16| f32::from(v) / 65_535.0)
+                    .with_bounds(SampleRange::new(lo, hi).expect("a range"))
+            });
+            let options = options().with_sample_converter(converter);
+            let bytes = write(&options, &document, SampleSlice::U16(&[0, 1, u16::MAX]));
+            let (header, _, _) = read(&bytes);
+            match header.bounds() {
+                Bounds::Declared(range) => assert_eq!(
+                    (range.lo().to_bits(), range.hi().to_bits()),
+                    (lo.to_bits(), hi.to_bits())
+                ),
+                other => panic!("({lo}, {hi}): {other:?}"),
+            }
+        }
+    }
+}
