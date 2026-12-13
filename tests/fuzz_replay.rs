@@ -38,7 +38,8 @@ mod common;
 use astroframe::{DecodeOptions, EqualLengthSubblocks, Limits, Reader, Samples, Source};
 use common::Hdu;
 use common::xisf::{
-    PropertyBlock, Stored, Unit, base64, le_u16, raw_unit, repeating_u16, shuffle, zlib, zstd_raw,
+    PropertyBlock, Stored, Unit, base64, le_u16, lz4, raw_unit, repeating_u16, shuffle, zlib,
+    zstd_raw,
 };
 use std::io::Cursor;
 use std::ops::ControlFlow;
@@ -832,6 +833,37 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
             )
             .build(),
     ));
+
+    // **A small compressed block reached through 4096 references**, one for each codec. Each
+    // occurrence is a fetch, and the charge of a one-byte block is one byte, so the total cap
+    // admits every one of them: whatever a fetch builds beside its buffers, such as the codec
+    // state, is built per occurrence unless the reader keeps it. Built fresh per fetch, the
+    // zlib state took 180 323 562 bytes from this 82 271-byte input. The zstd frame declares
+    // the largest window the fuzz limits admit, 2^20 bytes (`0x50` is exponent 10, mantissa
+    // 0), and is not single-segment, so the window is the declared one. LZ4 has no state.
+    let zstd_max_window = {
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x50];
+        let block_header: u32 = (1 << 3) | 1; // last block, Raw_Block, one byte
+        frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+        frame.push(0);
+        frame
+    };
+    for (codec, stored, length) in [
+        ("zlib", zlib(&[0u8]), 1),
+        ("zstd", zstd_max_window, 1),
+        ("lz4", lz4(&[0u8; 32]), 32),
+    ] {
+        seeds.push((
+            format!("xisf/property-block-{codec}-by-4096-references"),
+            Unit::new()
+                .xml(&format!(
+                    r#"<Property uid="p" id="P" type="UI8Vector" length="{length}" compression="{codec}:{length}" location="inline:base64">{}</Property><Image geometry="1:1:1" sampleFormat="UInt16" location="embedded"><Data encoding="base64">AAA=</Data>{}</Image>"#,
+                    base64(&stored),
+                    r#"<Reference ref="p"/>"#.repeat(4096)
+                ))
+                .build(),
+        ));
+    }
 
     // Degenerate inputs the sniffer must survive.
     seeds.push(("raw/empty".into(), Vec::new()));
