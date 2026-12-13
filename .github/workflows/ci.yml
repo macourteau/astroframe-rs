@@ -96,12 +96,14 @@ jobs:
       # in `src/lib.rs` grade that, and exist in this configuration alone.
       - name: Tests without the read feature
         run: cargo test --locked --no-default-features --features write,fits,xisf,checksum
-      # Without a format every reader constructor returns `Unsupported`. Run by name: the
+      # Without a format every reader constructor returns `Unsupported`, and every plan is
+      # refused at step 1b, the one build where `Setting("format")` is raised. Run by name: the
       # other test files build fixtures in a format and carry no gate for its absence.
       - name: Tests without a format
         run: |
           cargo test --locked --no-default-features --features read,write \
-            --test build_without_a_format --test shared_types --test normalization
+            --test build_without_a_format --test shared_types --test normalization \
+            --test write_validation
       # Two checks no test makes. Documentation on an always-compiled item may link only to
       # always-compiled items, and such a link breaks only with a direction off.
       - name: Documentation with each direction off

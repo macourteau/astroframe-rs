@@ -925,6 +925,169 @@ mod xisf_target {
     }
 }
 
+// ------------------------------------------------------------------ the subject names
+
+/// The eleven `ImageSpec` field names and the thirteen `WriteOptions` field names a `Subject`
+/// carries, as § The losslessness query → Findings documents them. They are API: a caller
+/// matches on them and still compiles when one is respelled.
+const ATTRIBUTES: [&str; 11] = [
+    "bounds",
+    "color_space",
+    "pixel_storage",
+    "offset",
+    "orientation",
+    "image_type",
+    "id",
+    "uuid",
+    "cfa",
+    "resolution",
+    "display_function",
+];
+const SETTINGS: [&str; 13] = [
+    "format",
+    "compression",
+    "checksum",
+    "byte_order",
+    "location",
+    "block_alignment",
+    "max_inline_block_bytes",
+    "creator_application",
+    "creator_os",
+    "creation_time",
+    "fits_layout",
+    "fits_string_padding",
+    "fits_checksum",
+];
+
+/// Whether some plan of this build raises a finding on the setting: step 1b's `format` needs a
+/// format compiled out; the XISF block settings are refused on a FITS target (2a); the FITS
+/// settings on an XISF target (2a), `fits_checksum` also noted on a FITS one (4a); the three
+/// `Metadata` statements are judged on an XISF target alone (2c).
+fn setting_raised_here(name: &str) -> bool {
+    let fits = cfg!(feature = "fits");
+    let xisf = cfg!(feature = "xisf");
+    match name {
+        "format" => !(fits && xisf),
+        "compression" | "location" | "max_inline_block_bytes" => fits || xisf,
+        "checksum" => fits || (xisf && !cfg!(feature = "checksum")),
+        "byte_order" | "block_alignment" => fits,
+        "fits_checksum" => fits || xisf,
+        _ => xisf,
+    }
+}
+
+/// Trips each of the twenty-four names and compares the name on the finding with the
+/// documented string. A name no plan of this build can raise is named on standard error, with
+/// the lane that grades it, rather than passing unseen: `format` is raised only where a format
+/// is compiled out, in the no-format run of § Operations → Lanes.
+#[test]
+fn every_subject_name_is_the_documented_one() {
+    use astroframe::{
+        BlockLocation, ByteOrder, Cfa, Checksum, Codec, ColorSpace, Compression, DisplayFunction,
+        FitsLayout, FitsStringPadding, ImageType, Orientation, PixelStorage, Resolution,
+        ResolutionUnit, SampleRange,
+    };
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    // One metadata converter that states each of the eleven fields: one `Converted` finding on
+    // each attribute, on either target.
+    let every_field = |options: WriteOptions| {
+        options.with_metadata_converter("fields", |d, _| {
+            let i = &mut d.images_mut()[0];
+            i.bounds = SampleRange::new(0.0, 1.0);
+            i.color_space = Some(ColorSpace::Gray);
+            i.pixel_storage = Some(PixelStorage::Planar);
+            i.offset = Some(1.0);
+            i.orientation = Some(Orientation::Flip);
+            i.image_type = Some(ImageType::Light);
+            i.id = Some(Arc::from("frame"));
+            i.uuid = Some(Arc::from("123e4567-e89b-42d3-a456-426614174000"));
+            i.cfa = Some(Cfa::new("RGGB", 2, 2));
+            i.resolution = Some(Resolution::new(2.0, 2.0, ResolutionUnit::Centimetre));
+            i.display_function = Some(DisplayFunction::default());
+        })
+    };
+    let mut plans = Vec::new();
+    for format in [Format::Fits, Format::Xisf] {
+        if !built(format) {
+            plans.push(WriteOptions::new(format).plan(&one_image()));
+        }
+    }
+    if cfg!(feature = "fits") {
+        let fits = WriteOptions::new(Format::Fits)
+            .with_compression(Compression::new(Codec::Zlib))
+            .with_checksum(Checksum::Sha1)
+            .with_byte_order(ByteOrder::Big)
+            .with_location(BlockLocation::EmbeddedBase64)
+            .with_block_alignment(8)
+            .with_max_inline_block_bytes(16)
+            .with_fits_checksum(true);
+        plans.push(every_field(fits).plan(&one_image()));
+    }
+    if cfg!(feature = "xisf") {
+        let xisf = WriteOptions::new(Format::Xisf)
+            .with_fits_layout(FitsLayout::Extensions)
+            .with_fits_string_padding(FitsStringPadding::Natural)
+            .with_fits_checksum(true)
+            .with_compression(Compression::new(Codec::Zstd))
+            .with_checksum(Checksum::Sha1)
+            .with_creator_application("")
+            .with_creator_os("")
+            .with_creation_time(SystemTime::UNIX_EPOCH + Duration::from_secs(300_000_000_000));
+        plans.push(every_field(xisf).plan(&one_image()));
+        // Block text past the header cap, embedded and inline: step 5.4.
+        let embedded = ImageSpec::new(2000, 2000, 1, SampleFormat::U16).expect("sizes");
+        let embedded = Document::from(embedded);
+        plans.push(
+            WriteOptions::new(Format::Xisf)
+                .with_location(BlockLocation::EmbeddedBase64)
+                .plan(&embedded),
+        );
+        let mut inline = image();
+        inline
+            .properties_mut()
+            .extend(common::generate::bulk().into_iter().take(200));
+        plans.push(
+            WriteOptions::new(Format::Xisf)
+                .with_max_inline_block_bytes(65_535)
+                .plan(&Document::from(inline)),
+        );
+    }
+    let carried: Vec<Subject> = plans
+        .iter()
+        .flat_map(|plan| plan.report().findings().iter().map(|f| f.subject()))
+        .collect();
+    for name in ATTRIBUTES {
+        if built(Format::Fits) || built(Format::Xisf) {
+            assert!(
+                carried.contains(&Subject::Attribute(name)),
+                "no finding carries Attribute({name:?})"
+            );
+        } else {
+            eprintln!("Attribute({name:?}): no format in this build; graded in a build with one");
+        }
+    }
+    for name in SETTINGS {
+        if setting_raised_here(name) {
+            assert!(
+                carried.contains(&Subject::Setting(name)),
+                "no finding carries Setting({name:?})"
+            );
+        } else {
+            eprintln!("Setting({name:?}): no plan of this build raises it; graded in another lane");
+        }
+    }
+    // And no finding carries a name outside the twenty-four.
+    for subject in carried {
+        match subject {
+            Subject::Attribute(name) => assert!(ATTRIBUTES.contains(&name), "{name:?}"),
+            Subject::Setting(name) => assert!(SETTINGS.contains(&name), "{name:?}"),
+            _ => {}
+        }
+    }
+}
+
 // ------------------------------------------------------------------ the rows a plan can raise
 
 /// The property test of § Testing mechanics: plans of documents and options from the seeded

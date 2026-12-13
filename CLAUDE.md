@@ -59,15 +59,18 @@ cargo test --locked --all-features
 # `--all-features` never runs the tests whose subject is a configuration it does not build.
 # `tests/checksum_feature_off.rs` is one: §7 governs what a decoder does with a block whose
 # checksum it cannot verify, which is only reachable with the feature off.
+# `tests/write_validation.rs` is another: step 2b refuses a digest only with the feature off.
 cargo test --locked --no-default-features --features read,write,fits,xisf
 
 # With `read` off the reading API is not part of the crate, and the doctests on `ReadGate` in
 # `src/lib.rs` grade exactly that. With no format every reader constructor returns
-# `Unsupported`; that one runs by name, because the other test files build fixtures in a
+# `Unsupported`, and every plan is refused at step 1b, the one build that raises
+# `Setting("format")`; that one runs by name, because the other test files build fixtures in a
 # format and carry no gate for its absence.
 cargo test --locked --no-default-features --features write,fits,xisf,checksum
 cargo test --locked --no-default-features --features read,write \
-  --test build_without_a_format --test shared_types --test normalization
+  --test build_without_a_format --test shared_types --test normalization \
+  --test write_validation
 
 # `missing_docs` and broken intra-doc links are both errors in CI, and neither clippy nor the
 # doctests reach them — only rustdoc does. Specification citations are what break this: a
