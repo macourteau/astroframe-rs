@@ -896,8 +896,9 @@ fn continue_and_hierarch_fold_on_both_surfaces() {
 
 // ================================================================== tier 1
 
-/// Criterion *Header-only decode reads no pixel bytes* — the check that tier 1 is real rather
-/// than nominal.
+/// Criterion *Header-only decode reads no block bytes, pixel or property* — the check that
+/// tier 1 is real rather than nominal. This is its pixel half; the property half is
+/// `property_blocks::header_only_decode_reads_no_property_block`.
 #[test]
 fn header_only_decode_reads_no_pixel_bytes() {
     let data = levels(32);

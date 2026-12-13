@@ -506,8 +506,17 @@ every configuration, and so does `PropertyType::as_str`, which gives a property 
         │    · read_samples() -> Samples          [tier 2] │
         │    · read_image_into(&mut [f32])        [tier 2] │
         │    · read_image() -> Image              [tier 2] │
+        │                                                  │
+        │  property blocks — on demand, in either phase    │
+        │    · read_property_block(&block) -> BlockBytes   │
+        │    · read_property_blocks(&mut [Property])       │
         └──────────────────────────────────────────────────┘
 ```
+
+The two property-block fetches are on demand like the pixel phase and belong to neither phase:
+each is legal before the pixel phase and during it, moves no reader from one phase to the
+other, and leaves `set_bounds` and `select_channel` as they were. Their rules are
+[the property-blocks design](2026-12-12-astroframe-property-blocks.md)'s § The API.
 
 **Every constructor comes in a pair.** The `Reader` spelling uses the defaults; the
 `DecodeOptions` spelling takes the caller's, in the manner of `std::fs::OpenOptions`: the
@@ -590,9 +599,13 @@ variants exist for FITS, where `BITPIX` 16, 32 and 64 store *signed* integers;
 an `I8`. Native samples are what the file holds, so the FITS unsigned convention stays
 entirely in layer 2 where `BSCALE`/`BZERO` live. Alongside them the crate exposes
 `Error`, `Limits`, the enums the accessor table names, the `Chunks` cursor, the three named
-iterator types (`KeywordIter`, `PropertyIter`, `IterF64`), and — reachable independently of
-any format, which is what lets a features-off build still be useful — the normalization
-primitive itself, with the `SampleRange` it maps against.
+iterator types (`KeywordIter`, `PropertyIter`, `IterF64`), the metadata types (`Keyword`,
+`Property` and its `PropertyValue`, and beside them the property-block types `PropertyBlock`,
+`BlockBytes`, `BlockDimensions`, `ByteOrder` and `PropertyUnavailable`, which describe a
+block-valued property and carry its fetched bytes, per
+[the property-blocks design](2026-12-12-astroframe-property-blocks.md)'s § The API), and —
+reachable independently of any format, which is what lets a features-off build still be
+useful — the normalization primitive itself, with the `SampleRange` it maps against.
 
 **One output type, format-specific machinery, no public trait.** `Header` and `Image`
 are shared by both formats — that is the point, since the output is normalized and
@@ -1095,7 +1108,10 @@ sockets, the reader is generic over an internal source abstraction with two
 implementations:
 
 - **sequential** (`R: Read`) — forward-only; skipping is read-and-discard. A block behind
-  the cursor is `Unsupported`, not a silent buffer.
+  the cursor is `Unsupported`, not a silent buffer. The rule covers property blocks too: an
+  attached property block behind the cursor is `Unsupported` and leaves the cursor where it
+  was, while one held in the header (`inline` or `embedded`) is reachable at any time
+  ([the property-blocks design](2026-12-12-astroframe-property-blocks.md), § Sources).
 - **seekable** (`R: Read + Seek`) — skipping is a seek; block order does not matter.
 
 `Reader::open(path)` gives a seekable reader. Decoding from an **in-memory buffer** is
@@ -1115,7 +1131,7 @@ on; it is never a silent fallback.
 | --- | --- | --- |
 | **FITS** | All image HDUs, walked forward: the primary when it holds an image, then each `XTENSION = 'IMAGE'` extension that holds one. An extension declaring `NAXIS = 0` holds no image and is skipped rather than declined, exactly as a `NAXIS = 0` primary is (§ Errors → Where a decline surfaces). `BITPIX` 8/16/32/64 integer. Any `BSCALE`/`BZERO` for native samples. `NAXIS` 2, or 3 read as channels | *For normalized output only*, native samples still decoding: `BITPIX` −32/−64, and any `BSCALE`/`BZERO` outside the FITS unsigned convention. *Outright*, with no pixel output of either kind: `NAXIS = 1`, `NAXIS > 3`, and tile-compressed images — recognized by `ZIMAGE = T` on a `BINTABLE` extension and never by filename, the corpus's tile-compressed files being named `.fits` |
 | **XISF** | Monolithic. `UInt8/16/32/64`, `Float32/64`. `Gray` and `RGB`. `Planar` and `Normal` storage. Both byte orders. `attachment` and `embedded` pixel locations. `zlib`, `lz4`, `lz4hc`, `zstd`, all `+sh` variants, `subblocks` including uncompressed subblocks (§10.6.1) — every standard codec, which §7.2 makes a baseline decoder ability, and Revision 2's §7.2 names blocks with uncompressed subblocks among them. All five checksum algorithms | `Complex32/64`. `CIELab`. Geometry other than `width:height:channels`. Distributed XISF. Signature verification. (`url(...)` and `path(...)` in a monolithic file are `Malformed`, not `Unsupported` — §10.2 forbids external blocks there outright) |
-| **Both** | Multi-image sources, advanced forward-only. FITS keywords. XISF `Property` elements whose values are attribute-borne **or character-data** | Writing. CFA/Bayer demosaicing. Colour-space conversion. WCS interpretation. XISF `Property` values stored in **data blocks**; `Table`-typed properties, which §11.1 excludes from `Property` |
+| **Both** | Multi-image sources, advanced forward-only. FITS keywords. XISF `Property` elements whose values are attribute-borne **or character-data**, and those whose values are stored in **data blocks**, as raw bytes fetched on request | Writing. CFA/Bayer demosaicing. Colour-space conversion. WCS interpretation. Typed decoding of block-stored `Property` values; `Table`-typed properties, which §11.1 excludes from `Property` |
 
 **A CFA/OSC frame decodes normally, as a single channel.** Only *demosaicing* is out of
 scope — the Bayer mosaic itself is just pixel data, and refusing it would reject a large
@@ -1180,18 +1196,18 @@ answer rather than the fatal one, for the reason this section gives throughout. 
 variant later reclassifies files that used to land in `Other`, so `Other` is a value to
 report and to log — never a stable thing for a consumer to match on.
 
-The vector and matrix variants are reported even though this version does not read those
-values: a block-valued `F64Matrix` property is reported with its identifier, its type and
-the value `Unavailable`, which is what lets a consumer tell a missing astrometric solution
-from one this version cannot read (§ Deferred and out of scope).
+The vector and matrix variants are reported with their values' shape: a block-valued
+`F64Matrix` property is reported with its identifier, its type and the value `Block`, a
+description carrying the declared dimensions and byte order, and its bytes are a fetch away.
+Nothing decodes them into numbers (§ Deferred and out of scope).
 
-Values arrive three ways and two are supported:
+Values arrive three ways and all three are supported:
 
 | Value location | Supported |
 | --- | --- |
 | `value` attribute (scalars, `TimePoint`, …) | Yes |
 | Character data of the element (strings) | Yes. §11.1.6 says a `String` property ***shall not*** carry a `value` attribute and must serialize its value as character data *or* as a data block, so supporting only attribute-borne values would drop every `Observation:Object:Name`, `Instrument:Camera:Name` and `Processing:History` in existence |
-| A data block — `attachment`, `inline:base64`, or the `url(…)`/`path(…)` forms §11.1.6's own examples use | **Reported with the value `Unavailable`**, never silently dropped. The external forms are reported this way rather than raising the `Malformed` that the same spelling raises on an image's **pixel** block: §10.2 forbids external blocks in a monolithic unit, so such a file is non-conforming either way, and the choice is which non-conformance is worth failing a frame over. Pixel data is what the frame *is*; a property is an element that never prevents decoding, and the rule for those is silent non-reporting rather than a fatal error — the identifier, type, format and comment are all in the header and cost nothing, so a consumer can tell "the file does not carry `Processing:History`" from "it does and this version cannot read it". That is the same distinction `bounds()` draws, for the same reason. This is the costliest deferral: on real PixInsight output these carry the entire astrometric solution (§ Deferred and out of scope) |
+| A data block — `attachment`, `inline`, `embedded`, or the `url(…)`/`path(…)` forms §11.1.6's own examples use | Yes, for the three forms a monolithic unit may use (§10.2, §10.3): reported as `Block`, a description with no byte of the block, and fetched on request as raw bytes ([the property-blocks design](2026-12-12-astroframe-property-blocks.md)). On real PixInsight output these carry the entire astrometric solution. **The external forms report `Unavailable(External)`**, never silently dropped, rather than raising the `Malformed` that the same spelling raises on an image's **pixel** block: §10.2 forbids external blocks in a monolithic unit, so such a file is non-conforming either way, and the choice is which non-conformance is worth failing a frame over. Pixel data is what the frame *is*; a property is an element that never prevents decoding, and the rule for those is silent non-reporting rather than a fatal error — the identifier, type, format and comment are all in the header and cost nothing, so a consumer can tell "the file does not carry `Processing:History`" from "it does and this crate does not read it". That is the same distinction `bounds()` draws, for the same reason |
 
 **Scope is reported, because XISF has three of them** — root, `Image`, and the mandatory
 `Metadata` element (§11.4). `properties()` returns the scopes that apply *to the selected
@@ -1224,13 +1240,14 @@ go back and the second and subsequent occurrences are `Unsupported`.
 abilities, and this design meets all but one of them fully. The exception is pixel-data
 locations: §7.2 says a baseline decoder reads pixel data from inline, embedded and
 attachment locations, while §11.5 states an `Image` element cannot serialize pixel data
-inline at all. No inline pixel data is read anywhere, so the conformance claim is
-qualified rather than asserted; reading an inline-located `Thumbnail` block would close it
-and is the obvious way to if it ever matters. Every declined item §7.2 speaks to at all —
+inline at all. Inline blocks are read, for properties, in both encodings; no inline
+*pixel* data is read anywhere, so the conformance claim is qualified rather than asserted;
+reading an inline-located `Thumbnail` block would close it and is the obvious way to if it
+ever matters. Every declined item §7.2 speaks to at all —
 `CIELab`, complex formats, `url(…)`/`path(…)`, distributed units, signature verification —
 sits *above* baseline, so declining it leaves the decoder conforming rather than partial;
-the rest of the Declined column (writing, demosaicing, colour conversion, WCS, block-valued
-and `Table` properties) is not a decoder ability §7.2 names. The *Baseline XISF decoder
+the rest of the Declined column (writing, demosaicing, colour conversion, WCS, typed decoding
+of block values, and `Table` properties) is not a decoder ability §7.2 names. The *Baseline XISF decoder
 conformance* criterion grades the claim rather than leaving it asserted.
 
 One asymmetry between the two format columns is correct rather than an omission: **XISF
@@ -1291,8 +1308,9 @@ codec's report that its input broke off. The class is the source's, so what the 
 a failed read never reaches it.
 
 `InvalidRequest` exists deliberately: a wrong-sized destination slice, `select_channel(k)`
-beyond the channel count, or `set_bounds` after the pixel phase has begun are caller
-errors, not file errors. Without a variant for them the library's only options are a
+beyond the channel count, `set_bounds` after the pixel phase has begun, or a property-block
+description handed to a reader other than the one that reported it are caller errors, not
+file errors. Without a variant for them the library's only options are a
 panic — which the no-panic contract does not cover, since that contract is about
 malformed *input* — or misreporting a caller bug as a bad file. Calling either
 configuration method a *second* time before the pixel phase is not on that list and is not
@@ -1319,6 +1337,12 @@ and they yield `Unsupported` only because the location check runs after the attr
 Validating `location` early — the natural instinct, since it drives the read — would
 reclassify them as `Malformed`. Positions do follow it, so "after the attributes" is the
 property those fixtures rest on rather than `location` being last in the order.
+
+The fetch of a property block has an order of its own — the request, the stored form, the
+sizes, the per-block cap, the source, the total, then the bytes — and its home is
+[the property-blocks design](2026-12-12-astroframe-property-blocks.md)'s § Errors → Validation
+order. Nothing in it moves a step of the orders below, because the header phase parses none of
+a property block's stored-form attributes.
 
 XISF header phase, first error wins:
 
@@ -1646,6 +1670,8 @@ source, which is the difference between this and the two rejected mechanisms.
 | Decoded output bytes | both | 2³⁰ | The destination buffer, measured in the bytes actually written to it — so `select_channel` narrows it |
 | Materialized bytes | both | 2³⁰ | Any whole-image or row-shaped buffer this crate allocates for itself, and each subblock held whole — an LZ4 subblock, or one attempted under `EqualLengthSubblocks::TryDecompress` — measured at that buffer's own size. This is what bounds tier 3, which has no destination |
 | Skipped block bytes | both | 2³⁰ | A block or data unit read-and-discarded to step over it — a thumbnail, the remainder of an abandoned image, or a non-image extension's data unit walked past inside `next_image()`, whose `PCOUNT` heap can be enormous and which a length-unknown source gives nothing else to bound. Bounds a *read*, not an allocation — so it does not apply where skipping is a seek. On a seekable source the cursor moves without transferring bytes and the cap is not consulted; an ordinary MEF whose `BINTABLE` heap exceeds it is walked past, not declined |
+| Property block bytes | XISF | 64 MiB | One property block's stored size and its decoded size, each, judged before its first buffer (`property_block_bytes`) |
+| Property blocks total bytes | XISF | 256 MiB | The sum over every fetch one reader admits, each charged the larger of its two sizes when it is admitted, whether or not it then succeeds (`property_blocks_total_bytes`). Neither image cap governs a property block, and neither property-block cap a pixel buffer. Why the total is a cap of its own — a header lets one block be reached many times, so the per-block cap multiplies — is [the property-blocks design](2026-12-12-astroframe-property-blocks.md)'s § Limits |
 | Images per source | both | 256 | `next_image()` advances. Inherited from an XISF decoder, where multi-image is rare; FITS MEF is where it binds, and a mosaic instrument writing more than 256 image extensions is `LimitExceeded` on a valid file — the FITS-side shape most likely to move this number |
 
 Some of these need their reasoning attached, because the obvious reading gets them wrong.
@@ -1794,6 +1820,7 @@ arithmetic untested:
 | `decode_any` | arbitrary bytes | format sniffing through to a full decode. The destination is sized **from the parsed header**, bounded by the caps — not a fixed capacity, which would make almost every fuzzer-generated geometry an `InvalidRequest` before a pixel byte was touched and reduce the target to a header parser |
 | `decode_sequential` | arbitrary bytes, wrapped `Read`-only | The forward-only source: read-and-discard skipping, the backwards-block `Unsupported` rule, thumbnail skipping, and the no-known-length branch of every size check. All the other targets hand the reader a `Cursor`, which is seekable, so this path — a pipe-fed consumer's shape, and the one the FITS and stored-block caps exist for — is otherwise entirely unfuzzed |
 | `decode_alloc` | arbitrary bytes | the allocating `read_image()` path, which `decode_any` cannot reach — this is the target that exercises geometry-driven allocation, and its oracle bounds allocation against the geometry-implied size |
+| `xisf_property_blocks` | arbitrary bytes | the property-block fetch: every block-valued property each header reports, fetched once per occurrence through a seekable source and then through a forward-only one, each walk its own reader measured on its own. The two sources reach different steps of the fetch — the source-length check and any order on one, read-and-discard and the behind-the-cursor refusal on the other |
 
 Every target reading an XISF block also takes the reading of an equal-length subblock from the
 input — the low bit of its last byte picks `EqualLengthSubblocks::TryDecompress` — so the
@@ -1805,7 +1832,13 @@ The stable replay lane runs every seed under both readings.
 rather than panicking or aborting, that it terminates, and that **total allocation stays
 under `ALLOC_MULTIPLE × input_length + header_cap`, where `ALLOC_MULTIPLE = 32`** — and for
 `decode_alloc` the geometry-implied size of every occurrence on top of that, it being the
-target whose whole purpose is geometry-driven allocation. The caps are deliberately *not* the
+target whose whole purpose is geometry-driven allocation. `xisf_property_blocks` adds a term of
+its own, **three times the `property_blocks_total_bytes` cap in force**: a fetch holds at most
+three buffers (stored, decompressed, unshuffled), none larger than the charge it was admitted
+under, and the charges of every fetch one reader admits sum to at most the total. Codec state is
+outside that count, as it is outside the total: a reader keeps one decompressor per codec for its
+fetches, apart from the pixel path's, and one that has fetched a zstd block keeps up to the
+declared window, under `zstd_window_bytes`, for its lifetime. The caps are deliberately *not* the
 bound, since summing them would admit a gigabyte of allocation from a twenty-byte input and
 assert almost nothing. Two notes on that oracle: measuring total allocation needs a counting global
 allocator, which needs `unsafe impl` — that lives in the fuzz crate, not the library, so
@@ -1903,7 +1936,11 @@ Writing that down is what makes the tenth one visible as the tenth.
 
 **Every target constructs its `Reader` with a `Limits` far tighter than the defaults** —
 **2¹⁸ total samples (about a quarter of a megapixel), 2²⁰ decoded output bytes (1 MiB)**
-rather than 2³⁰ of each, **and a 2²⁰-byte zstd window** rather than 8 MiB. Small limits are what a fuzz target should use whatever the oracle
+rather than 2³⁰ of each, **and a 2²⁰-byte zstd window** rather than 8 MiB. The two
+property-block caps move by the same cut: **2¹⁸ bytes for one block**, the geometry pair's
+2¹⁸ samples, **and 2¹⁹ for the total**, two such blocks, so that `xisf_property_blocks`'s term is
+1.5 MiB rather than the 768 MiB the shipped total would make it. Neither governs a pixel buffer,
+so no other target's bound moves with them. Small limits are what a fuzz target should use whatever the oracle
 asserts: many fast iterations exploring parser state space find more than a few large ones
 exercising allocation volume, and large-geometry behaviour belongs to the caps tests and the
 local corpus rather than to the fuzzer. Without them a twenty-byte input declaring 2²⁸
@@ -2417,9 +2454,12 @@ report, a pasted header.
 13. **Keyword lookup does not case-fold.** `keyword("SITELAT")` and `keyword("sitelat")` do not both
     resolve; names are stored and matched exactly as they appear in the file. Duplicate
     keywords (`HISTORY`, `COMMENT`) are all retrievable, in document order.
-14. **Header-only decode reads no pixel bytes.** With a source that records its reads,
-    constructing a `Reader` touches only the header region. This is the check that tier 1 is
-    real rather than nominal.
+14. **Header-only decode reads no block bytes, pixel or property.** With a source that records
+    its reads, constructing a `Reader` touches only the header region. This is the check that
+    tier 1 is real rather than nominal. The property half is
+    [the property-blocks design](2026-12-12-astroframe-property-blocks.md)'s *Header-only decode
+    reads no property block*: construction, `current_header()` and `next_image()` over a unit
+    carrying attached, inline and embedded property blocks touch the header region alone.
 15. **Header-only decode works on a truncated prefix.** A source containing only the header
     bytes and then ending yields a complete `Header` with no error, for both formats. A
     consumer that fetches a size-capped prefix of a remote file depends on this, and it is
@@ -2448,9 +2488,9 @@ report, a pasted header.
     property both expose it, as an `(id, type, value)` tuple with `format` and `comment` when
     present — a `String` property has no `value` attribute by specification, so testing only
     the attribute-borne shape would pass while dropping every `Observation:Object:Name` in
-    existence. A block-valued property is reported with value `Unavailable` rather than
-    dropped, carrying its type. A frame carrying duplicate `HISTORY` keywords exposes all of
-    them, in document order. The reported `type` is the classified enum, graded on all three
+    existence. A block-valued property is reported as `Block` with its type, its dimensions and
+    its byte order, and its bytes are fetched on request. A frame carrying duplicate `HISTORY`
+    keywords exposes all of them, in document order. The reported `type` is the classified enum, graded on all three
     of its cases: a primary specification name resolves to its variant, an **alternate**
     spelling (`Byte`, `Vector`) resolves to the same variant as its primary rather than to
     the catch-all, and an unrecognized name is preserved verbatim in `Other` — the shape
@@ -2505,8 +2545,9 @@ report, a pasted header.
     baseline decoder has a test demonstrating it, and they live together in
     `tests/conformance.rs` rather than scattered through the suite: monolithic files; 8-, 16-,
     32- and 64-bit scalar properties; multiple `Image` elements from one file; `embedded` and
-    `attachment` pixel locations (the partial one — no inline pixel data, per § Format support
-    matrix); both byte orders; every standard compression codec, including blocks with
+    `attachment` pixel locations, and an `inline` block read through a property, in both
+    encodings (the partial one — no inline pixel data, per § Format support matrix); both byte
+    orders; every standard compression codec, including blocks with
     uncompressed subblocks, which Revision 2 adds to the bullet; verification of the SHA-1,
     SHA-256 and SHA-512 checksums §10.5 requires of every decoder; `Planar` and `Normal`
     storage; `UInt8`, `UInt16` and `Float32` sample formats; `Gray` and `RGB` colour spaces.
@@ -2729,8 +2770,8 @@ behavioral checks and are not owned by an invariant. The invariants of writing a
 | **I1 — One normalization.** Every sample from every container passes through the same primitive; no format has its own arithmetic. | *Exhaustive `UInt16`*, *Exhaustive `UInt8`*, *Cross-format bit-identity* |
 | **I2 — Delivery does not change bits.** Streamed, chunked and whole-buffer decode produce identical output. | *Streaming equals whole-buffer* |
 | **I3 — No silent transformation.** Pixels are delivered in stored order with no geometric transform and no pedestal applied; nothing but normalization — including its saturation step — touches a sample value. | *Report-don't-interpret is observable*, *`PEDESTAL` and XISF `offset` change no pixel*, *Non-finite handling is total* — the last is what actually checks the saturation clause |
-| **I4 — No allocation from an *unvalidated* declared size.** Every pixel buffer is sized from validated geometry, and declared sizes are cross-checks only. The one buffer that grows toward a declared length — the XML header — grows incrementally under a cap, never pre-sized. | *Adversarial suite*, *Every cap has a test that trips it*, *A decompression bomb is refused*, *Fuzzing* |
-| **I5 — Malformed input errors, never aborts.** No input, however hostile, causes a panic, a hang, or unbounded allocation. | *Adversarial suite*, *Caller misuse is an error, not a panic*, *The XML guards*, *Fuzzing* |
+| **I4 — No allocation from an *unvalidated* declared size.** Every pixel buffer is sized from validated geometry, and declared sizes are cross-checks only. A property block's buffers are sized from sizes cross-checked against its declared dimensions and capped ([the property-blocks design](2026-12-12-astroframe-property-blocks.md), § Limits). The one buffer that grows toward a declared length — the XML header — grows incrementally under a cap, never pre-sized. | *Adversarial suite*, *Every cap has a test that trips it*, *A decompression bomb is refused*, *Fuzzing*, and the property-blocks design's *Header-only decode reads no property block*, *Every fetch error has its class, in the stated order*, *Both caps trip, in both directions* and *Fuzzing* |
+| **I5 — Malformed input errors, never aborts.** No input, however hostile, causes a panic, a hang, or unbounded allocation. | *Adversarial suite*, *Caller misuse is an error, not a panic*, *The XML guards*, *Fuzzing*, and the property-blocks design's *Header allocation keeps its bound* and *Fuzzing* |
 
 ## Detailed Implementation
 
@@ -2784,7 +2825,8 @@ separate whole-image fast path.
 **Checksum before decompression, always.** XISF §10.6.2 is explicit that decompressing a
 block that failed verification is exploitable. The pipeline order is fixed: read the stored
 block → verify → decompress → unshuffle → de-interleave → normalize. Nothing may be
-reordered to save a pass.
+reordered to save a pass. For a property block the pipeline ends after the unshuffle: its
+bytes are returned as they stand there, with no byte swapped and no number decoded.
 
 **Keyword storage.** An ordered list of `(name, value, comment, origin)` preserving document
 order and duplicates. `origin` distinguishes a card the image itself carries from one
@@ -2922,10 +2964,10 @@ criterion.
 | **`subblocks` without `compression` is `Malformed` — this crate's decision, not a spec rule** | §10.6's "*must* appear along with the compression attribute" is conditional: it governs the case where a block exceeds a codec's input limit, and the following paragraph makes the attribute optional otherwise. The specification never contemplates `subblocks` on an uncompressed block, so it neither permits nor forbids it; refusing is the same call made everywhere else here, since the attribute describes how compressed data was split and on an uncompressed block it describes nothing. Revision 2's uncompressed subblocks do not change that: §10.6.1 defines them as subblocks *of a compressed block*, and a list of equal pairs with no `compression` is still a split of nothing. The granularity floors accordingly never pair `subblocks` with an uncompressed codec |
 | **Subblocks are read under Revision 2's §10.6.1.** A pair with `c == u` is an **uncompressed subblock**: its stored bytes are copied unmodified, on every route. Every other pair — `c < u`, and `c > u` too — is decompressed, to exactly `u` bytes, and the codec must end there, or the block is `Malformed`. A block with no `subblocks` attribute is one pair, its stored length and its declared uncompressed size, under the same rules, so a block stored at exactly its uncompressed size is copied. `(0, 0)` is an empty uncompressed subblock. Under byte shuffling an uncompressed subblock holds bytes of the *shuffled* block and the unshuffle runs over the concatenation as before; a checksum covers the subblocks as stored, uncompressed ones included, and is verified before any of them is read. **`EqualLengthSubblocks::TryDecompress`**, off by default, reads a non-empty `c == u` pair by attempting the codec first and using the result only if it ends after exactly `u` bytes; a codec that refuses the bytes leaves them read as stored, while a cap the attempt trips — a zstd window above `zstd_window_bytes` — is reported as `LimitExceeded`. Such a pair is held whole, so the option moves a framed block's granularity to `Block`, or `WholeImage` unsplit | §10.6.1 is the rule set, and the corpus carries no equal-length pair, no `c > u` pair and no unsplit block stored at its size, so the decision is graded by fixtures on every codec, `+sh` variant and route. The option is §10.6.1's and §2.1's *may*, and it is a **deliberate, opt-in carve-out from § The organizing principle**: a damaged compressed subblock of equal lengths falls back to its stored bytes silently, decoding to wrong pixels without an error, which is why it is never the default and why a declared checksum — verified before the attempt — is what closes it. Only the codec's own refusal falls back, because only that says the bytes are not a stream; a cap refusing what may be a valid stream would otherwise become fabricated pixels. The option is fixed for the reader's life, so granularity is computed from the header and the option together and never from the source. Why the attempt is not the default, and why it holds one subblock rather than materializing the block, is in § Alternatives |
 | **Three checks are added to the subblock list**: the count is capped, the declared compressed lengths must sum to the stored block size, and the declared uncompressed lengths must sum to the geometry-implied size. All three run before any allocation | §10.6 requires no validation of the list and explicitly sets no upper limit on the number of subblocks. Without these the attribute is a cheap amplification vector the element-count cap does not cover, because the whole list is one attribute string rather than elements |
-| **Checksums are verified for every block whose contents are actually read** — which makes tier 1 free for `attachment` blocks and **not** free for `embedded` ones, whose contents are read during header parse and whose digest is therefore verified at construction | §10.5 permits on-demand verification. A mismatch returns `ChecksumMismatch`: §10.5 tells a decoder to warn and let *the user* choose whether to continue, and for a library the caller is that user; the same section adds that an unattended batch decoder should not load a failing unit, which is this crate's primary setting |
+| **Checksums are verified for every block whose contents are actually read** — which makes tier 1 free for `attachment` blocks and **not** free for `embedded` image blocks, whose contents are read during header parse and whose digest is therefore verified at construction. A property block, in any location form, is verified by its fetch and never at construction, which decodes none of it | §10.5 permits on-demand verification. A mismatch returns `ChecksumMismatch`: §10.5 tells a decoder to warn and let *the user* choose whether to continue, and for a library the caller is that user; the same section adds that an unattended batch decoder should not load a failing unit, which is this crate's primary setting |
 | **All five algorithms are supported, not the mandatory three alone**: `sha-1` (also `sha1`), `sha-256` (`sha256`), `sha-512` (`sha512`), `sha3-256`, `sha3-512`, digests lowercase Base16 | §10.5 requires SHA-1, SHA-256 and SHA-512 of every decoder — the "claiming support" qualifier applies to encoders — and leaves the two SHA-3 algorithms optional. One more hash crate is a small price beside a feature matrix where a file's decodability depends on which digest its writer chose |
 | **`item-size` comes from the compression attribute's mandatory third field and is never derived from `sampleFormat`.** `0` is rejected; `1` is a valid no-op; a value exceeding the block length is `Malformed`; a trailing partial item is copied through unshuffled | §10.6.5/§10.6.7/§10.6.9/§10.6.11 make the field mandatory, so a `+sh` codec missing it is `Malformed` rather than a case for inference — and §10.6 defines `item-size` only as "the length in bytes of a data item", never tying it to the sample width. That decoupling is what makes a trailing partial item reachable on a conforming file (a three-sample `UInt16` block with a legal `item-size="4"` is six bytes with two left over), and §10.6.3 says what becomes of it: bytes that do not form a complete item "are not shuffled and shall be stored unaltered after the shuffled bytes". The planes are defined over "subsets of equally significant bytes", which exist only for complete items, so a partial item belongs to no plane. Rejecting it would refuse a file this design has just called conforming |
-| **The unshuffle is fused into the per-sample read**, so no separate unshuffled buffer exists | A decision, not an optimization detail: it is what keeps `Block` granularity's peak at one block rather than two |
+| **On the pixel path, the unshuffle is fused into the per-sample read**, so no separate unshuffled buffer exists there | A decision, not an optimization detail: it is what keeps `Block` granularity's peak at one block rather than two. A property block has no per-sample read to fuse into: its fetch returns bytes, so it unshuffles in a pass of its own into the buffer it returns |
 | **For an embedded block, `compression` and `subblocks` live on the child `<Data>` element**, not on the element that serializes the block (§10.6) | For every other location mode they live on the serializing element itself. Reading them from the wrong element yields a block that looks uncompressed and decodes to noise — a failure no synthetic round-trip catches unless a fixture exercises embedded-plus-compressed. One does |
 | **Embedded blocks come in two encodings, `base64` and lowercase `hex`** (§10.3), and both are supported. An unknown encoding is `Malformed`; an uppercase Base16 spelling is rejected rather than accepted leniently | The Base16 half is net-new work rather than a port — that decoder implements `base64` only — so its test is the only evidence it will get. The specification is not silent on digit case, so there is nothing to guess at |
 | **Whitespace is stripped before Base64/Base16 decode, at the two decode sites and never at the reader** | §10.3 says white space "is irrelevant and *must* be ignored" for both encodings and the specification's own embedded example is line-wrapped — but §11.1.6 says the opposite for a `String` property's character data, whose whitespace "a compliant decoder must preserve". Both surfaces are read by the same parser, so `quick-xml`'s obvious `trim_text(true)` silently corrupts every string property. "Whitespace" here is the four characters XML itself defines — space, tab, CR, LF — not Rust's Unicode-aware `char::is_whitespace`, which would also accept spaces no conforming writer emits and a hostile file might |
@@ -2937,7 +2979,7 @@ criterion.
 | **`FITSKeyword` must be a child of an `Image` or of the root** (§11.6); one inside `Metadata` is ignored rather than reported. Its `comment` attribute is mandatory (§11.6.1), so the comment field is always present for XISF-sourced keywords and absent only for FITS cards carrying none | A non-conforming placement is attached to no image, and reporting it against an arbitrary one would invent an association the file does not make |
 | **Property identifiers are reported verbatim and never validated as tokens** | An implementer who validates ids against a well-formed `Namespace:Path` grammar will reject real files: a space-bearing id such as `"Instrument: colorFlag"` has been reported in the wild, though it appears nowhere in this corpus, whose masters' 368 properties across 112 distinct ids are all well-formed |
 | **`Thumbnail` elements are skipped and their data blocks stepped over**, bounded by the **`Skipped block bytes`** cap rather than by the stored-block cap | §11.12 gives a `Thumbnail` the shape of an `Image` with extra restrictions, and it may sit under an `Image` or at the root. It is not an image this crate reports, so `next_image()` never yields one — but a sequential source still has to skip its attached block to reach what follows. The stored-block cap is the wrong instrument, being phrased against the *current image's* geometry, while a thumbnail has its own geometry and may sit at the root with no current image at all. The skip is all of it: **a thumbnail's declared block is not validated**, and that is a consequence of § Hardening's rule that a declared block offset is never validated during the header phase, not an omission. A thumbnail is never an image occurrence, so nothing in the pixel phase opens its block and there is no later place to check it either — and checking it at construction was tried and reverted: every XISF file in the corpus carries a `Thumbnail`, so as a size-capped prefix every one of them became `Malformed`, which is tier 1's whole purpose defeated. On a known-length source the skip is a seek that transfers nothing, so an over-large declaration costs nothing; on a **length-unknown** source the cap is what terminates the skip — without it a declared 2⁶³-byte thumbnail on a pipe is an unbounded read, which is the hang invariant I5 names |
-| **"Declined" means two different things, and the difference is observable.** For a *frame-level* capability — a sample format, a colour space, a geometry, a location — declining is an `Unsupported` **error**. For an *element* this crate does not read, declining is **silent non-reporting**: the element is skipped, the frame decodes, nothing is raised | The rule is that an element **this crate does not read** never fails a frame it does not prevent decoding. An element it *does* read is the other case, and is settled in § Errors → Validation order: it reports what the file states, and one it cannot read declines rather than inventing a value. The silent half is load-bearing for two cases the specification makes common: `RGBWorkingSpace` appears in §11.13's own worked example and PixInsight writes it routinely, so treating it as frame-level would refuse a large share of real RGB files for a colour-management element that has nothing to do with pixels; and a block-valued `String` property is skipped rather than fatal, which is the honest cost of that deferral |
+| **"Declined" means two different things, and the difference is observable.** For a *frame-level* capability — a sample format, a colour space, a geometry, a location — declining is an `Unsupported` **error**. For an *element* this crate does not read, declining is **silent non-reporting**: the element is skipped, the frame decodes, nothing is raised | The rule is that an element **this crate does not read** never fails a frame it does not prevent decoding. An element it *does* read is the other case, and is settled in § Errors → Validation order: it reports what the file states, and one it cannot read declines rather than inventing a value. The silent half is load-bearing for a case the specification makes common: `RGBWorkingSpace` appears in §11.13's own worked example and PixInsight writes it routinely, so treating it as frame-level would refuse a large share of real RGB files for a colour-management element that has nothing to do with pixels. A block-valued property, a `String` one included, is an element this crate reads: it is reported as `Block` |
 | **The core elements this crate meets and does not read are dispositioned explicitly** rather than left to fall through the ignore-unknown rule: `Resolution` (§11.11) and `DisplayFunction` (§11.9) are **reported** as attribute-valued metadata; `ICCProfile` (§11.7) and `RGBWorkingSpace` (§11.8) are **declined**; `Table` (§11.3) is declined with its properties; `Structure` (§11.2) is declined and, carrying no metadata a consumer reads, is not reported | The two colour elements exist to drive colour conversion, which is out of scope, and `ICCProfile` additionally carries a data block whose bytes are always big-endian and which §10.4 forbids from carrying `byteOrder` — a special case worth not inheriting. `DisplayFunction` is reported on report-don't-interpret grounds alone: it is metadata the file states and no consumer can recover otherwise |
 | **Unknown elements and attributes are ignored, which §7 requires.** Unknown values of the enumerations decoding *depends on* (`sampleFormat`, `pixelStorage`, `colorSpace`) are hard errors; unknown values of `imageType`, `orientation` and a `Resolution`'s `unit` degrade to "unknown" and are reported as text | §7 states it outright: XML elements, attributes and properties a decoder does not recognize *shall* be ignored. It is also the only reading under which a 1.0 decoder survives a later revision adding elements. All three of the degrading ones are closed enumerations too (§11.5.1 Table 12, §11.5.2, §11.11.2), so the criterion is what decoding depends on, not whether the enumeration is closed. Each keeps absence distinct from an unrecognized spelling, `unit` most sharply: absent is §11.11.2's pixels-per-inch default, and folding an unrecognized spelling into it would report a unit the file never named |
 | **`pixelStorage` absent means `Planar`, `colorSpace` absent means `Gray`** — never inferred from channel count. **Channel count is never validated against the colour space**: channels beyond its nominal count are alpha channels and are delivered as ordinary channels | §8.5.1 adds that for images with a visual representation role the first alpha channel *should* define transparency; this crate has no visual role and assigns them none. The second half is the load-bearing one — a decoder that defaults correctly and then checks "`Gray` implies one channel" rejects three legal combinations, which is exactly what prior art does (§ Deliberate divergences from prior art) |
@@ -3000,6 +3042,7 @@ ASTROFRAME_CORPUS=/path/to/corpus cargo test --release -- --ignored
 | Check | What it establishes |
 | --- | --- |
 | Every file decodes or declines cleanly | Every file in every family produces a decoded frame or a stated error class, never a panic, a hang, or a silent misread. The tile-compressed family is the honest test of that decline: every one of its files must yield a clean `Unsupported` |
+| Every property block fetches | The sweep fetches every property block: over a seekable source, every block-valued property in every XISF frame fetches without error, the reader reports every block-valued element the header holds, and the counts of [the property-blocks design](2026-12-12-astroframe-property-blocks.md)'s § Problem are reproduced — that design's *Corpus tier* criterion. It prints counts and byte sizes and no property value |
 | Differential FITS check against `fitsrs` | Native samples match for every pixel of every FITS variant — catching header-parsing and endianness errors that a hand-built fixture cannot, because a fixture is built by the same understanding it tests |
 | Cross-entry-point agreement | Header-only geometry matches single-image decode, and the image *count* matches an all-image walk, with pixels compared across `open`, `sequential` and `seekable` |
 | The masters | Most masters hold **two images**, and one holds two of *different geometry and different sample format*. That is the multi-image walk, the per-image scoping rule and the reset-on-`next_image()` rule, all in one file, on real data. Every `Float32` master carries `bounds="0:1"`, which confirms the mandatory-`bounds` rule against real writers and puts the identity-multiply saturation case on the common path rather than a hypothetical one |
@@ -3022,8 +3065,9 @@ committed fixtures must carry alone:
 Two conclusions. The corpus grades **more** than its directory names suggest, because the
 interesting content sits outside the `<Image>` element. And **`Reference` resolution has zero
 instances in the whole corpus** — the machinery this document argues at length is unobserved in
-practice, while the `inline:base64` property blocks that appear in a third of the variants and
-every master are deferred. That allocation of effort is defensible, since the specification's
+practice, while the `inline:base64` property blocks appear in a third of the variants and
+every master, and their fetch is what the corpus grades on all of them. Arguing the `Reference`
+machinery at that length is defensible, since the specification's
 own example makes the `Reference` spelling legal and a decoder that mis-handles it silently
 loses images, but the document should not imply the frequencies run the other way.
 
@@ -3101,8 +3145,8 @@ Questions considered during design and explicitly not answered. Each entry is a 
    _Reason: Squarely consumer policy: WCS interpretation is astrometry, not container decoding. The keywords are reported verbatim, which is everything an astrometry layer needs._
 5. **Deferred** — Should the reader support random-access navigation across images/HDUs rather than forward-only advance?
    _Reason: Forward-only `next_image()` is what keeps tier-1 header decode cheap for FITS, where enumerating HDUs eagerly would mean reading past every data unit. Random access is a clean later addition for seekable sources and breaks nothing in the current shape; no consumer needs it yet._
-6. **Deferred** — Should the API expose raw, undecoded block bytes below the native-sample layer?
-   _Reason: The native-sample layer already gives a caller the file's own values, which is what every known consumer needs. Exposing undecoded bytes would additionally expose byte order, shuffling state and interleaving as caller concerns — re-exporting the complexity layer 1 exists to absorb. A writer in view adds one use and does not change the answer: handing a stored compressed block from an XISF source to an XISF output undecoded needs exactly these bytes, and that copy is specified in neither design. It bypasses the losslessness query, so [the write design](2026-12-12-astroframe-write.md) defers it too (§ Deferred and out of scope, its entry on stored compressed blocks) and names this entry as what it waits on._
+6. **Deferred** — Should the API expose a pixel block's raw, undecoded bytes below the native-sample layer?
+   _Reason: Narrowed to pixel blocks, where the reason holds. A property block has no native-sample layer above it, so its raw bytes are the only form the API gives it, and they are exposed ([the property-blocks design](2026-12-12-astroframe-property-blocks.md)). For a pixel block, the native-sample layer already gives a caller the file's own values, which is what every known consumer needs. Exposing undecoded bytes would additionally expose byte order, shuffling state and interleaving as caller concerns — re-exporting the complexity layer 1 exists to absorb. A writer in view adds one use and does not change the answer: handing a stored compressed block from an XISF source to an XISF output undecoded needs exactly these bytes, and that copy is specified in neither design. It bypasses the losslessness query, so [the write design](2026-12-12-astroframe-write.md) defers it too (§ Deferred and out of scope, its entry on stored compressed blocks) and names this entry as what it waits on._
 7. **Out of scope** — Should the library verify XISF XML signatures?
    _Reason: Signature verification is optional in the XISF specification and would pull in an XML-DSig and certificate stack far larger than the decoder itself. A signed unit still decodes: its `<Signature>` element sits after `</xisf>` (§9.5) and is ignored. Block checksums, which the specification does make mandatory when present, are verified._
 8. **Out of scope** — Should v1 decode `Complex32`/`Complex64` sample formats?
@@ -3113,5 +3157,5 @@ Questions considered during design and explicitly not answered. Each entry is a 
     _Reason: Requires the full RGB-working-space conversion machinery (XISF §8.5.4.1-§8.5.4.2 and Annex B), which is colour science rather than container decoding. This design declines colour-space conversion generally. A baseline XISF decoder needs only Gray and RGB (§7.2)._
 11. **Out of scope** — Should v1 expose a C ABI so non-Rust consumers can link the crate?
     _Reason: No consumer needs one. It would also be a second API design rather than a wrapper, flattening the borrowed-chunk API, the error enum and the sample-format enum into handles and out-parameters with ownership rules across the boundary. Nothing here blocks adding one later: the layering already separates the pure primitive from the I/O, which is the part such a surface would wrap._
-12. **Deferred** — Should XISF `Property` elements whose values live in a data block (vectors, matrices, long strings) be decoded?
-    _Reason: Deferred, and the earlier reason for it was wrong. That reason claimed no block-valued property had been observed carrying metadata a consumer needs. Measurement refutes it: the RGB master in the conformance corpus carries 26 such properties, all F64Vector or F64Matrix, holding the complete astrometric solution — control points, the linear transformation matrix, and the spline grids, some inline-base64 and some in attached blocks. The Problem section names a plate-solver among the motivating consumers, and that consumer gets nothing from this crate on real PixInsight output. The honest reason to defer is cost and sequencing, not absence of value: reading them means the XISF property type system for vectors and matrices, a second block-reading path, and a decision about what a vector-valued property even looks like in this crate's output. None of it is hard, none of it interacts with the pixel path, and it is the single most valuable thing to add after v1._
+12. **Specified elsewhere** — Should XISF `Property` elements whose values live in a data block (vectors, matrices, long strings) be decoded into typed values?
+    _Reason: Reading them is settled: [the property-blocks design](2026-12-12-astroframe-property-blocks.md) reports each as `Block`, with its declared type, dimensions and byte order, and returns its bytes on request, raw, after the checksum, decompression and unshuffling the file declares. On real PixInsight output those bytes are the complete astrometric solution — control points, the linear transformation matrix and the spline grids, some inline-base64 and some in attached blocks — which is what a plate-solving consumer needs. What remains open is decoding those bytes into numbers, and that question is that design's deferred entry 1._
