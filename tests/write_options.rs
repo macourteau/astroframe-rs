@@ -83,6 +83,11 @@ fn the_options_have_fifteen_flat_fields() {
     ] {
         assert!(debug.contains(&format!("{name}:")), "{name} in {debug}");
     }
+    // Beside them, by hand, the names of the attached converters.
+    assert!(
+        debug.ends_with("metadata_converters: [], sample_converters: [] }"),
+        "{debug}"
+    );
 }
 
 #[test]

@@ -5,12 +5,21 @@
 //! validation order). This module holds the settings and does not judge them: a setter stores
 //! what it is given, and the plan reports what it cannot carry out.
 
+mod convert;
 mod plan;
+mod sample_convert;
 
+pub use convert::ConvertContext;
 pub use plan::{
     Cause, Change, Effect, Finding, ImageReport, Residency, SinkKind, Subject, Supply, WritePlan,
     WriteReport,
 };
+pub use sample_convert::{Conversion, SampleConverter};
+
+use std::fmt;
+use std::sync::Arc;
+
+use convert::MetadataConverter;
 
 use crate::header::Format;
 use crate::limits::Limits;
@@ -29,6 +38,12 @@ use crate::spec::Document;
 ///
 /// [`plan`](Self::plan) takes `&self`, so one value serves a batch, across threads.
 ///
+/// Beside the fields it holds two private lists, each in attachment order and shared by every
+/// clone: the metadata converters of
+/// [`with_metadata_converter`](Self::with_metadata_converter) and the sample converters of
+/// [`with_sample_converter`](Self::with_sample_converter). Its `Debug` lists the fields and the
+/// names of both.
+///
 /// ```
 /// use astroframe::{Codec, Compression, Conformance, Document, Format, ImageSpec, SampleFormat,
 ///                  WriteOptions};
@@ -43,7 +58,7 @@ use crate::spec::Document;
 /// }
 /// # Ok::<(), astroframe::Error>(())
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 #[must_use]
 pub struct WriteOptions {
@@ -91,6 +106,10 @@ pub struct WriteOptions {
     /// FITS: whether each HDU carries `CHECKSUM` and `DATASUM` cards (§4.4.2.7). `false` unless
     /// set.
     pub fits_checksum: bool,
+    /// The metadata converters, in attachment order.
+    metadata_converters: Arc<Vec<MetadataConverter>>,
+    /// The sample converters, in attachment order.
+    sample_converters: Arc<Vec<SampleConverter>>,
 }
 
 impl WriteOptions {
@@ -126,6 +145,8 @@ impl WriteOptions {
             fits_layout: FitsLayout::default(),
             fits_string_padding: FitsStringPadding::default(),
             fits_checksum: false,
+            metadata_converters: Arc::default(),
+            sample_converters: Arc::default(),
         }
     }
 
@@ -214,6 +235,75 @@ impl WriteOptions {
         self
     }
 
+    /// These options with the metadata converter `convert` attached after any already attached,
+    /// every change it makes reported under `name`.
+    ///
+    /// A metadata converter is where a caller attaches the mapping the library declines to own:
+    /// an XISF property to a FITS keyword, a `bounds` for a float frame. It edits the whole
+    /// document with the API that builds one, and is told the target by its [`ConvertContext`].
+    /// It sees no sample and no sink, and it has no failure channel: one that cannot do its job
+    /// leaves the document alone, and the plan's rules give the verdict.
+    ///
+    /// The converters run inside [`plan`](Self::plan), once per call and in attachment order,
+    /// each on the document the previous one left, which is the plan's own copy; the caller's
+    /// document is not changed. They run before any rule, so what they produce is judged as the
+    /// caller's input is. The plan finds what each changed by comparing the document before and
+    /// after it, and reports every change as [`Effect::Converted`] under its name:
+    ///
+    /// | Change | Finding |
+    /// | --- | --- |
+    /// | An item removed from a list, or added to it | One `Removed` or `Added` per occurrence, holding the item; a rewritten item is both |
+    /// | The items that stay are in another order | One `Reordered` on the list |
+    /// | A public field of an image | One `Replaced` on [`Subject::Attribute`] naming it |
+    ///
+    /// A converter that leaves another number of images, or an image whose geometry, sample
+    /// format, FITS scaling or feed order differs from the image at the same index before, has
+    /// changed what the caller supplies samples for. The plan is refused with
+    /// [`Cause::Converter`] on the document under its name, and its edits are not kept. A
+    /// change of sample type belongs to a [`SampleConverter`].
+    ///
+    /// The name is a label and not a key: two converters may share one, and both run. A
+    /// converter that panics unwinds through `plan` with nothing written, and these options
+    /// stay usable.
+    ///
+    /// ```
+    /// use astroframe::{Document, Format, ImageSpec, Keyword, SampleFormat, WriteOptions};
+    ///
+    /// let options = WriteOptions::new(Format::Fits)
+    ///     .with_metadata_converter("observer", |document, _context| {
+    ///         document.keywords_mut().push(Keyword::string("OBSERVER", "me"));
+    ///     });
+    /// let document = Document::from(ImageSpec::new(4, 4, 1, SampleFormat::U16)?);
+    /// let plan = options.plan(&document);
+    /// assert_eq!(plan.document().keywords().len(), 1);
+    /// assert!(document.keywords().is_empty());
+    /// assert!(plan.is_lossless() && !plan.is_verbatim());
+    /// # Ok::<(), astroframe::Error>(())
+    /// ```
+    pub fn with_metadata_converter(
+        mut self,
+        name: impl Into<String>,
+        convert: impl Fn(&mut Document, &ConvertContext) + Send + Sync + 'static,
+    ) -> WriteOptions {
+        Arc::make_mut(&mut self.metadata_converters).push(MetadataConverter {
+            name: Arc::from(name.into()),
+            convert: Arc::new(convert),
+        });
+        self
+    }
+
+    /// These options with `converter` attached after any sample converter already attached.
+    ///
+    /// For each image, in document order and after every metadata converter, the plan asks the
+    /// sample converters in attachment order, and the first answer other than
+    /// [`Conversion::unchanged`] decides: at most one conversion applies to an image. A
+    /// converted image is reported as converted, [`Effect::Converted`] on
+    /// [`Subject::Samples`], and is never lossless, whatever the conversion.
+    pub fn with_sample_converter(mut self, converter: SampleConverter) -> WriteOptions {
+        Arc::make_mut(&mut self.sample_converters).push(converter);
+        self
+    }
+
     /// What writing `document` under these options will do, decided before anything is
     /// written: whether the write can happen, what a reread will report differently, and what
     /// the writer will hold.
@@ -225,6 +315,52 @@ impl WriteOptions {
     /// caller who changes its mind plans again.
     pub fn plan(&self, document: &Document) -> WritePlan {
         plan::plan(self, document)
+    }
+}
+
+/// The fields, then the names of the attached converters in attachment order.
+impl fmt::Debug for WriteOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let WriteOptions {
+            format,
+            conformance,
+            limits,
+            compression,
+            checksum,
+            byte_order,
+            location,
+            block_alignment,
+            max_inline_block_bytes,
+            creator_application,
+            creator_os,
+            creation_time,
+            fits_layout,
+            fits_string_padding,
+            fits_checksum,
+            metadata_converters,
+            sample_converters,
+        } = self;
+        let metadata: Vec<&str> = metadata_converters.iter().map(|c| &*c.name).collect();
+        let samples: Vec<&str> = sample_converters.iter().map(|c| &*c.name).collect();
+        f.debug_struct("WriteOptions")
+            .field("format", format)
+            .field("conformance", conformance)
+            .field("limits", limits)
+            .field("compression", compression)
+            .field("checksum", checksum)
+            .field("byte_order", byte_order)
+            .field("location", location)
+            .field("block_alignment", block_alignment)
+            .field("max_inline_block_bytes", max_inline_block_bytes)
+            .field("creator_application", creator_application)
+            .field("creator_os", creator_os)
+            .field("creation_time", creation_time)
+            .field("fits_layout", fits_layout)
+            .field("fits_string_padding", fits_string_padding)
+            .field("fits_checksum", fits_checksum)
+            .field("metadata_converters", &metadata)
+            .field("sample_converters", &samples)
+            .finish()
     }
 }
 
@@ -579,3 +715,38 @@ pub enum FitsStringPadding {
 /// ```
 #[cfg(doctest)]
 struct OptionsShape;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two converter lists are behind `Arc`, so a clone of the options shares them; an
+    /// attachment to the clone gives it lists of its own and leaves the original's alone.
+    #[test]
+    fn a_clone_shares_both_converter_lists() {
+        let options = WriteOptions::new(Format::Xisf)
+            .with_metadata_converter("m", |_, _| {})
+            .with_sample_converter(SampleConverter::normalize());
+        let clone = options.clone();
+        assert!(Arc::ptr_eq(
+            &options.metadata_converters,
+            &clone.metadata_converters
+        ));
+        assert!(Arc::ptr_eq(
+            &options.sample_converters,
+            &clone.sample_converters
+        ));
+        let grown = clone
+            .with_metadata_converter("n", |_, _| {})
+            .with_sample_converter(SampleConverter::physical_f32());
+        let names = |o: &WriteOptions| -> Vec<String> {
+            o.metadata_converters
+                .iter()
+                .map(|c| c.name.to_string())
+                .chain(o.sample_converters.iter().map(|c| c.name.to_string()))
+                .collect()
+        };
+        assert_eq!(names(&options), ["m", "normalize"]);
+        assert_eq!(names(&grown), ["m", "n", "normalize", "physical-f32"]);
+    }
+}

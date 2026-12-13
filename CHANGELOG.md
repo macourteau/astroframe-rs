@@ -182,6 +182,24 @@ release that ships the writer, and the version stays 0.4.1 until then.
   `trim_end_lossy`, moved to `src/keyword_text.rs` with their bodies unchanged, so the plan asks that split of the records it lays out. No
   decoded output moves: no function the reader calls changed body, and the suite under
   `--all-features` and under `fits,xisf` passes as it did.
+- Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
+  edits the plan's copy of the document before any rule runs, and
+  `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and
+  `ConvertContext`. The plan finds what each metadata converter changed by comparing the
+  document before and after it, and reports every change as `Converted` under its name; one
+  that changes an image's geometry, sample format, scaling or feed order, or the image count,
+  refuses the plan. Each image is offered to the sample converters in attachment order and the
+  first answer other than `unchanged` decides: a `map` replaces the image's sample format with
+  the function's output type, drops its scaling and its range unless the conversion states one,
+  and removes or rewrites the `BITPIX`, `BSCALE`, `BZERO` and `BLANK` copies of its keyword list
+  that no longer describe the samples; a `decline` refuses the image. `where_refused` narrows a
+  converter to the images the target cannot hold as described. The three built-in converters
+  are `SampleConverter::normalize`, the reader's own normalization through `Normalizer`, and
+  `physical_f32` and `physical_f64`, each sample's physical value through the function
+  `Normalizer` calls. A converted image is never lossless, and the residency adds the conversion
+  scratch once per writer. No decoded output moves: `src/normalize.rs` and every function the
+  reader calls are unchanged, and the suite under `--all-features` and under `fits,xisf` passes
+  as it did.
 - Constructors on the shared metadata types, under `write`: `Keyword::string`,
   `Keyword::literal`, `Keyword::commentary` and `Keyword::with_comment`; `Property::new`,
   `Property::block`, `Property::with_bytes`, `Property::with_comment` and

@@ -195,6 +195,18 @@ struct ReadGate;
 /// ```
 ///
 /// ```compile_fail
+/// use astroframe::SampleConverter;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Conversion;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::ConvertContext;
+/// ```
+///
+/// ```compile_fail
 /// let _ = astroframe::Keyword::string("A", "x");
 /// ```
 ///
@@ -310,7 +322,7 @@ pub use source::{Seekable, Sequential, Source};
 pub use spec::{Document, FeedOrder, ImageSpec};
 #[cfg(feature = "write")]
 pub use write::{
-    BlockLocation, Cause, Change, Checksum, Codec, Compression, Conformance, Effect, Finding,
-    FitsLayout, FitsStringPadding, ImageReport, Residency, SinkKind, Subblocks, Subject, Supply,
-    WriteOptions, WritePlan, WriteReport,
+    BlockLocation, Cause, Change, Checksum, Codec, Compression, Conformance, Conversion,
+    ConvertContext, Effect, Finding, FitsLayout, FitsStringPadding, ImageReport, Residency,
+    SampleConverter, SinkKind, Subblocks, Subject, Supply, WriteOptions, WritePlan, WriteReport,
 };

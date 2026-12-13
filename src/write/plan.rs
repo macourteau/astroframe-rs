@@ -15,6 +15,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use super::convert::{self, ConvertContext, MetadataConverter, ShapeFault};
+use super::sample_convert::{Answer, Function, SampleConverter};
 use super::{
     BlockLocation, Checksum, Codec, Compression, Conformance, FitsLayout, FitsStringPadding,
     Subblocks, WriteOptions,
@@ -186,6 +188,13 @@ pub struct WritePlan {
     document: Document,
     report: WriteReport,
     unit: Unit,
+    /// Per image, the function its conversion runs, `None` for an image no conversion applies
+    /// to: what the report states and what the writer runs are one object.
+    #[cfg_attr(
+        not(all(test, any(feature = "fits", feature = "xisf"))),
+        allow(dead_code)
+    )]
+    conversions: Vec<Option<Function>>,
 }
 
 impl WritePlan {
@@ -223,8 +232,11 @@ impl WritePlan {
         self.report.is_verbatim()
     }
 
-    /// The document that is written: the caller's, as it was when the plan was made. Every
-    /// [`Finding::position`] is an index into its lists.
+    /// The document that is written: the caller's, as it was when the plan was made, as the
+    /// metadata converters left it and with each converted image's sample format, scaling,
+    /// `bounds` and keyword list as its conversion left them. It is the one place the
+    /// converters' combined result can be read. Every [`Finding::position`] is an index into
+    /// its lists.
     pub fn document(&self) -> &Document {
         &self.document
     }
@@ -523,8 +535,7 @@ pub struct Finding {
 /// One variant per variant of [`Subject`]. An attribute is the subject of steps 5.2 and 5.3,
 /// and a whole list that of a metadata converter's reordering at step 3a.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
-enum Item {
+pub(super) enum Item {
     Samples,
     Attribute(&'static str),
     Keyword(Keyword),
@@ -657,6 +668,42 @@ impl Finding {
                 cause,
                 detail,
             )
+        }
+    }
+
+    /// What a converter did to an item: no cause and no position, a change and the converter's
+    /// name.
+    fn converted(
+        image: Option<usize>,
+        item: Item,
+        change: Change,
+        converter: &Arc<str>,
+        detail: &'static str,
+    ) -> Finding {
+        Finding {
+            image,
+            item,
+            position: None,
+            effect: Effect::Converted,
+            cause: None,
+            change: Some(change),
+            converter: Some(Arc::clone(converter)),
+            detail: Cow::Borrowed(detail),
+        }
+    }
+
+    /// A refusal a converter caused, [`Cause::Converter`] or [`Cause::Declined`]: a cause and
+    /// the converter's name, and no change.
+    fn by_converter(
+        image: Option<usize>,
+        item: Item,
+        refusal: Refusal,
+        converter: &Arc<str>,
+        detail: impl Into<Cow<'static, str>>,
+    ) -> Finding {
+        Finding {
+            converter: Some(Arc::clone(converter)),
+            ..Finding::refused(image, item, refusal, detail)
         }
     }
 
@@ -1026,6 +1073,8 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
         fits_layout,
         fits_string_padding,
         fits_checksum,
+        metadata_converters,
+        sample_converters,
     } = options;
     let target = *format;
     // The rules on metadata (steps 4 and 5) read the conformance setting, and step 6c compares
@@ -1055,24 +1104,44 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
 
     let mut findings = Vec::new();
     let walked = step_1(target, document, &mut findings);
-    // Step 5.1 judges each image on its format alone, so its reports are made first: the FITS
-    // headers of steps 4a and 5.5 are laid out from them before any finding is listed.
-    let mut images = Vec::with_capacity(document.images().len());
-    let mut refusals = Vec::with_capacity(document.images().len());
-    for (i, image) in document.images().iter().enumerate() {
-        let (report, refusal) = if walked {
+    // The plan's own copy, which the converters edit: one reference count per list.
+    let mut working = document.clone();
+    let mut conversions: Vec<Option<Function>> = Vec::new();
+    if walked {
+        step_2a(target, coding, digest, order, place, fits, &mut findings);
+        step_2b(target, coding, digest, &mut findings);
+        step_2c(target, coding, creator, HAS_CLOCK, &mut findings);
+        let context = ConvertContext::new(target);
+        step_3a(metadata_converters, &context, &mut working, &mut findings);
+        conversions = step_3b(
+            target,
+            coding,
+            sample_converters,
+            &context,
+            &mut working,
+            &mut findings,
+        );
+    }
+    // Step 5.1 judges each image on its written format alone, so its reports are made first:
+    // the FITS headers of steps 4a and 5.5 are laid out from them before any finding is listed.
+    let mut images = Vec::with_capacity(working.images().len());
+    let mut refusals = Vec::with_capacity(working.images().len());
+    for (i, (image, supplied)) in working.images().iter().zip(document.images()).enumerate() {
+        let (mut report, refusal) = if walked {
             step_5_1(target, coding, i, image)
         } else {
             (ImageReport::described(target, coding, image), None)
         };
+        // Step 3a leaves every format as the caller described it, so the caller's image is the
+        // supplied one at every index.
+        report.supplied_format = supplied.sample_format();
         images.push(report);
         refusals.push(refusal);
     }
     let mut header = 0;
     if walked {
-        step_2a(target, coding, digest, order, place, fits, &mut findings);
-        step_2b(target, coding, digest, &mut findings);
-        step_2c(target, coding, creator, HAS_CLOCK, &mut findings);
+        // The record of a left-out primary list is read from the caller's document, so no
+        // metadata converter clears it.
         step_4a(document, &mut findings);
         match target {
             Format::Fits => {
@@ -1080,7 +1149,7 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
                     rules,
                     reader,
                     fits,
-                    document,
+                    &working,
                     &images,
                     refusals,
                     &mut findings,
@@ -1096,16 +1165,17 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
                     place,
                     creator,
                 };
-                header = steps_xisf(unit, document, &images, refusals, &mut findings);
+                header = steps_xisf(unit, &working, &images, refusals, &mut findings);
             }
         }
     }
-    let mut unit = Unit::new(target, document, &images, coding, digest, place, fits);
+    let mut unit = Unit::new(target, &working, &images, coding, digest, place, fits);
+    unit.converted = conversions.iter().any(Option::is_some);
     if walked {
         unit.header = header;
     }
     WritePlan {
-        document: document.clone(),
+        document: working,
         report: WriteReport {
             target,
             findings,
@@ -1113,6 +1183,7 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
             bytes_written: None,
         },
         unit,
+        conversions,
     }
 }
 
@@ -1433,6 +1504,310 @@ fn in_years_0000_to_9999(time: SystemTime) -> bool {
     }
 }
 
+/// Step 3a: each metadata converter in attachment order, on the plan's copy of the document,
+/// and every change it makes as a `Converted` finding under its name.
+///
+/// A converter that leaves another image count, or another geometry, sample format, scaling or
+/// feed order at some index, is one refusal, `Converter`, on the document. Its edits are not
+/// kept: the steps after it judge the document the converter was handed, so no finding of
+/// theirs is about the shape the caller does not supply samples for.
+fn step_3a(
+    converters: &[MetadataConverter],
+    context: &ConvertContext,
+    working: &mut Document,
+    findings: &mut Vec<Finding>,
+) {
+    for converter in converters {
+        let before = working.clone();
+        (converter.convert)(working, context);
+        if let Some(fault) = convert::shape_fault(&before, working) {
+            let detail = match fault {
+                ShapeFault::Count { before, after } => format!(
+                    "the metadata converter left {after} images where it was handed {before}; a \
+                     metadata converter keeps the images the caller supplies samples for"
+                ),
+                ShapeFault::Fact { image, fact } => format!(
+                    "the metadata converter changed the {fact} of image {image}, which states \
+                     what the caller supplies samples for; a change of sample type belongs to a \
+                     sample converter"
+                ),
+            };
+            findings.push(Finding::by_converter(
+                None,
+                Item::Document,
+                Refusal::Converter,
+                &converter.name,
+                detail,
+            ));
+            *working = before;
+            continue;
+        }
+        for (image, item, change) in convert::changes(&before, working) {
+            let detail = match (&item, change) {
+                (_, Change::Removed) => "a metadata converter removed this item",
+                (_, Change::Added) => "a metadata converter added this item",
+                (_, Change::Reordered) => "a metadata converter reordered this list",
+                (_, Change::Replaced) => "a metadata converter replaced this value",
+            };
+            findings.push(Finding::converted(
+                image,
+                item,
+                change,
+                &converter.name,
+                detail,
+            ));
+        }
+    }
+}
+
+/// Step 3b: each image, in document order, offered to the sample converters in attachment
+/// order; the first answer other than `unchanged` decides. A conversion replaces the image in
+/// the plan's document with the converted one, records it, and edits the image's keyword list.
+/// Returns each image's function, `None` where no conversion applies.
+fn step_3b(
+    target: Format,
+    coding: Option<Compression>,
+    converters: &[SampleConverter],
+    context: &ConvertContext,
+    working: &mut Document,
+    findings: &mut Vec<Finding>,
+) -> Vec<Option<Function>> {
+    let mut conversions = Vec::with_capacity(working.images().len());
+    for (i, image) in working.images_mut().iter_mut().enumerate() {
+        let decided = converters.iter().find_map(|converter| {
+            // `where_refused` asks only what step 5.1 refuses as the target's: its verdict is
+            // the plan's own, read from the same rule.
+            if converter.where_refused {
+                let (_, refusal) = step_5_1(target, coding, i, image);
+                if refusal.and_then(|f| f.cause) != Some(Cause::TargetFormat) {
+                    return None;
+                }
+            }
+            match (converter.prepare)(image, context).answer {
+                Answer::Unchanged => None,
+                answer => Some((converter, answer)),
+            }
+        });
+        let function = match decided {
+            None => None,
+            Some((converter, Answer::Decline(reason))) => {
+                findings.push(Finding::by_converter(
+                    Some(i),
+                    Item::Samples,
+                    Refusal::Declined,
+                    &converter.name,
+                    reason,
+                ));
+                None
+            }
+            Some((converter, Answer::Map(mapped))) => {
+                convert_image(target, i, image, converter, mapped, findings)
+            }
+            Some((_, Answer::Unchanged)) => None,
+        };
+        conversions.push(function);
+    }
+    conversions
+}
+
+/// One image answered `map`: checked, replaced by the converted image and recorded, or refused.
+fn convert_image(
+    target: Format,
+    i: usize,
+    image: &mut ImageSpec,
+    converter: &SampleConverter,
+    mapped: super::sample_convert::Mapped,
+    findings: &mut Vec<Finding>,
+) -> Option<Function> {
+    let (input, output) = (mapped.function.input(), mapped.function.output());
+    if input != image.sample_format() {
+        findings.push(Finding::by_converter(
+            Some(i),
+            Item::Samples,
+            Refusal::Converter,
+            &converter.name,
+            format!(
+                "the sample converter's function takes {input:?} samples, and the image's are \
+                 {:?}; a converter for one type answers `unchanged` or `decline` for the rest",
+                image.sample_format()
+            ),
+        ));
+        return None;
+    }
+    let Ok(mut converted) = image.clone().with_sample_format(output) else {
+        findings.push(Finding::refused(
+            Some(i),
+            Item::Samples,
+            Refusal::TargetFormat,
+            format!(
+                "the converted image's samples at the width of {output:?} are more bytes than a \
+                 64-bit size holds; expected a byte count that fits a u64"
+            ),
+        ));
+        return None;
+    };
+    converted.bounds = mapped.bounds;
+    let name = &converter.name;
+    findings.push(Finding::converted(
+        Some(i),
+        Item::Samples,
+        Change::Replaced,
+        name,
+        mapped.detail,
+    ));
+    let range = |r: Option<SampleRange>| r.map(|r| (r.lo().to_bits(), r.hi().to_bits()));
+    if range(image.bounds) != range(converted.bounds) {
+        findings.push(Finding::converted(
+            Some(i),
+            Item::Attribute("bounds"),
+            Change::Replaced,
+            name,
+            match converted.bounds {
+                Some(_) => "the conversion states the range of the samples it writes",
+                None => {
+                    "the conversion states no range for the samples it writes, so the range \
+                     the image described is dropped"
+                }
+            },
+        ));
+    }
+    match target {
+        Format::Fits => describe_converted_fits(i, &mut converted, name, findings),
+        Format::Xisf => describe_converted_xisf(i, &mut converted, name, findings),
+    }
+    *image = converted;
+    Some(mapped.function)
+}
+
+/// The detail of a copy step 3b removes or replaces: it described the samples supplied, and
+/// the output holds the converted ones.
+const DESCRIBED_SUPPLIED: &str =
+    "this card described the samples supplied, and the output holds the converted samples";
+
+/// Step 3b's keyword edit on an XISF target: every copy of `BLANK`, `BSCALE` and `BZERO` in the
+/// image's own list is removed. `BITPIX` is text there and is carried.
+fn describe_converted_xisf(
+    i: usize,
+    image: &mut ImageSpec,
+    converter: &Arc<str>,
+    findings: &mut Vec<Finding>,
+) {
+    let stale = |k: &Keyword| {
+        let name = k.name().trim_ascii();
+        name == "BLANK"
+            || matches!(
+                owned_name(name, k.value_kind()),
+                Some(Owned::Bscale | Owned::Bzero)
+            )
+    };
+    if !image.keywords().iter().any(stale) {
+        return;
+    }
+    image.keywords_mut().retain(|k| {
+        let keep = !stale(k);
+        if !keep {
+            findings.push(Finding::converted(
+                Some(i),
+                Item::Keyword(k.clone()),
+                Change::Removed,
+                converter,
+                DESCRIBED_SUPPLIED,
+            ));
+        }
+        keep
+    });
+}
+
+/// Step 3b's keyword edit on a FITS target: every `BLANK` is removed, and of `BITPIX`, `BSCALE`
+/// and `BZERO` a copy that agrees with the converted image is kept, the first copy of a name
+/// none agrees with is rewritten to the writer's value when the writer formats that card, and
+/// every other copy is removed.
+#[cfg(feature = "fits")]
+fn describe_converted_fits(
+    i: usize,
+    image: &mut ImageSpec,
+    converter: &Arc<str>,
+    findings: &mut Vec<Finding>,
+) {
+    use crate::fits::encode::real;
+
+    let stated = |k: &Keyword| match owned(k) {
+        Some(o @ (Owned::Bitpix | Owned::Bscale | Owned::Bzero)) => Some(o),
+        _ => None,
+    };
+    if !image
+        .keywords()
+        .iter()
+        .any(|k| k.name() == "BLANK" || stated(k).is_some())
+    {
+        return;
+    }
+    // The facts § Sample encoding gives the converted image: its stored BITPIX and its pair.
+    let (report, _) = step_5_1(Format::Fits, None, i, image);
+    let pair = match report.scaling {
+        Some(Scaling::Fits { bscale, bzero }) => (bscale, bzero),
+        None => (1.0, 0.0),
+    };
+    let hdu = Hdu {
+        primary: false,
+        dataless: false,
+        axes: Vec::new(),
+        bitpix: fits_cards::bitpix(&report),
+        pair,
+        several: false,
+    };
+    let agreed: Vec<Owned> = image
+        .keywords()
+        .iter()
+        .filter_map(|k| stated(k).filter(|&o| hdu.agrees(o, k, false)))
+        .collect();
+    let mut rewritten: Vec<Owned> = Vec::new();
+    image.keywords_mut().retain_mut(|k| {
+        let owned = stated(k);
+        if k.name() != "BLANK" && owned.is_none_or(|o| hdu.agrees(o, k, false)) {
+            return true;
+        }
+        let rewrite = owned
+            .filter(|o| !agreed.contains(o) && !rewritten.contains(o) && hdu.writer_formats(*o));
+        let Some(o) = rewrite else {
+            findings.push(Finding::converted(
+                Some(i),
+                Item::Keyword(k.clone()),
+                Change::Removed,
+                converter,
+                DESCRIBED_SUPPLIED,
+            ));
+            return false;
+        };
+        rewritten.push(o);
+        findings.push(Finding::converted(
+            Some(i),
+            Item::Keyword(k.clone()),
+            Change::Replaced,
+            converter,
+            DESCRIBED_SUPPLIED,
+        ));
+        let value = match o {
+            Owned::Bscale => real(hdu.pair.0),
+            Owned::Bzero => real(hdu.pair.1),
+            _ => hdu.bitpix.to_string(),
+        };
+        *k = Keyword::new(k.name(), &value, k.comment(), k.origin(), ValueKind::Other);
+        true
+    });
+}
+
+/// A build without the `fits` feature refuses a FITS target at step 1b, so no step after it
+/// runs.
+#[cfg(not(feature = "fits"))]
+fn describe_converted_fits(
+    _i: usize,
+    _image: &mut ImageSpec,
+    _converter: &Arc<str>,
+    _findings: &mut Vec<Finding>,
+) {
+}
+
 /// Step 4a's first note, on either target: a pushed header's array-describing primary list was
 /// left out of the document keywords. One finding, however many headers made the record.
 fn step_4a(document: &Document, findings: &mut Vec<Finding>) {
@@ -1450,7 +1825,7 @@ fn step_4a(document: &Document, findings: &mut Vec<Finding>) {
 }
 
 /// The FITS Table 11 `BZERO` of an `n`-bit integer, 2^(n-1), for the three widths it governs.
-fn table_11_bzero(format: SampleFormat) -> Option<f64> {
+pub(super) fn table_11_bzero(format: SampleFormat) -> Option<f64> {
     match format {
         SampleFormat::U16 | SampleFormat::I16 => Some(32_768.0),
         SampleFormat::U32 | SampleFormat::I32 => Some(2_147_483_648.0),
@@ -1474,7 +1849,7 @@ fn flipped(format: SampleFormat) -> SampleFormat {
 
 /// The pair a description states, `None` standing for (1, 0): stating none and stating (1, 0)
 /// say the same thing.
-fn stated_pair(spec: &ImageSpec) -> Option<(f64, f64)> {
+pub(super) fn stated_pair(spec: &ImageSpec) -> Option<(f64, f64)> {
     match spec.scaling() {
         Some(Scaling::Fits { bscale, bzero }) if !(bscale == 1.0 && bzero == 0.0) => {
             Some((bscale, bzero))
@@ -1698,6 +2073,10 @@ fn resolve_subblocks(subblocks: Subblocks, shuffled: bool, bytes: u64) -> Subblo
 /// The run buffer, `R`: what the writer converts runs into on their way to the sink.
 const RUN_BUFFER: u64 = 256 << 10;
 
+/// The conversion scratch, `K`: what a sample converter's output is written into, once per
+/// writer.
+const CONVERSION_SCRATCH: u64 = 256 << 10;
+
 /// What the writer's buffers are sized from, kept from planning for
 /// [`WritePlan::residency`].
 #[derive(Debug)]
@@ -1718,6 +2097,8 @@ struct Unit {
     largest_property: u64,
     property_coding: Option<Compression>,
     images: Vec<Held>,
+    /// A sample converter applies to some image.
+    converted: bool,
 }
 
 /// One image's share of what the writer holds.
@@ -1786,6 +2167,7 @@ impl Unit {
             largest_property: 0,
             property_coding: None,
             images: held,
+            converted: false,
         };
         if target == Format::Xisf {
             unit.count_blocks(document, coding, place);
@@ -1842,7 +2224,9 @@ impl Unit {
     }
 
     fn residency(&self, sink: SinkKind, supply: Supply) -> Residency {
-        let runs = supply == Supply::Runs;
+        // A converted image under a transform that spans its block is accumulated under either
+        // supply, so a converted document costs what the `Runs` column says.
+        let runs = supply == Supply::Runs || self.converted;
         let xisf = self.target == Format::Xisf;
         let embedded = xisf && self.location != BlockLocation::Attachment;
         // An embedded unit is held whatever the sink, and costs what the same configuration
@@ -1870,6 +2254,9 @@ impl Unit {
             working = working.max(split_buffers(coding, self.largest_property));
         }
         let mut bytes = working.saturating_add(self.header);
+        if self.converted {
+            bytes = bytes.saturating_add(CONVERSION_SCRATCH);
+        }
         if keeps_blocks {
             if self.compressed {
                 // The opener builds the stored forms of the attached property blocks, and a
@@ -2146,7 +2533,7 @@ fn step_5_2_fits(i: usize, image: &ImageSpec, report: &ImageReport) -> Option<Fi
 }
 
 /// The twenty values of a display function, by bit pattern.
-fn display_bits(function: &DisplayFunction) -> [u64; 20] {
+pub(super) fn display_bits(function: &DisplayFunction) -> [u64; 20] {
     let mut out = [0; 20];
     let channels = [
         &function.midtones,
@@ -4863,7 +5250,7 @@ mod fits_cards {
     }
 
     /// The BITPIX of an image's stored format.
-    fn bitpix(report: &ImageReport) -> i64 {
+    pub(super) fn bitpix(report: &ImageReport) -> i64 {
         use crate::samples::SampleFormat::{F32, F64, I16, I32, I64, U8, U16, U32, U64};
         match report.stored_format {
             U8 => 8,
@@ -5750,6 +6137,7 @@ mod tests {
                             checksum: false,
                         },
                     ),
+                    conversions: Vec::new(),
                 };
                 assert_eq!(plan.is_refused(), refused, "{case}");
                 assert_eq!(plan.samples_lossless(), samples, "{case}");
@@ -5771,6 +6159,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The plan owns, per image, the function its conversion runs, and that function's output is
+    /// the written format the report states: what the plan states and what runs are one object.
+    #[test]
+    #[cfg(any(feature = "fits", feature = "xisf"))]
+    fn the_plan_owns_each_images_conversion_function() {
+        use crate::samples::{SampleSlice, Samples};
+        use crate::write::{Conversion, SampleConverter};
+        let mut document =
+            Document::from(ImageSpec::new(2, 1, 1, SampleFormat::U8).expect("sizes"));
+        document.push(ImageSpec::new(2, 1, 1, SampleFormat::U16).expect("sizes"));
+        let target = if cfg!(feature = "fits") {
+            Format::Fits
+        } else {
+            Format::Xisf
+        };
+        let options = WriteOptions::new(target).with_sample_converter(SampleConverter::new(
+            "double",
+            |image, _| match image.sample_format() {
+                SampleFormat::U8 => Conversion::map(|v: u8| f64::from(v) * 2.0),
+                _ => Conversion::unchanged(),
+            },
+        ));
+        let plan = options.plan(&document);
+        assert_eq!(plan.conversions.len(), 2);
+        let function = plan.conversions[0].as_ref().expect("converted");
+        assert!(plan.conversions[1].is_none());
+        assert_eq!(function.input(), plan.report.images[0].supplied_format);
+        assert_eq!(function.output(), plan.report.images[0].written_format);
+        let mut out = Samples::F64(Vec::new());
+        assert!(function.convert(SampleSlice::U8(&[1, 255]), &mut out));
+        assert_eq!(out, Samples::F64(vec![2.0, 510.0]));
     }
 
     fn plan_of(findings: Vec<Finding>) -> WritePlan {

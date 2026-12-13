@@ -55,6 +55,17 @@ impl<T: Clone> List<T> {
         }
     }
 
+    /// Whether `other` is this list's allocation. A list still on the allocation a clone took is
+    /// unedited: the clone's own reference makes the first edit through
+    /// [`make_mut`](Self::make_mut) copy, so a list that was edited never compares equal here.
+    fn same_allocation(&self, other: &List<T>) -> bool {
+        match (self, other) {
+            (List::Shared(a), List::Shared(b)) => Arc::ptr_eq(a, b),
+            (List::Owned(a), List::Owned(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// The list as the description's own. A shared list is copied into an owned one once, and
     /// an owned one goes through `Arc::make_mut`, which copies only when a clone still holds it.
     fn make_mut(&mut self) -> &mut Vec<T> {
@@ -459,6 +470,17 @@ impl ImageSpec {
         self.unusable_source_bounds
     }
 
+    /// Whether this image's keyword list is still the allocation `before`'s is, so that the
+    /// metadata-converter comparison need not read it.
+    pub(crate) fn shares_keywords(&self, before: &ImageSpec) -> bool {
+        self.keywords.same_allocation(&before.keywords)
+    }
+
+    /// [`shares_keywords`](Self::shares_keywords) for the property list.
+    pub(crate) fn shares_properties(&self, before: &ImageSpec) -> bool {
+        self.properties.same_allocation(&before.properties)
+    }
+
     /// A description of a geometry already sized, stating nothing else.
     fn stating(geometry: Geometry, sample_format: SampleFormat, sample_count: usize) -> Self {
         ImageSpec {
@@ -652,6 +674,17 @@ impl Document {
     /// [`keywords`](Self::keywords). The plan reports it.
     pub(crate) fn left_out_primary(&self) -> bool {
         self.left_out_primary.is_some()
+    }
+
+    /// Whether the document's keyword list is still the allocation `before`'s is, as
+    /// [`ImageSpec::shares_keywords`] asks of an image's.
+    pub(crate) fn shares_keywords(&self, before: &Document) -> bool {
+        self.keywords.same_allocation(&before.keywords)
+    }
+
+    /// [`shares_keywords`](Self::shares_keywords) for the property list.
+    pub(crate) fn shares_properties(&self, before: &Document) -> bool {
+        self.properties.same_allocation(&before.properties)
     }
 
     /// [`describes_an_array`], answered from the record for the list it already holds: every
