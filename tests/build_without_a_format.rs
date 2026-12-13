@@ -122,3 +122,13 @@ fn read_property_block_exists_wherever_the_reader_does() {
     let _seekable: Fetch<Seekable<Cursor<Vec<u8>>>> = Reader::read_property_block;
     let _sequential: Fetch<Sequential<std::io::Empty>> = Reader::read_property_block;
 }
+
+/// `Reader::read_property_blocks` is gated as `read_property_block` is: on `read` alone, with
+/// that signature, in every build that has the reader.
+#[test]
+fn read_property_blocks_exists_wherever_the_reader_does() {
+    use astroframe::{Property, Seekable, Sequential};
+    type FetchAll<S> = fn(&mut Reader<S>, &mut [Property]) -> astroframe::Result<()>;
+    let _seekable: FetchAll<Seekable<Cursor<Vec<u8>>>> = Reader::read_property_blocks;
+    let _sequential: FetchAll<Sequential<std::io::Empty>> = Reader::read_property_blocks;
+}

@@ -1,14 +1,17 @@
 //! The three-tier API. The user-facing prose lives on [`Reader`] itself, which is where a
 //! caller meets it.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::header::{Bounds, BoundsUnavailable, DeclineReason, Format, Geometry, Header};
 use crate::image::Image;
 use crate::limits::{Limits, narrow};
-use crate::metadata::{BlockBytes, PropertyBlock};
+use crate::metadata::{BlockBytes, Property, PropertyBlock, PropertyValue};
 use crate::normalize::{Normalizer, SampleRange};
 use crate::options::DecodeOptions;
 use crate::samples::{SampleSlice, Samples};
@@ -886,6 +889,84 @@ impl<S: Source> Reader<S> {
         let src = &mut self.source;
         let options = &self.options;
         dispatch!(&mut self.inner, d => d.read_property_block(block, src, options), Result<BlockBytes>)
+    }
+
+    /// Fetch every block-valued property of a list in one call.
+    ///
+    /// `properties` is a list the caller owns, such as a copy of a header's properties. Each
+    /// [`PropertyValue::Block`] value in it is replaced by the [`PropertyValue::Bytes`] that
+    /// [`Reader::read_property_block`] returns for its description. A `Text`, `Bytes` or
+    /// `Unavailable` value is left as it is, and so are the identifier, type, format, comment
+    /// and scope of every property.
+    ///
+    /// The call is that fetch repeated and has no rule of its own: each fetch is validated,
+    /// capped, charged and read as a `read_property_block` call is. What it adds is the order
+    /// and the sharing:
+    ///
+    /// - The blocks held in the header are fetched first, in list order, then the attachments
+    ///   in ascending [`PropertyBlock::position`], whatever their order in the list. A
+    ///   sequential source can therefore serve a list whose attachments are out of order.
+    /// - Values that share one description, as the occurrences of one element reached through
+    ///   many `Reference` elements do, are fetched once and share the result: one read and one
+    ///   charge against [`Limits::property_blocks_total_bytes`]. That holds within one call. A
+    ///   description two lists share is fetched by each call whose list holds it, and on a
+    ///   sequential source the second fetch of an attachment lies behind the cursor.
+    ///
+    /// # Errors
+    ///
+    /// The first fetch that fails ends the call with its error, which is the one
+    /// [`Reader::read_property_block`] returns for that description, [`Error::InvalidRequest`]
+    /// for a description from another reader included. The values replaced before it stay
+    /// `Bytes` and the others stay `Block`, so a caller who wants to go on past a failed block
+    /// calls `read_property_block` for each of the rest.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn f(reader: &mut astroframe::Reader<impl astroframe::Source>) -> astroframe::Result<()> {
+    /// use astroframe::PropertyValue;
+    ///
+    /// if reader.next_image()? {
+    ///     let header = reader.current_header()?;
+    ///     let mut properties: Vec<_> = header.properties().iter().cloned().collect();
+    ///     reader.read_property_blocks(&mut properties)?;
+    ///     for property in &properties {
+    ///         if let PropertyValue::Bytes(bytes) = property.value() {
+    ///             println!("{}: {} bytes", property.id(), bytes.as_slice().len());
+    ///         }
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn read_property_blocks(&mut self, properties: &mut [Property]) -> Result<()> {
+        // One fetch per distinct description, with the list positions of every value sharing
+        // it. A description is one `Arc` however many occurrences carry it, so its address is
+        // its identity; equality would merge two elements that merely describe alike, and
+        // another reader's description with them.
+        let mut fetches: Vec<(PropertyBlock, Vec<usize>)> = Vec::new();
+        let mut seen: HashMap<*const _, usize> = HashMap::new();
+        for (i, property) in properties.iter().enumerate() {
+            let PropertyValue::Block(block) = &property.value else {
+                continue;
+            };
+            match seen.entry(Arc::as_ptr(&block.description)) {
+                Entry::Occupied(fetch) => fetches[*fetch.get()].1.push(i),
+                Entry::Vacant(slot) => {
+                    slot.insert(fetches.len());
+                    fetches.push((block.clone(), vec![i]));
+                }
+            }
+        }
+        // The order a forward-only source needs: `None`, a block held in the header, sorts
+        // before every position, and the sort is stable, so held blocks keep list order.
+        fetches.sort_by_key(|(block, _)| block.position());
+        for (block, sharing) in fetches {
+            let bytes = self.read_property_block(&block)?;
+            for i in sharing {
+                properties[i].value = PropertyValue::Bytes(bytes.clone());
+            }
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------- pixel phase
