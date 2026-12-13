@@ -66,6 +66,52 @@ fn survey(path: &str) -> astroframe::Result<()> {
 [`examples/`](examples/) walks the rest as a ladder: header-only, whole-image decode, native
 samples, metadata, streaming, untrusted input, and multi-channel bounds.
 
+## Block-valued XISF properties
+
+An XISF property can keep its value in a data block rather than as text. Vectors and matrices
+live there, and so does PixInsight's astrometric solution. The header reports such a value as
+`PropertyValue::Block` — the declared type, dimensions and byte order, and none of the bytes —
+so a header sweep still reads no block. The bytes are one call away, before or during the pixel
+phase:
+
+```rust
+use astroframe::{PropertyValue, Reader};
+
+fn solution(path: &str) -> astroframe::Result<()> {
+    let mut reader = Reader::open(path)?;
+    if reader.next_image()? {
+        let header = reader.current_header()?;
+
+        // One block: `read_property_block` returns its bytes as `BlockBytes`.
+        for property in header.properties() {
+            if let Some(block) = property.value().as_block() {
+                let bytes = reader.read_property_block(block)?;
+                let len = bytes.as_slice().len();
+                println!("{}: {:?}, {len} bytes", property.id(), bytes.dimensions());
+            }
+        }
+
+        // A whole list: every `Block` value becomes `Bytes`, the rest is left as it was.
+        let mut properties: Vec<_> = header.properties().iter().cloned().collect();
+        reader.read_property_blocks(&mut properties)?;
+        let fetched = properties
+            .iter()
+            .filter(|p| matches!(p.value(), PropertyValue::Bytes(_)))
+            .count();
+        println!("{fetched} block-valued properties fetched");
+    }
+    Ok(())
+}
+```
+
+The bytes are the block after the checksum, decompression and unshuffling the file declares,
+with no byte swapped and no number decoded: decoding them by the reported type and byte order is
+the caller's step. Two caps in `Limits` govern the fetch and nothing else:
+`property_block_bytes` (64 MiB) bounds one block's stored and decoded sizes, and
+`property_blocks_total_bytes` (256 MiB) bounds the sum of everything one reader fetches. A block
+this crate does not read, such as one in an external file, is reported as
+`PropertyValue::Unavailable` with the reason.
+
 ## What it reads, and what has been tested
 
 Every row below is graded against the code and the test suite rather than against the
@@ -235,6 +281,8 @@ unsupported feature to leave the rest of the unit accessible.
 | `embedded`, with a child `<Data>` element in `base64` | read | CI + corpus |
 | `embedded`, with a child `<Data>` element in `hex` | read | CI |
 | `inline:<encoding>` on an `<Image>` | declined, `Malformed` — §11.5 forbids it | CI |
+| `inline:base64` and `inline:hex` on a `<Property>`, and the attachment and `embedded` forms there | reported as `Block`; the bytes are read on request | CI |
+| an external file, on a `<Property>` | reported as `Unavailable(External)`; nothing is opened | CI |
 | an external file | declined, `Malformed` — §10.2 forbids it in a monolithic unit | CI |
 
 ### Streaming granularity

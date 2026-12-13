@@ -53,11 +53,52 @@ roughly half of peak. Real integrated masters are uncompressed and unchecksummed
 streams by rows exactly as FITS does. For a compressed single-block frame streaming wins
 nothing, and the API says so before you decode.
 
+# Block-valued properties
+
+An XISF property can keep its value in a data block rather than as text, and that is where a
+vector, a matrix or PixInsight's astrometric solution lives. The header reports such a value
+as [`PropertyValue::Block`]: a [`PropertyBlock`] giving the declared dimensions and byte order,
+with the declared type on [`Property::property_type`], and no byte of the block. Reading the
+header reads none of it.
+
+The bytes are a fetch away, legal before the pixel phase and during it.
+[`Reader::read_property_block`] returns one block as [`BlockBytes`], and
+[`Reader::read_property_blocks`] replaces every `Block` value of a list the caller owns with the
+[`PropertyValue::Bytes`] it fetches:
+
+```no_run
+use astroframe::{PropertyValue, Reader};
+
+# fn main() -> astroframe::Result<()> {
+let mut reader = Reader::open("master.xisf")?;
+if reader.next_image()? {
+    let header = reader.current_header()?;
+    let mut properties: Vec<_> = header.properties().iter().cloned().collect();
+    reader.read_property_blocks(&mut properties)?;
+    for property in &properties {
+        if let PropertyValue::Bytes(bytes) = property.value() {
+            println!("{}: {} bytes", property.id(), bytes.as_slice().len());
+        }
+    }
+}
+# Ok(()) }
+```
+
+The bytes are the block as the file stores it, after the checksum, decompression and
+unshuffling it declares: no byte is swapped and no number is decoded, so turning them into
+`f64`s by the reported byte order is the caller's step. A block held in the header (`inline` or
+`embedded`) fetches from any source at any time; an attached one behind a sequential source's
+cursor is [`Error::Unsupported`], as any block behind it is. A block this crate does not read,
+such as one in an external file, is [`PropertyValue::Unavailable`] with the reason.
+
 # Hardening
 
 Malformed input produces an `Err`, never a panic, a hang, or unbounded allocation. Every
 size the header declares is a cross-check rather than an allocation size, and [`Limits`]
-bounds the geometry that is not. The crate sets `#![forbid(unsafe_code)]`.
+bounds the geometry that is not. Two of its caps govern property blocks alone:
+[`Limits::property_block_bytes`] bounds one block's stored and decoded sizes, and
+[`Limits::property_blocks_total_bytes`] bounds the sum of every fetch a reader admits, a fetch
+that then fails included. The crate sets `#![forbid(unsafe_code)]`.
 
 A reader takes its caps inside [`DecodeOptions`], whose finishers stand in for the
 [`Reader`] constructors:
