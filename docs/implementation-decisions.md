@@ -477,6 +477,22 @@ description be served from this reader's bytes instead of refused as `InvalidReq
 order, blocks held in the header and then attachments by ascending position, is a stable sort,
 so held blocks keep list order and attachments at one position keep theirs.
 
+### The corpus tier counts stored forms from the header text
+
+The *Corpus tier* criterion reproduces counts the reader does not report: how many blocks are
+inline or attached, compressed, declaring `byteOrder` or declaring a checksum. Those attributes
+are the fetch's to parse, and no accessor exposes them, so
+`corpus::every_property_block_fetches_and_the_counts_hold` reads them from each header's text
+with a small scanner of its own rather than from the reader's `Debug` output, which is not API.
+The same scan counts each frame's block-valued elements, and the test fails when the reader
+reports a different number, which is what makes "every block-valued property fetches" a claim
+about the file rather than about what the reader chose to report. A `Metadata`-scope property
+belongs to every image, so it is counted and fetched at the first image only. The counts are
+asserted against the property-blocks design's § Problem figures. Its sizes, "6.85 MB" and
+"21 MB", name no unit, so a measurement agrees when it rounds to the figure in decimal megabytes
+or in mebibytes. A failure prints a frame's path, a property's index and an error's class, and
+never an identifier, a value or an error message, which can quote the header.
+
 ## Dependency policy: one reviewed exception
 
 § Dependencies of the design assumes the runtime graph is clean of the banned numeric helpers.

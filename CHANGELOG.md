@@ -26,12 +26,12 @@ Compared: the 0.4.1 suite, unchanged in what it asserts, under the default set, 
 `read,write,fits,xisf`, and under `read,fits,xisf,checksum`, the exhaustive
 `tests/normalization.rs` included, which also runs with no feature at all.
 
-**Reported keywords move for three shapes of commentary,** listed under Changed. No sample, no
+**Reported keywords move for three shapes of commentary,** listed under Breaking. No sample, no
 geometry, no decline and no error class moves with them, except that a FITS header whose
 `COMMENT`, `HISTORY` or blank-named record held `= ` followed by text no value parser accepts
 was `Malformed` and is read. `tests/commentary.rs` holds one hand-built fixture per rule.
 
-**Reported properties move for block-valued XISF properties,** listed under Changed: a
+**Reported properties move for block-valued XISF properties,** listed under Breaking: a
 `<Property>` whose value is a data block was `PropertyValue::Unavailable` and is
 `PropertyValue::Block` or `PropertyValue::Unavailable(reason)`. That is a breaking change to
 reported metadata. The header phase reads no byte of a property block and parses none of its
@@ -64,7 +64,19 @@ the refusals, their classes and their messages unchanged. Compared: the suite be
 the change, `tests/normalization.rs` included, under `--all-features` and under
 `read,write,fits,xisf`.
 
-### Changed
+**Across the property-block work, no decoded sample moves.** It moves reported metadata only.
+The exhaustive `tests/normalization.rs` is unchanged and passes, and the corpus comparison is
+unchanged: `tests/corpus_digests.rs`, run over the corpus at 0.4.1 and at the head of each
+property-block step, wrote 5,910 lines each, and every diff against 0.4.1 is empty. The
+documented `--ignored` corpus sweep passed, its XISF-against-FITS and `fitsrs` differentials
+included.
+
+**What moves is breaking, and the 0.5.0 bump carries it,** listed under Breaking: the
+`read` gate, the three commentary rules and the report of a block-valued property, the shape of
+`PropertyValue::Unavailable` among it. None of this is released on its own: 0.5.0 is the
+release that ships the writer, and the version stays 0.4.1 until then.
+
+### Breaking
 
 - **A block-valued XISF property reports its description.** `PropertyValue::Unavailable` was a
   unit variant for every `<Property>` with a `location` and no `value`. It carries a
@@ -86,12 +98,14 @@ the change, `tests/normalization.rs` included, under `--all-features` and under
   value stays empty and the text stays in `comment`, the empty text when the element has no
   such attribute. An empty value is a `value` attribute that is absent, empty or ASCII blanks
   only. `value="''"` is the null string and stays a valued keyword.
-
 - **The reading API sits behind a `read` feature, on by default.** `Reader`, `Chunk`, `Chunks`,
   `DecodeOptions`, `EqualLengthSubblocks`, `Source`, `Sequential`, `Seekable` and `Image` exist
   under it. A build with `default-features = false, features = ["fits"]` has no `Reader` until
   it adds `"read"`: a compile error naming `Reader`, fixed by one word. `fits` and `xisf` gate
   no public item, as before, and a file in a format the build lacks is `Unsupported`.
+
+### Changed
+
 - **A `write` feature exists, on by default.** It enables `lz4_flex`'s `safe-encode` when `xisf`
   has brought that crate in, and gates no item of this version.
 - **The examples live in `examples/read/`** under the names they had, each declared in
@@ -125,6 +139,18 @@ the change, `tests/normalization.rs` included, under `--all-features` and under
   block's stored and decoded sizes, each; the second bounds the sum of every fetch a reader
   admits, each charged the larger of its two sizes when it is admitted, whether or not it then
   succeeds. Neither image cap governs a property block.
+
+### Documentation
+
+- The library design states the property-block amendments the property-blocks design records:
+  the fetches in the API diagram, the forward-only rule for property blocks, block-stored values
+  in the format support matrix, the two caps, the seventh fuzz target and its oracle term, I4
+  for property-block buffers, and the deferred entries on raw block bytes and on decoding block
+  values.
+- The README and the crate documentation describe block-valued properties, the two fetches and
+  the two caps.
+- The corpus tier fetches every property block in the corpus, reproducing the counts of the
+  property-blocks design's § Problem: `corpus::every_property_block_fetches_and_the_counts_hold`.
 
 ## [0.4.1] — 2026-11-10
 
