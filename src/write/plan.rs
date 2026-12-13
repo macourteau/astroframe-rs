@@ -1187,29 +1187,26 @@ pub(super) fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
     }
 }
 
-/// Steps 1a and 1b, each of which stops the walk: whether there is anything to write, and
-/// whether this build can write the target. `false` when the walk stops.
+/// Steps 1a and 1b: whether there is anything to write, and whether this build can write the
+/// target. Both run, as every step runs to its end, and either stops the walk after them.
+/// `false` when the walk stops.
 fn step_1(target: Format, document: &Document, findings: &mut Vec<Finding>) -> bool {
-    if document.images().is_empty() {
+    let empty = document.images().is_empty();
+    if empty {
         findings.push(Finding::refused(
             None,
             Item::Document,
             Refusal::Invalid,
             "the document holds no image; expected at least one, added with Document::push",
         ));
-        return false;
     }
     let missing = match target {
         Format::Fits => fits_missing(),
         Format::Xisf => xisf_missing(),
     };
-    match missing {
-        Some(refusal) => {
-            findings.push(refusal);
-            false
-        }
-        None => true,
-    }
+    let unbuilt = missing.is_some();
+    findings.extend(missing);
+    !empty && !unbuilt
 }
 
 /// Step 1b for a FITS target: `None`, since this build writes FITS.

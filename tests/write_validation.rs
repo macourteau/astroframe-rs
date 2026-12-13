@@ -55,17 +55,27 @@ fn refused(cause: Cause, subject: String) -> (Effect, Option<Cause>, String) {
 
 // ------------------------------------------------------------------ step 1a
 
-/// Step 1a: no image refuses the plan, `Invalid`, on the document; the walk stops there, so a
-/// setting no target admits raises nothing more.
+/// Whether this build writes `format`: step 1b refuses every other target.
+fn built(format: Format) -> bool {
+    if format == Format::Fits {
+        cfg!(feature = "fits")
+    } else {
+        cfg!(feature = "xisf")
+    }
+}
+
+/// Step 1a: no image refuses the plan, `Invalid`, on the document. Step 1 stops the walk once
+/// both of its checks have run, so a setting no target admits raises nothing more.
 #[test]
 fn step_1a_a_document_without_an_image_is_refused() {
     for format in [Format::Fits, Format::Xisf] {
         let plain = WriteOptions::new(format);
+        let mut want = vec![refused(Cause::Invalid, format!("{:?}", Subject::Document))];
+        if !built(format) {
+            want.push(refused(Cause::Build, setting("format")));
+        }
         let plan = plain.plan(&Document::new());
-        assert_eq!(
-            shape(&plan),
-            [refused(Cause::Invalid, format!("{:?}", Subject::Document))]
-        );
+        assert_eq!(shape(&plan), want);
         assert_eq!(plan.report().findings()[0].image(), None);
         assert!(plan.report().images().is_empty());
         assert_eq!(class(plan), "InvalidRequest");
@@ -76,7 +86,7 @@ fn step_1a_a_document_without_an_image_is_refused() {
             .with_block_alignment(8)
             .with_compression(astroframe::Compression::new(astroframe::Codec::Zstd));
         let plan = misplaced.plan(&Document::new());
-        assert_eq!(plan.report().findings().len(), 1, "{}", plan.report());
+        assert_eq!(shape(&plan), want, "{}", plan.report());
     }
 }
 
@@ -148,7 +158,8 @@ fn step_1b_uses_the_readers_wording() {
     assert_eq!(read.decline_class(), write.decline_class());
 }
 
-/// Two faults: no image and no format. Step 1a is first, so the class is `InvalidRequest`.
+/// Two faults: no image and no format. Step 1 runs both of its checks, then stops the walk;
+/// step 1a is first, so the class is `InvalidRequest` and not the `Unsupported` of 1b.
 #[cfg(not(all(feature = "fits", feature = "xisf")))]
 #[test]
 fn step_1a_comes_before_step_1b() {
@@ -157,10 +168,15 @@ fn step_1a_comes_before_step_1b() {
     } else {
         Format::Fits
     };
-    let plan = WriteOptions::new(missing).plan(&Document::new());
+    let plan = WriteOptions::new(missing)
+        .with_fits_checksum(true)
+        .plan(&Document::new());
     assert_eq!(
         shape(&plan),
-        [refused(Cause::Invalid, format!("{:?}", Subject::Document))]
+        [
+            refused(Cause::Invalid, format!("{:?}", Subject::Document)),
+            refused(Cause::Build, setting("format")),
+        ]
     );
     assert_eq!(class(plan), "InvalidRequest");
 }
