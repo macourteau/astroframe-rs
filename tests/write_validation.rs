@@ -266,6 +266,133 @@ mod fits_target {
         assert!(plan.require_lossless().is_ok());
     }
 
+    /// Steps 4a to 6c on a FITS target, in station order: the once-per-document notes (the
+    /// layout's, then `fits_checksum`'s), the document keywords, the document properties, then
+    /// per image 5.1, 5.2, 5.3, its keywords and its properties, and step 6c's notes last. Under
+    /// `PrimaryImage` the document keywords are laid out in the first image's header, and their
+    /// findings stay at step 4a.
+    #[test]
+    fn steps_4_to_6_come_in_station_order() {
+        use astroframe::{ColorSpace, Keyword, Limits, Property, PropertyType, SampleRange};
+        let property = || Property::new("Own:Note", PropertyType::String, "x");
+        let not_a_value = || Keyword::literal("FOO", "1.0e-5");
+        let mut first = ImageSpec::new(4, 3, 1, SampleFormat::U16)
+            .expect("sizes")
+            .with_fits_scaling(2.0, 0.0)
+            .expect("a pair");
+        first.bounds = SampleRange::new(0.0, 1.0);
+        first.color_space = Some(ColorSpace::Rgb);
+        first.keywords_mut().push(not_a_value());
+        first.properties_mut().push(property());
+        let mut second = image();
+        second.keywords_mut().push(not_a_value());
+        second.properties_mut().push(property());
+        let mut document = Document::from(first);
+        document.push(second);
+        document.keywords_mut().push(not_a_value());
+        document.properties_mut().push(property());
+        let mut limits = Limits::default();
+        limits.images_per_source = 1;
+        let plan = fits()
+            .with_fits_layout(FitsLayout::PrimaryImage)
+            .with_fits_checksum(true)
+            .with_limits(limits)
+            .plan(&document);
+        let order: Vec<_> = plan
+            .report()
+            .findings()
+            .iter()
+            .map(|f| {
+                (
+                    f.image(),
+                    f.effect(),
+                    f.cause(),
+                    format!("{:?}", f.subject()),
+                )
+            })
+            .collect();
+        let keyword = |image| {
+            let subject = format!("{:?}", Subject::Keyword(&not_a_value()));
+            (image, Effect::NotWritten, Some(Cause::Conformance), subject)
+        };
+        let lost = |image, subject: String| {
+            (
+                image,
+                Effect::NotWritten,
+                Some(Cause::TargetFormat),
+                subject,
+            )
+        };
+        let property = |image| lost(image, format!("{:?}", Subject::Property(&property())));
+        let attribute = |name| lost(Some(0), format!("{:?}", Subject::Attribute(name)));
+        assert_eq!(
+            order,
+            [
+                (
+                    None,
+                    Effect::Note,
+                    Some(Cause::TargetFormat),
+                    format!("{:?}", Subject::Document)
+                ),
+                (
+                    None,
+                    Effect::Note,
+                    Some(Cause::WriterOwned),
+                    setting("fits_checksum")
+                ),
+                keyword(None),
+                property(None),
+                (
+                    Some(0),
+                    Effect::Refused,
+                    Some(Cause::Invalid),
+                    format!("{:?}", Subject::Samples)
+                ),
+                attribute("bounds"),
+                attribute("color_space"),
+                keyword(Some(0)),
+                property(Some(0)),
+                keyword(Some(1)),
+                property(Some(1)),
+                (
+                    None,
+                    Effect::Note,
+                    Some(Cause::ReaderLimits),
+                    format!("{:?}", Subject::Document)
+                ),
+            ],
+            "{}",
+            plan.report()
+        );
+        // No finding of steps 4 to 6 refuses: without the caller's contradiction, nothing does.
+        document.images_mut()[0] = ImageSpec::new(4, 3, 1, SampleFormat::U16).expect("sizes");
+        assert!(!fits().with_fits_checksum(true).plan(&document).is_refused());
+    }
+
+    /// Step 6a: a FITS size that does not compute in 64 bits refuses the plan, `TargetFormat`,
+    /// on the document, with the class `Unsupported`.
+    #[test]
+    fn step_6a_refuses_a_size_past_64_bits() {
+        // 2^64 - 1 one-byte samples: station 1 admits it, and its padding does not compute.
+        let huge = ImageSpec::new(u32::MAX, 6_700_417, 641, SampleFormat::U8).expect("sizes");
+        let plan = fits().plan(&Document::from(huge));
+        let refusals: Vec<_> = shape(&plan)
+            .into_iter()
+            .filter(|(effect, _, _)| *effect == Effect::Refused)
+            .collect();
+        assert_eq!(
+            refusals,
+            [refused(
+                Cause::TargetFormat,
+                format!("{:?}", Subject::Document)
+            )]
+        );
+        assert_eq!(class(plan), "Unsupported");
+        // 2^63 - 2^31 bytes: the data unit, padded, the header and the total compute.
+        let half = ImageSpec::new(u32::MAX, 1 << 31, 1, SampleFormat::U8).expect("sizes");
+        assert!(!fits().plan(&Document::from(half)).is_refused());
+    }
+
     /// `Setting("conformance")` is never a subject: the setting is read for both targets.
     #[test]
     fn no_finding_is_about_the_conformance_setting() {
@@ -846,6 +973,36 @@ mod left_out_primary {
         for target in targets() {
             assert!(notes(&WriteOptions::new(target).plan(&one_image())).is_empty());
         }
+    }
+
+    /// On a FITS target the left-out note opens step 4a, ahead of the layout's note and the
+    /// `fits_checksum` note.
+    #[test]
+    fn step_4a_on_fits_opens_with_the_left_out_note() {
+        let headers = array_primary_over(1);
+        let mut document = Document::new();
+        for header in &headers {
+            document.push_header(header).expect("one source");
+        }
+        let plan = WriteOptions::new(Format::Fits)
+            .with_fits_checksum(true)
+            .plan(&document);
+        let opening: Vec<_> = shape(&plan).into_iter().take(3).collect();
+        let document = format!("{:?}", Subject::Document);
+        assert_eq!(
+            opening,
+            [
+                (Effect::Note, Some(Cause::WriterOwned), document.clone()),
+                (Effect::Note, Some(Cause::TargetFormat), document),
+                (
+                    Effect::Note,
+                    Some(Cause::WriterOwned),
+                    setting("fits_checksum")
+                ),
+            ],
+            "{}",
+            plan.report()
+        );
     }
 
     /// The note comes after the settings steps and before the first image's samples.

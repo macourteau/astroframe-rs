@@ -1,0 +1,1718 @@
+//! The FITS half of the write plan, decision by decision: the HDU layout of each `FitsLayout`,
+//! the keywords the writer owns, `INHERIT`, the rule tiers every other keyword passes through,
+//! the attributes and properties FITS has no home for, and the sizes and reader limits of
+//! steps 6a and 6c. Each test is about one decision and names it; the rules `Conformance`
+//! moves are graded under both values here too, and their wording in `tests/conformance_write.rs`.
+//!
+//! Every input is built through the public constructors, or, where the decision is about what
+//! a reader reported, read from a file built byte by byte below. A plan reads no sample, so
+//! none of these writes a file: what is graded is what the plan decides, which is what the
+//! writer will carry out.
+
+#![cfg(all(feature = "write", feature = "fits"))]
+
+mod common;
+
+use Conformance::{Lenient, Strict};
+use astroframe::{
+    Cause, Cfa, ColorSpace, Conformance, DisplayFunction, Document, Effect, Finding, FitsLayout,
+    FitsStringPadding, Format, ImageSpec, ImageType, Keyword, Limits, Orientation, PixelStorage,
+    Property, PropertyType, Resolution, ResolutionUnit, SampleFormat, SampleRange, Scaling,
+    Subject, WriteOptions, WritePlan,
+};
+
+const BOTH: [Conformance; 2] = [Strict, Lenient];
+
+/// What the rows name of a finding.
+type Shape = (Effect, Option<Cause>);
+
+const NOTE_WO: Shape = (Effect::Note, Some(Cause::WriterOwned));
+const NOTE_TF: Shape = (Effect::Note, Some(Cause::TargetFormat));
+const ALTERED_WO: Shape = (Effect::Altered, Some(Cause::WriterOwned));
+const LOST_WO: Shape = (Effect::NotWritten, Some(Cause::WriterOwned));
+const LOST_TF: Shape = (Effect::NotWritten, Some(Cause::TargetFormat));
+const LOST_CONF: Shape = (Effect::NotWritten, Some(Cause::Conformance));
+const NONCONF: Shape = (Effect::NonConforming, Some(Cause::Conformance));
+const ALTERED_TF: Shape = (Effect::Altered, Some(Cause::TargetFormat));
+
+fn fits(conformance: Conformance) -> WriteOptions {
+    WriteOptions::new(Format::Fits).with_conformance(conformance)
+}
+
+/// A one-channel `UInt16` image: stored as `BITPIX = 16` under Table 11's `BZERO = 32768`.
+fn u16_image() -> ImageSpec {
+    ImageSpec::new(4, 3, 1, SampleFormat::U16).expect("sizes")
+}
+
+fn image(format: SampleFormat, channels: u32) -> ImageSpec {
+    ImageSpec::new(4, 3, channels, format).expect("sizes")
+}
+
+fn with(mut spec: ImageSpec, keywords: &[Keyword]) -> ImageSpec {
+    spec.keywords_mut().extend_from_slice(keywords);
+    spec
+}
+
+/// The plan, after checking what every plan keeps: at most one difference finding per item,
+/// and at most one `NonConforming` finding, directly after the difference finding when there is
+/// one; none under `Strict`.
+fn plan(options: &WriteOptions, document: &Document) -> WritePlan {
+    let plan = options.plan(document);
+    let findings = plan.report().findings();
+    for (at, finding) in findings.iter().enumerate() {
+        if finding.position().is_none() {
+            continue;
+        }
+        let same = |other: &Finding| {
+            other.image() == finding.image()
+                && other.position() == finding.position()
+                && format!("{:?}", other.subject()) == format!("{:?}", finding.subject())
+        };
+        let count = findings.iter().filter(|f| same(f)).count();
+        let next = findings.get(at + 1).filter(|f| same(f));
+        let alone_or_last = count == 1 || (count == 2 && next.is_none());
+        if finding.effect() == Effect::NonConforming {
+            assert!(
+                count == 1 || (at > 0 && same(&findings[at - 1]) && count == 2),
+                "a NonConforming finding follows its item's difference finding: {}",
+                plan.report()
+            );
+        } else {
+            assert!(
+                alone_or_last || next.is_some_and(|f| f.effect() == Effect::NonConforming),
+                "one difference finding per item: {}",
+                plan.report()
+            );
+        }
+    }
+    if plan.report().is_conforming() {
+        assert!(findings.iter().all(|f| f.effect() != Effect::NonConforming));
+    }
+    plan
+}
+
+/// The findings on the keyword at `position` of the list `image` selects.
+fn on(plan: &WritePlan, image: Option<usize>, position: usize) -> Vec<Shape> {
+    plan.report()
+        .findings()
+        .iter()
+        .filter(|f| {
+            matches!(f.subject(), Subject::Keyword(_))
+                && f.image() == image
+                && f.position() == Some(position)
+        })
+        .map(|f| (f.effect(), f.cause()))
+        .collect()
+}
+
+/// The findings on the keyword at `position` of a one-image document's image list.
+fn judged(conformance: Conformance, keywords: &[Keyword], position: usize) -> Vec<Shape> {
+    let document = Document::from(with(u16_image(), keywords));
+    on(&plan(&fits(conformance), &document), Some(0), position)
+}
+
+fn alone(conformance: Conformance, keyword: Keyword) -> Vec<Shape> {
+    judged(conformance, &[keyword], 0)
+}
+
+fn lit(name: &str, text: &str) -> Keyword {
+    Keyword::literal(name, text)
+}
+
+fn string(name: &str, value: &str) -> Keyword {
+    Keyword::string(name, value)
+}
+
+fn commentary(name: &str, text: &str) -> Keyword {
+    Keyword::commentary(name, text)
+}
+
+/// The document-level findings, in order, as `(effect, cause, subject)`.
+fn document_findings(plan: &WritePlan) -> Vec<(Effect, Option<Cause>, String)> {
+    plan.report()
+        .findings()
+        .iter()
+        .filter(|f| f.image().is_none() && f.position().is_none())
+        .map(|f| (f.effect(), f.cause(), format!("{:?}", f.subject())))
+        .collect()
+}
+
+fn subject(subject: Subject<'_>) -> String {
+    format!("{subject:?}")
+}
+
+fn two(first: ImageSpec, second: ImageSpec) -> Document {
+    let mut document = Document::from(first);
+    document.push(second);
+    document
+}
+
+/// `limits.fits_header_cards` set to `cards`: whether the plan notes a header past it. The
+/// smallest `cards` with no note is the largest header's record count, `END` included.
+fn records(options: &WriteOptions, document: &Document) -> u32 {
+    (1..=10_000)
+        .find(|&cards| {
+            let mut limits = Limits::default();
+            limits.fits_header_cards = cards;
+            let plan = options.clone().with_limits(limits).plan(document);
+            !plan.report().findings().iter().any(|f| {
+                f.cause() == Some(Cause::ReaderLimits) && f.detail().contains("fits_header_cards")
+            })
+        })
+        .expect("a header of under 10 000 records")
+}
+
+// ------------------------------------------------------------------ HDU layout
+
+/// Under `Derived` with no document keywords the first image is the primary HDU and every
+/// later image an `IMAGE` extension: `XTENSION` agrees with no card in the primary and is the
+/// card in an extension.
+#[test]
+fn derived_without_document_keywords_puts_the_first_image_in_the_primary() {
+    let xtension = [string("XTENSION", "IMAGE")];
+    let document = two(with(u16_image(), &xtension), with(u16_image(), &xtension));
+    let plan = plan(&fits(Strict), &document);
+    assert_eq!(on(&plan, Some(0), 0), [NOTE_WO], "{}", plan.report());
+    assert_eq!(on(&plan, Some(1), 0), [], "{}", plan.report());
+    // `SIMPLE` is the converse.
+    let simple = [lit("SIMPLE", "T")];
+    let plan = self::plan(
+        &fits(Strict),
+        &two(with(u16_image(), &simple), with(u16_image(), &simple)),
+    );
+    assert_eq!(on(&plan, Some(0), 0), []);
+    assert_eq!(on(&plan, Some(1), 0), [NOTE_WO]);
+}
+
+/// Under `Derived` with document keywords, the primary has no data and holds them: a document
+/// `NAXIS = 0` agrees with it, and every image is an extension.
+#[test]
+fn derived_with_document_keywords_writes_a_data_less_primary() {
+    let mut document = Document::from(with(u16_image(), &[string("XTENSION", "IMAGE")]));
+    document
+        .keywords_mut()
+        .extend([lit("NAXIS", "0"), lit("SIMPLE", "T")]);
+    let plan = plan(&fits(Strict), &document);
+    assert_eq!(on(&plan, None, 0), []);
+    assert_eq!(on(&plan, None, 1), []);
+    assert_eq!(on(&plan, Some(0), 0), [], "{}", plan.report());
+    // No layout note: the primary the document keywords need is one the document states.
+    assert_eq!(document_findings(&plan), []);
+}
+
+/// Under `PrimaryImage` the first image is the primary, always, and later images extensions.
+#[test]
+fn primary_image_puts_the_first_image_in_the_primary_always() {
+    let xtension = [string("XTENSION", "IMAGE")];
+    let mut document = two(with(u16_image(), &xtension), with(u16_image(), &xtension));
+    document.keywords_mut().push(string("OBSERVER", "A"));
+    let options = fits(Strict).with_fits_layout(FitsLayout::PrimaryImage);
+    let plan = plan(&options, &document);
+    assert_eq!(on(&plan, Some(0), 0), [NOTE_WO]);
+    assert_eq!(on(&plan, Some(1), 0), []);
+    // The note of the reading XISF gives document keywords, once.
+    assert_eq!(
+        document_findings(&plan),
+        [(
+            Effect::Note,
+            Some(Cause::TargetFormat),
+            subject(Subject::Document)
+        )]
+    );
+    assert!(plan.is_lossless());
+}
+
+/// Under `Extensions` the primary has no data even for one image and no document keywords,
+/// and the plan notes the HDU the document does not state.
+#[test]
+fn extensions_writes_a_data_less_primary_always() {
+    let document = Document::from(with(u16_image(), &[string("XTENSION", "IMAGE")]));
+    let options = fits(Strict).with_fits_layout(FitsLayout::Extensions);
+    let plan = plan(&options, &document);
+    assert_eq!(on(&plan, Some(0), 0), []);
+    assert_eq!(
+        document_findings(&plan),
+        [(
+            Effect::Note,
+            Some(Cause::WriterOwned),
+            subject(Subject::Document)
+        )]
+    );
+    assert!(plan.is_lossless());
+    // With document keywords the primary is theirs and no note is needed.
+    let mut stated = document.clone();
+    stated.keywords_mut().push(string("OBSERVER", "A"));
+    assert_eq!(document_findings(&self::plan(&options, &stated)), []);
+}
+
+/// A file of several images whose first image is the primary is noted once: the reader
+/// reports the primary's cards again behind every extension.
+#[test]
+fn the_first_image_in_the_primary_of_several_is_noted() {
+    let note = (
+        Effect::Note,
+        Some(Cause::TargetFormat),
+        subject(Subject::Document),
+    );
+    for layout in [FitsLayout::Derived, FitsLayout::PrimaryImage] {
+        let options = fits(Strict).with_fits_layout(layout);
+        let document = two(u16_image(), u16_image());
+        assert_eq!(
+            document_findings(&plan(&options, &document)),
+            std::slice::from_ref(&note)
+        );
+        // One image: one HDU, nothing to note, and the default layout adds no HDU.
+        assert_eq!(
+            document_findings(&plan(&options, &Document::from(u16_image()))),
+            []
+        );
+    }
+    assert_eq!(
+        records(&fits(Strict), &Document::from(u16_image())),
+        // SIMPLE, BITPIX, NAXIS, NAXIS1, NAXIS2, BSCALE, BZERO, END.
+        8
+    );
+}
+
+/// No layout loses anything: every layout note is a `Note`, under every layout and either
+/// value, with and without document keywords.
+#[test]
+fn no_layout_loses_anything() {
+    for layout in [
+        FitsLayout::Derived,
+        FitsLayout::PrimaryImage,
+        FitsLayout::Extensions,
+    ] {
+        for keywords in [false, true] {
+            let mut document = two(u16_image(), image(SampleFormat::F32, 3));
+            if keywords {
+                document.keywords_mut().push(string("OBSERVER", "A"));
+            }
+            for conformance in BOTH {
+                let options = fits(conformance).with_fits_layout(layout);
+                let plan = plan(&options, &document);
+                assert!(plan.is_lossless(), "{layout:?}: {}", plan.report());
+            }
+        }
+    }
+}
+
+/// `EXTEND = T` is the primary's whenever the file has more than one HDU; in a one-HDU file a
+/// caller's `EXTEND` of either logical value is the card, as given.
+#[test]
+fn extend_is_t_with_several_hdus_and_the_callers_with_one() {
+    for value in ["T", "F"] {
+        assert_eq!(alone(Strict, lit("EXTEND", value)), [], "{value}");
+    }
+    let one = Document::from(u16_image());
+    let stated = Document::from(with(u16_image(), &[lit("EXTEND", "F")]));
+    assert_eq!(
+        records(&fits(Strict), &stated),
+        records(&fits(Strict), &one) + 1
+    );
+    let extend_f = with(u16_image(), &[lit("EXTEND", "F")]);
+    let plan = plan(&fits(Strict), &two(extend_f.clone(), u16_image()));
+    assert_eq!(on(&plan, Some(0), 0), [ALTERED_WO]);
+    // Behind a data-less primary the image is an extension, where `EXTEND` may not appear.
+    let extensions = fits(Strict).with_fits_layout(FitsLayout::Extensions);
+    let plan = self::plan(&extensions, &Document::from(extend_f));
+    assert_eq!(on(&plan, Some(0), 0), [LOST_WO]);
+    // The writer's own `EXTEND = T` is one record more in a primary of several HDUs. The
+    // primary here outgrows the extension's ten records, so its count is the one measured.
+    let filler: Vec<_> = (0..5).map(|i| lit(&format!("K{i}"), "1")).collect();
+    let alone = Document::from(with(u16_image(), &filler));
+    let first = two(with(u16_image(), &filler), u16_image());
+    assert_eq!(
+        records(&fits(Strict), &first),
+        records(&fits(Strict), &alone) + 1
+    );
+}
+
+/// A data-less primary writes the caller's `BITPIX` when it is a value of Table 8, and `8`
+/// otherwise, so a copy outside the table is `Altered`.
+#[test]
+fn a_data_less_primary_takes_bitpix_from_table_8() {
+    for (value, want) in [
+        ("16", vec![]),
+        ("-64", vec![]),
+        ("8", vec![]),
+        ("7", vec![ALTERED_WO]),
+        ("'16'", vec![ALTERED_WO]),
+    ] {
+        let mut document = Document::from(u16_image());
+        let keyword = if value.starts_with('\'') {
+            string("BITPIX", "16")
+        } else {
+            lit("BITPIX", value)
+        };
+        document.keywords_mut().push(keyword);
+        assert_eq!(
+            on(&plan(&fits(Strict), &document), None, 0),
+            want,
+            "{value}"
+        );
+    }
+}
+
+/// Under `PrimaryImage` a document keyword under an owned name is not written: it states a
+/// fact about a data-less primary the output does not have. `Note` where it agreed with one,
+/// `NotWritten` where it did not, both `WriterOwned`.
+#[test]
+fn primary_image_drops_owned_document_keywords() {
+    let mut document = Document::from(u16_image());
+    document.keywords_mut().extend([
+        lit("SIMPLE", "T"),
+        lit("BITPIX", "-32"),
+        lit("NAXIS", "0"),
+        lit("NAXIS", "2"),
+        lit("BZERO", "32768"),
+        lit("CHECKSUM", "'x'"),
+        lit("END", ""),
+    ]);
+    let options = fits(Strict).with_fits_layout(FitsLayout::PrimaryImage);
+    let plan = plan(&options, &document);
+    let got: Vec<_> = (0..7).map(|at| on(&plan, None, at)).collect();
+    assert_eq!(
+        got,
+        [
+            vec![NOTE_WO],
+            vec![NOTE_WO],
+            vec![NOTE_WO],
+            vec![LOST_WO],
+            vec![LOST_WO],
+            vec![NOTE_WO],
+            vec![LOST_WO],
+        ],
+        "{}",
+        plan.report()
+    );
+}
+
+/// Under `PrimaryImage` a document keyword's layout follows the first image's keywords: an
+/// orphan `CONTINUE` among the document keywords continues the image's last string, so it is
+/// not written, and its finding is at step 4a, ahead of the image's.
+#[test]
+fn primary_image_lays_document_keywords_after_the_first_images() {
+    let mut document = Document::from(with(u16_image(), &[string("FILTER", "R&")]));
+    document.keywords_mut().push(commentary("CONTINUE", "'G'"));
+    let options = fits(Lenient).with_fits_layout(FitsLayout::PrimaryImage);
+    let plan = plan(&options, &document);
+    assert_eq!(on(&plan, None, 0), [LOST_TF]);
+    let first = plan
+        .report()
+        .findings()
+        .iter()
+        .position(|f| f.position().is_some())
+        .expect("a keyword finding");
+    assert_eq!(plan.report().findings()[first].image(), None);
+    // Under `Derived` the document keywords are another header's: an orphan, as stated.
+    let plan = self::plan(&fits(Lenient), &document);
+    assert_eq!(on(&plan, None, 0), [NONCONF]);
+}
+
+// ------------------------------------------------------------------ owned keywords
+
+/// Each owned keyword's copy against the fact it states, on the first image's primary: a
+/// `UInt16` image of 4 x 3 x 1, `BITPIX = 16`, Table 11's pair (1, 32768). The first agreeing
+/// copy is the card and has no finding; the value is read with the reader's lexers.
+#[test]
+fn an_owned_copy_is_compared_as_a_fact() {
+    for (keyword, want) in [
+        (lit("SIMPLE", "T"), vec![]),
+        (lit("SIMPLE", "F"), vec![ALTERED_WO]),
+        (string("SIMPLE", "T"), vec![ALTERED_WO]),
+        (lit("BITPIX", "16"), vec![]),
+        // A quoted `BITPIX` is a string, and agrees with nothing.
+        (string("BITPIX", "16"), vec![ALTERED_WO]),
+        (lit("BITPIX", "8"), vec![ALTERED_WO]),
+        (lit("NAXIS", "2"), vec![]),
+        (lit("NAXIS1", "4"), vec![]),
+        (lit("NAXIS2", "3"), vec![]),
+        (lit("NAXIS1", "5"), vec![ALTERED_WO]),
+        (lit("BZERO", "32768"), vec![]),
+        (lit("BZERO", "32768."), vec![]),
+        (lit("BZERO", "3.2768E4"), vec![]),
+        (lit("BZERO", "0032768"), vec![]),
+        (lit("BZERO", "0"), vec![ALTERED_WO]),
+        (lit("BSCALE", "1"), vec![]),
+        (lit("BSCALE", "1.0"), vec![]),
+        // Facts of an extension, in a primary: they agree and may not appear.
+        (string("XTENSION", "IMAGE"), vec![NOTE_WO]),
+        (lit("PCOUNT", "0"), vec![NOTE_WO]),
+        (lit("GCOUNT", "1"), vec![NOTE_WO]),
+        (lit("PCOUNT", "1"), vec![LOST_WO]),
+        // `NAXISn` past `NAXIS`: the fact is 1, and the keyword may not appear.
+        (lit("NAXIS3", "1"), vec![NOTE_WO]),
+        (lit("NAXIS3", "3"), vec![LOST_WO]),
+        // `INHERIT = F` beside no card states what an absent card means.
+        (lit("INHERIT", "F"), vec![NOTE_WO]),
+    ] {
+        for conformance in BOTH {
+            assert_eq!(alone(conformance, keyword.clone()), want, "{keyword:?}");
+        }
+    }
+}
+
+/// A name is owned by exact match only: `NAXIS01` and `NAXIS0` are no `NAXISn`, and fall under
+/// the never-written rules.
+#[test]
+fn an_owned_name_matches_exactly() {
+    for name in ["NAXIS01", "NAXIS0"] {
+        assert_eq!(alone(Strict, lit(name, "1")), [LOST_CONF], "{name}");
+        assert_eq!(alone(Lenient, lit(name, "1")), [NONCONF], "{name}");
+    }
+    // `naxis1` is a HIERARCH name, not an owned one.
+    assert_eq!(alone(Strict, lit("naxis1", "1")), [NOTE_TF]);
+}
+
+/// The card is decided per name and the finding per copy: the first agreeing copy is the card
+/// wherever it stands, a later agreeing copy is a `Note`, and a disagreeing one `Altered`
+/// beside a card. Position never makes a copy disagree.
+#[test]
+fn the_card_is_the_first_agreeing_copy_wherever_it_stands() {
+    let keywords = [
+        lit("BZERO", "0"),
+        string("OBJECT", "M31"),
+        lit("BZERO", "32768"),
+        lit("BZERO", "3.2768E4"),
+        lit("NAXIS", "3"),
+        lit("NAXIS", "2"),
+    ];
+    let got: Vec<_> = (0..keywords.len())
+        .map(|at| judged(Strict, &keywords, at))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            vec![ALTERED_WO],
+            vec![],
+            vec![],
+            vec![NOTE_WO],
+            vec![ALTERED_WO],
+            vec![],
+        ]
+    );
+}
+
+/// A source stored as `NAXIS = 3`, `NAXIS3 = 1` is written as `NAXIS = 2`: the `NAXIS` copy is
+/// `Altered` and the `NAXIS3` copy agrees and is not written. Structure is never derived from
+/// keyword text, and a one-channel image has no degenerate third axis.
+#[test]
+fn a_degenerate_third_axis_is_not_written() {
+    let keywords = [lit("NAXIS", "3"), lit("NAXIS3", "1")];
+    assert_eq!(judged(Strict, &keywords, 0), [ALTERED_WO]);
+    assert_eq!(judged(Strict, &keywords, 1), [NOTE_WO]);
+    let document = Document::from(with(u16_image(), &keywords));
+    assert_eq!(
+        records(&fits(Strict), &document),
+        records(&fits(Strict), &Document::from(u16_image()))
+    );
+    let mut stale = with(image(SampleFormat::U16, 3), &[lit("NAXIS3", "4")]);
+    let plan = plan(&fits(Strict), &Document::from(stale.clone()));
+    assert_eq!(on(&plan, Some(0), 0), [ALTERED_WO]);
+    assert!(plan.require_lossless().is_err());
+    stale.keywords_mut()[0] = lit("NAXIS3", "3");
+    assert!(plan_lossless(&Document::from(stale)));
+}
+
+fn plan_lossless(document: &Document) -> bool {
+    plan(&fits(Strict), document).is_lossless()
+}
+
+/// A first agreeing copy spelled other than as the fixed-format value the card takes is the
+/// card in the writer's spelling: `Note`, `WriterOwned`.
+#[test]
+fn an_agreeing_copy_spelled_otherwise_is_respelled() {
+    for keyword in [
+        // Over 20 characters under a mandatory keyword.
+        lit("NAXIS1", "0000000000000000000004"),
+        // Not a section 4.2 value as spelled: blanks, a lower-case exponent.
+        lit("BITPIX", " 16"),
+        lit("BZERO", "3.2768e4"),
+    ] {
+        assert_eq!(alone(Strict, keyword.clone()), [NOTE_WO], "{keyword:?}");
+    }
+    // An agreeing structural copy keeps its comment, and is neither rejected nor respelled.
+    assert_eq!(
+        alone(Strict, lit("NAXIS1", "4").with_comment("[px] width")),
+        []
+    );
+}
+
+/// The comment of the card a copy becomes is caller text, judged by the comment tiers: a
+/// mandatory card's comment longer than fixed format leaves room for is not written, and one
+/// outside 0x20 to 0x7E is the conformance rule's.
+#[test]
+fn an_owned_cards_comment_is_judged_like_any_comment() {
+    // `NAXIS1 = ` fixed format ends at byte 30: 47 characters after ` / `, 49 after `/`.
+    for (length, want) in [(47, vec![]), (49, vec![]), (50, vec![LOST_TF])] {
+        let comment = "c".repeat(length);
+        for conformance in BOTH {
+            let keyword = lit("NAXIS1", "4").with_comment(&comment);
+            assert_eq!(alone(conformance, keyword), want, "{length}");
+        }
+    }
+    let accented = lit("BITPIX", "16").with_comment("é");
+    assert_eq!(alone(Strict, accented.clone()), [LOST_CONF]);
+    assert_eq!(alone(Lenient, accented), [NONCONF]);
+}
+
+/// A source's `CHECKSUM` and `DATASUM` are never copied: `Note`, `WriterOwned`, under either
+/// value of `fits_checksum` and of the conformance setting, and not a loss.
+#[test]
+fn a_sources_checksum_cards_are_notes() {
+    for checksum in [false, true] {
+        for conformance in BOTH {
+            let options = fits(conformance).with_fits_checksum(checksum);
+            let keywords = [
+                string("CHECKSUM", "0123456789ABCDEF"),
+                string("DATASUM", "1"),
+            ];
+            let document = Document::from(with(u16_image(), &keywords));
+            let plan = plan(&options, &document);
+            assert_eq!(on(&plan, Some(0), 0), [NOTE_WO]);
+            assert_eq!(on(&plan, Some(0), 1), [NOTE_WO]);
+            assert!(plan.is_lossless());
+        }
+    }
+}
+
+/// `END` ends the header, and a valued `CONTINUE` would append to the string before it:
+/// neither is written, `NotWritten`, `WriterOwned`, under both values.
+#[test]
+fn end_and_a_valued_continue_are_never_written() {
+    for keyword in [
+        lit("END", ""),
+        string("END", "x"),
+        string("CONTINUE", "x"),
+        lit("CONTINUE", "1"),
+    ] {
+        for conformance in BOTH {
+            assert_eq!(
+                alone(conformance, keyword.clone()),
+                [LOST_WO],
+                "{keyword:?}"
+            );
+        }
+    }
+}
+
+/// The cards the writer originates carry no finding, and `BSCALE = 1` and `BZERO = 0` beside
+/// a scaling of (1, 0) are the caller's cards when stated and absent when not.
+#[test]
+fn originated_cards_carry_no_finding() {
+    let u8_image = image(SampleFormat::U8, 1);
+    assert!(
+        plan(&fits(Strict), &Document::from(u8_image.clone()))
+            .report()
+            .findings()
+            .is_empty()
+    );
+    let stated = with(u8_image.clone(), &[lit("BSCALE", "1"), lit("BZERO", "0")]);
+    let plan = plan(&fits(Strict), &Document::from(stated.clone()));
+    assert!(plan.report().findings().is_empty(), "{}", plan.report());
+    assert_eq!(
+        records(&fits(Strict), &Document::from(stated)),
+        records(&fits(Strict), &Document::from(u8_image)) + 2
+    );
+}
+
+/// Keyword copies of `BITPIX`, `BSCALE` and `BZERO` left in a list after a change of sample
+/// format are judged as any copy is: the format's own facts decide.
+#[test]
+fn copies_left_after_a_change_of_format_are_judged() {
+    let spec = with(
+        u16_image(),
+        &[
+            lit("BITPIX", "16"),
+            lit("BSCALE", "1"),
+            lit("BZERO", "32768"),
+        ],
+    )
+    .with_sample_format(SampleFormat::F32)
+    .expect("sizes");
+    let plan = plan(&fits(Strict), &Document::from(spec));
+    assert_eq!(on(&plan, Some(0), 0), [ALTERED_WO]);
+    // (1, 0): the `BSCALE` copy agrees with no card, and the `BZERO` copy has none to stand by.
+    assert_eq!(on(&plan, Some(0), 1), []);
+    assert_eq!(on(&plan, Some(0), 2), [LOST_WO]);
+}
+
+/// The signed-byte row of Table 11 is the caller's to state, and scaling beside float samples
+/// is written as stated: neither is a finding, and both pairs are the ones `scaling()` reports.
+#[test]
+fn a_stated_pair_is_written_as_stated() {
+    let signed = image(SampleFormat::U8, 1)
+        .with_fits_scaling(1.0, -128.0)
+        .expect("a pair");
+    let float = image(SampleFormat::F32, 1)
+        .with_fits_scaling(2.0, 1.0)
+        .expect("a pair");
+    for (spec, pair) in [(signed, (1.0, -128.0)), (float, (2.0, 1.0))] {
+        let plan = plan(&fits(Strict), &Document::from(spec));
+        assert!(plan.report().findings().is_empty(), "{}", plan.report());
+        let report = &plan.report().images()[0];
+        assert_eq!(
+            report.scaling(),
+            Some(Scaling::Fits {
+                bscale: pair.0,
+                bzero: pair.1
+            })
+        );
+    }
+}
+
+/// `ImageReport::stored_format()` is the type on disk and `scaling()` the pair written: `I16`
+/// and (1, 32768) for a `UInt16` image going to FITS.
+#[test]
+fn the_report_states_the_stored_format_and_the_pair_written() {
+    let plan = plan(&fits(Strict), &Document::from(u16_image()));
+    let report = &plan.report().images()[0];
+    assert_eq!(report.stored_format(), SampleFormat::I16);
+    assert_eq!(
+        report.scaling(),
+        Some(Scaling::Fits {
+            bscale: 1.0,
+            bzero: 32768.0
+        })
+    );
+}
+
+/// FITS holds every sample format exactly: no samples finding for any of the nine, and the one
+/// refusal sample encoding raises is a caller's own contradiction, an unsigned format beside a
+/// pair other than (1, 0).
+#[test]
+fn every_sample_format_is_held() {
+    use SampleFormat::{F32, F64, I16, I32, I64, U8, U16, U32, U64};
+    for format in [U8, U16, U32, U64, I16, I32, I64, F32, F64] {
+        let plan = plan(&fits(Strict), &Document::from(image(format, 1)));
+        assert!(
+            !plan
+                .report()
+                .findings()
+                .iter()
+                .any(|f| f.subject() == Subject::Samples),
+            "{format:?}: {}",
+            plan.report()
+        );
+    }
+    for format in [U16, U32, U64] {
+        let spec = image(format, 1)
+            .with_fits_scaling(2.0, 0.0)
+            .expect("a pair");
+        let plan = plan(&fits(Strict), &Document::from(spec));
+        assert!(plan.is_refused(), "{format:?}");
+    }
+}
+
+// ------------------------------------------------------------------ INHERIT
+
+fn inherit() -> Keyword {
+    lit("INHERIT", "T")
+}
+
+/// The findings of the second image's `INHERIT = T`, behind the first image under `Derived`.
+fn second_asks(conformance: Conformance, first: ImageSpec, second: ImageSpec) -> Vec<Shape> {
+    let mut keywords = second.keywords().to_vec();
+    keywords.insert(0, inherit());
+    let mut second = second;
+    *second.keywords_mut() = keywords;
+    let plan = plan(&fits(conformance), &two(first, second));
+    on(&plan, Some(1), 0)
+}
+
+/// Behind the first image, `Lenient` carries `INHERIT = T` when nothing of the primary reaches
+/// the extension through it that the document does not state: here both headers write the same
+/// Table 11 pair and neither a `ROWORDER`. The carried card has no finding, so the plan is
+/// conforming; under `Strict` the same copy is `NotWritten`, `Conformance`.
+#[test]
+fn inherit_is_carried_under_lenient_alone() {
+    assert_eq!(second_asks(Lenient, u16_image(), u16_image()), []);
+    assert_eq!(second_asks(Strict, u16_image(), u16_image()), [LOST_CONF]);
+    let mut second = u16_image();
+    second.keywords_mut().push(inherit());
+    let document = two(u16_image(), second);
+    let plan = plan(&fits(Lenient), &document);
+    assert!(plan.report().is_conforming(), "{}", plan.report());
+    assert!(plan.is_lossless());
+    // The carried card is one record more.
+    assert_eq!(
+        records(&fits(Lenient), &document),
+        records(&fits(Strict), &document) + 1
+    );
+}
+
+/// Behind a data-less primary (`Extensions`, and `Derived` with document keywords),
+/// `INHERIT = T` is always carried under `Lenient`.
+#[test]
+fn inherit_is_carried_behind_a_data_less_primary() {
+    let asking = with(u16_image(), &[inherit()]);
+    let extensions = Document::from(asking.clone());
+    let mut derived = Document::from(asking);
+    derived.keywords_mut().push(string("ROWORDER", "TOP-DOWN"));
+    for (layout, document) in [
+        (FitsLayout::Extensions, &extensions),
+        (FitsLayout::Derived, &derived),
+    ] {
+        let lenient = fits(Lenient).with_fits_layout(layout);
+        assert_eq!(on(&plan(&lenient, document), Some(0), 0), [], "{layout:?}");
+        let strict = fits(Strict).with_fits_layout(layout);
+        assert_eq!(on(&plan(&strict, document), Some(0), 0), [LOST_CONF]);
+    }
+}
+
+/// An image in the primary HDU never carries `INHERIT`: under any layout and both values its
+/// `INHERIT = T` is `NotWritten`, `WriterOwned`, and no setting lifts it.
+#[test]
+fn inherit_in_the_primary_is_never_carried() {
+    for layout in [FitsLayout::Derived, FitsLayout::PrimaryImage] {
+        for conformance in BOTH {
+            let options = fits(conformance).with_fits_layout(layout);
+            let plan = plan(&options, &Document::from(with(u16_image(), &[inherit()])));
+            assert_eq!(
+                on(&plan, Some(0), 0),
+                [LOST_WO],
+                "{layout:?} {conformance:?}"
+            );
+            assert!(plan.require_lossless().is_err());
+        }
+    }
+}
+
+/// Behind the first image, a card of the primary that would reach the extension through
+/// `INHERIT` and state what the image does not keeps it from being carried, under both values:
+/// a `BSCALE` or `BZERO` the extension's header lacks and the primary's states otherwise, or a
+/// `ROWORDER` of the primary the extension has none of.
+#[test]
+fn inherit_is_not_carried_where_a_primary_card_would_reach_through_it() {
+    let scaled = image(SampleFormat::F32, 1)
+        .with_fits_scaling(2.0, 0.0)
+        .expect("a pair");
+    let offset = image(SampleFormat::F32, 1)
+        .with_fits_scaling(1.0, 5.0)
+        .expect("a pair");
+    let rows = with(u16_image(), &[string("ROWORDER", "TOP-DOWN")]);
+    let float = image(SampleFormat::F32, 1);
+    for (first, second, reason) in [
+        (scaled, float.clone(), "BSCALE"),
+        (offset, float.clone(), "BZERO"),
+        (rows.clone(), u16_image(), "ROWORDER"),
+    ] {
+        for conformance in BOTH {
+            let got = second_asks(conformance, first.clone(), second.clone());
+            assert_eq!(got, [LOST_WO], "{reason} {conformance:?}");
+        }
+        let mut asking = second.clone();
+        asking.keywords_mut().insert(0, inherit());
+        let plan = plan(&fits(Lenient), &two(first.clone(), asking));
+        let detail = plan
+            .report()
+            .findings()
+            .iter()
+            .find(|f| f.image() == Some(1));
+        let detail = detail.expect("the INHERIT finding").detail().to_owned();
+        assert!(detail.contains(reason), "{detail}");
+        assert!(detail.contains("ROWORDER"), "{detail}");
+        assert!(detail.contains("scaling()"), "{detail}");
+    }
+    // The extension's own `ROWORDER` stands between it and the primary's.
+    let own_rows = with(u16_image(), &[string("ROWORDER", "BOTTOM-UP")]);
+    assert_eq!(second_asks(Lenient, rows, own_rows), []);
+    // The primary's pair stated equal to the extension's: nothing it states differs.
+    let same = image(SampleFormat::F32, 1)
+        .with_fits_scaling(2.0, 0.0)
+        .expect("a pair");
+    assert_eq!(second_asks(Lenient, same.clone(), same), []);
+}
+
+/// Under `PrimaryImage` the document keywords are in the primary's header, so a document
+/// `ROWORDER` reaches an extension through `INHERIT` as the first image's own would.
+#[test]
+fn a_document_roworder_in_the_primary_reaches_through_inherit() {
+    let mut document = two(u16_image(), with(u16_image(), &[inherit()]));
+    document.keywords_mut().push(string("ROWORDER", "TOP-DOWN"));
+    let options = fits(Lenient).with_fits_layout(FitsLayout::PrimaryImage);
+    assert_eq!(on(&plan(&options, &document), Some(1), 0), [LOST_WO]);
+}
+
+/// An image asks for `INHERIT` when its first `INHERIT` keyword is the logical `T`; later
+/// copies do not ask, and are judged against the card that stands.
+#[test]
+fn the_first_inherit_copy_asks() {
+    let lenient = |keywords: &[Keyword], at: usize| {
+        let document = two(u16_image(), with(u16_image(), keywords));
+        on(&plan(&fits(Lenient), &document), Some(1), at)
+    };
+    // Carried: a later `T` agrees with the card, an `F` disagrees with it.
+    let keywords = [
+        inherit(),
+        inherit(),
+        lit("INHERIT", "F"),
+        string("INHERIT", "T"),
+    ];
+    let got: Vec<_> = (0..4).map(|at| lenient(&keywords, at)).collect();
+    assert_eq!(
+        got,
+        [vec![], vec![NOTE_WO], vec![ALTERED_WO], vec![ALTERED_WO]]
+    );
+    // A first `F` asks for nothing: it is what an absent card means, and a later `T` is lost.
+    let keywords = [lit("INHERIT", "F"), inherit()];
+    assert_eq!(lenient(&keywords, 0), [NOTE_WO]);
+    assert_eq!(lenient(&keywords, 1), [LOST_WO]);
+}
+
+// ------------------------------------------------------------------ rules no setting moves
+
+/// A byte outside 0x20 to 0x7E in a name or a value: the reader refuses the whole header, so
+/// the keyword is `NotWritten`, `TargetFormat`, under both values. A trimmed character other
+/// than the space is one of them.
+#[test]
+fn a_byte_outside_the_header_set_in_a_name_or_value_has_no_form() {
+    for keyword in [
+        lit("FO\u{1}O", "1"),
+        string("FOO", "é"),
+        string("FOO", "a\tb"),
+        string("FOO", "abc\t"),
+        lit("FOO", "1\u{7f}"),
+        lit("CAFÉ", "1"),
+    ] {
+        for conformance in BOTH {
+            assert_eq!(
+                alone(conformance, keyword.clone()),
+                [LOST_TF],
+                "{keyword:?}"
+            );
+        }
+    }
+}
+
+/// `GROUPS = T` makes the data unit random groups, and a `BLANK` that is not a string and
+/// that the reader's integer lexer does not read declines the image: under no setting.
+#[test]
+fn groups_t_and_an_unreadable_blank_are_never_written() {
+    for keyword in [
+        lit("GROUPS", "T"),
+        lit("BLANK", ""),
+        commentary("BLANK", "5"),
+        lit("BLANK", "99999999999999999999"),
+        lit("BLANK", "5.0"),
+    ] {
+        for conformance in BOTH {
+            assert_eq!(
+                alone(conformance, keyword.clone()),
+                [LOST_TF],
+                "{keyword:?}"
+            );
+        }
+    }
+    // `BLANK` beside integer samples passes as text, Table 11's flipped storage included.
+    assert_eq!(alone(Strict, lit("BLANK", "-32768")), []);
+    assert_eq!(alone(Strict, lit("BLANK", "99999")), []);
+}
+
+/// A name outside section 4.1.2.1 that no `HIERARCH` record gives back and that the name field
+/// does not hold, valued or commentary, has no form under either value.
+#[test]
+fn a_name_with_no_form_is_never_written() {
+    for name in [
+        "a  b c d e",
+        "x=y long name",
+        " LEAD",
+        "TRAIL ",
+        "two  blanks",
+    ] {
+        for conformance in BOTH {
+            assert_eq!(alone(conformance, lit(name, "1")), [LOST_TF], "{name:?}");
+            assert_eq!(
+                alone(conformance, commentary(name, "x")),
+                [LOST_TF],
+                "{name:?}"
+            );
+        }
+    }
+}
+
+/// A non-string value the reader's split would cut at a slash, or read as a string, has no
+/// bare form: `NotWritten`, `TargetFormat`, under both values, and it is never quoted.
+#[test]
+fn a_bare_value_the_split_does_not_give_back_is_never_written() {
+    for value in ["a / b", "1/2", "'x'", " 'x", "1 2 / 3"] {
+        for conformance in BOTH {
+            assert_eq!(alone(conformance, lit("FOO", value)), [LOST_TF], "{value}");
+        }
+    }
+    // Without a slash or a leading quote, the split gives the text back.
+    assert_eq!(alone(Lenient, lit("FOO", "1'2")), [NONCONF]);
+}
+
+/// A non-string value over 70 characters fits no shape.
+#[test]
+fn a_value_past_seventy_characters_is_never_written() {
+    let long = "1".repeat(71);
+    for conformance in BOTH {
+        assert_eq!(alone(conformance, lit("FOO", &long)), [LOST_TF]);
+        assert_eq!(alone(conformance, lit("FOO", &long[1..])), []);
+    }
+}
+
+// ------------------------------------------------------------------ commentary
+
+/// Commentary under `COMMENT`, `HISTORY` and the blank name: text up to 72 characters is one
+/// record, text opening with `= ` is written as given, and longer text is split across records
+/// of the same name, `Altered`, `TargetFormat`.
+#[test]
+fn commentary_by_name_is_written_and_split() {
+    for name in ["COMMENT", "HISTORY", ""] {
+        for conformance in BOTH {
+            assert_eq!(alone(conformance, commentary(name, "calibrated")), []);
+            assert_eq!(alone(conformance, commentary(name, "= x")), []);
+            let at_72 = "c".repeat(72);
+            assert_eq!(alone(conformance, commentary(name, &at_72)), []);
+            let at_73 = "c".repeat(73);
+            assert_eq!(alone(conformance, commentary(name, &at_73)), [ALTERED_TF]);
+            assert_eq!(
+                alone(conformance, commentary(name, "trailing ")),
+                [ALTERED_TF]
+            );
+        }
+    }
+    // A blank record rereads as nothing.
+    assert_eq!(alone(Strict, commentary("", "")), [ALTERED_TF]);
+    assert_eq!(alone(Strict, commentary("COMMENT", "")), []);
+}
+
+/// The split's detail says when concatenating the pieces does not give the text back.
+#[test]
+fn a_split_says_when_the_text_is_not_recoverable() {
+    let detail = |text: &str| {
+        let document = Document::from(with(u16_image(), &[commentary("COMMENT", text)]));
+        let plan = plan(&fits(Strict), &document);
+        plan.report().findings()[0].detail().to_owned()
+    };
+    let words = "word ".repeat(30);
+    let recoverable = detail(words.trim_end());
+    assert!(!recoverable.contains("does not give"), "{recoverable}");
+    let blanks = format!("{}{}{}", "a".repeat(40), " ".repeat(80), "b");
+    let lost = detail(&blanks);
+    assert!(lost.contains("does not give"), "{lost}");
+}
+
+/// A value under a commentary name is written in the valued layout, `Altered`, `TargetFormat`,
+/// under both values; a value or comment the one record does not hold is not written. An empty
+/// value of another kind is written as a commentary record of the comment, `Altered`.
+#[test]
+fn a_valued_commentary_name_is_altered() {
+    for conformance in BOTH {
+        assert_eq!(alone(conformance, lit("COMMENT", "5")), [ALTERED_TF]);
+        assert_eq!(alone(conformance, string("HISTORY", "x")), [ALTERED_TF]);
+        assert_eq!(
+            alone(conformance, lit("COMMENT", "").with_comment("c")),
+            [ALTERED_TF]
+        );
+        let long = "x".repeat(69);
+        assert_eq!(alone(conformance, string("COMMENT", &long)), [LOST_TF]);
+        let comment = "c".repeat(70);
+        assert_eq!(
+            alone(conformance, lit("COMMENT", "5").with_comment(&comment)),
+            [LOST_TF]
+        );
+    }
+}
+
+/// Commentary under any other name: text over 72 characters, or opening with `= `, is not
+/// written under either value, since the record would be (or a later one become) a valued card.
+#[test]
+fn commentary_under_another_name_that_would_read_as_a_value() {
+    for conformance in BOTH {
+        assert_eq!(
+            alone(conformance, commentary("NOTE", &"c".repeat(73))),
+            [LOST_TF]
+        );
+        assert_eq!(alone(conformance, commentary("NOTE", &"c".repeat(72))), []);
+        assert_eq!(alone(conformance, commentary("NOTE", "= x")), [LOST_TF]);
+        assert_eq!(alone(conformance, commentary("NOTE", "=x")), []);
+    }
+}
+
+/// Commentary named `HIERARCH` with `=` after a character other than the space would fold into
+/// a keyword of another name: under no setting.
+#[test]
+fn hierarch_commentary_with_an_equals_sign_is_never_written() {
+    for conformance in BOTH {
+        assert_eq!(
+            alone(conformance, commentary("HIERARCH", "A = 1")),
+            [LOST_TF]
+        );
+        assert_eq!(alone(conformance, commentary("HIERARCH", "x=1")), [LOST_TF]);
+    }
+}
+
+/// An orphan `CONTINUE` commentary record that would continue the string before it, as the
+/// records are laid out, is not written under either value: after a single record ending in
+/// `&`, after a chain whose last piece does, and after a value ending in `&` whose comment
+/// rides `CONTINUE  ''`. Anything else in between, or text that is not a quoted string, keeps
+/// it an orphan.
+#[test]
+fn an_orphan_continue_that_would_continue_is_never_written() {
+    let orphan = commentary("CONTINUE", "'more'");
+    let chained = format!("{}&", "x".repeat(100));
+    let with_record = string("FOO", "abc&").with_comment(&"c".repeat(60));
+    for conformance in BOTH {
+        for before in [
+            string("FOO", "abc&"),
+            string("DATEFLAG", &chained),
+            with_record.clone(),
+            // A mandatory card's copy moves to the top: it stands between nothing.
+            string("FOO", "abc&"),
+        ] {
+            let keywords = [before.clone(), orphan.clone()];
+            assert_eq!(judged(conformance, &keywords, 1), [LOST_TF], "{before:?}");
+        }
+        let moved = [string("FOO", "abc&"), lit("NAXIS", "2"), orphan.clone()];
+        assert_eq!(judged(conformance, &moved, 2), [LOST_TF]);
+    }
+    let orphan_shape = |keywords: &[Keyword], at| judged(Lenient, keywords, at);
+    assert_eq!(
+        orphan_shape(&[string("FOO", "abc"), orphan.clone()], 1),
+        [NONCONF]
+    );
+    assert_eq!(
+        orphan_shape(&[string("FOO", "abc&"), commentary("CONTINUE", "more")], 1),
+        [NONCONF]
+    );
+    let between = [string("FOO", "abc&"), lit("BAR", "1"), orphan.clone()];
+    assert_eq!(orphan_shape(&between, 2), [NONCONF]);
+    // A trailing blank of the last piece is trimmed on reread: `'abc& '` still ends in `&`.
+    assert_eq!(
+        orphan_shape(&[string("FOO", "abc& "), orphan], 1),
+        [LOST_TF]
+    );
+}
+
+// ------------------------------------------------------------------ fit and form
+
+/// A comment the record does not hold beside its value is not written, alone, `TargetFormat`,
+/// under both values: a non-string value fits and its comment does not; a string's comment
+/// past what the `CONTINUE  ''` record holds (65 characters with ` / `, 67 with `/`).
+#[test]
+fn a_comment_with_no_room_is_not_written_alone() {
+    for conformance in BOTH {
+        let value = lit("FOO", &"1".repeat(60)).with_comment("ten chars!");
+        assert_eq!(alone(conformance, value), [LOST_TF]);
+        for (length, want) in [
+            (65, vec![NOTE_TF]),
+            (67, vec![NOTE_TF]),
+            (68, vec![LOST_TF]),
+        ] {
+            let keyword = string("FOO", &"s".repeat(66)).with_comment(&"c".repeat(length));
+            assert_eq!(alone(conformance, keyword), want, "{length}");
+        }
+    }
+}
+
+/// `FitsStringPadding::Eight` gives way to the comment, and padding is no finding: both
+/// paddings plan the same findings.
+#[test]
+fn padding_gives_way_and_is_no_finding() {
+    for comment_length in [55, 58, 59, 60, 61, 62] {
+        let keyword = string("FOO", "ab").with_comment(&"c".repeat(comment_length));
+        let document = Document::from(with(u16_image(), &[keyword]));
+        let eight = plan(&fits(Strict), &document);
+        let natural = plan(
+            &fits(Strict).with_fits_string_padding(FitsStringPadding::Natural),
+            &document,
+        );
+        assert_eq!(
+            on(&eight, Some(0), 0),
+            on(&natural, Some(0), 0),
+            "{comment_length}"
+        );
+        assert_eq!(on(&eight, Some(0), 0), [], "{comment_length}");
+    }
+}
+
+/// A string written as a `CONTINUE` chain is a `Note`, `TargetFormat`; a keyword the standard
+/// does not define is continued under both values, the `DATE` keywords the standard names
+/// only under `Lenient`, and `DATEFLAG` is not one of them.
+#[test]
+fn a_continued_string_is_a_note() {
+    let long = "x".repeat(100);
+    for conformance in BOTH {
+        assert_eq!(alone(conformance, string("FOO", &long)), [NOTE_TF]);
+        assert_eq!(alone(conformance, string("DATEFLAG", &long)), [NOTE_TF]);
+        assert_eq!(alone(conformance, lit("DATEFLAG", "T")), []);
+    }
+    assert_eq!(alone(Strict, string("DATE-OBS", &long)), [LOST_CONF]);
+    assert_eq!(
+        alone(Lenient, string("DATE-OBS", &long)),
+        [NOTE_TF, NONCONF]
+    );
+}
+
+/// A name outside section 4.1.2.1 that a `HIERARCH` record gives back is written in that form
+/// under both values, a `Note`, `TargetFormat`, with no conformance finding.
+#[test]
+fn a_hierarch_name_is_a_note_under_both_values() {
+    for name in ["lower", "LONGER THAN EIGHT", "Pixel size", "ESO DET CHIP"] {
+        for conformance in BOTH {
+            assert_eq!(alone(conformance, lit(name, "1")), [NOTE_TF], "{name}");
+            assert_eq!(alone(conformance, string(name, "a")), [NOTE_TF], "{name}");
+        }
+    }
+    // A `HIERARCH` comment no shape holds is not written, alone.
+    let comment = "c".repeat(60);
+    for conformance in BOTH {
+        assert_eq!(
+            alone(conformance, lit("LONGER NAME", "1").with_comment(&comment)),
+            [LOST_TF]
+        );
+    }
+}
+
+/// Blanks the reader trims are `Altered`, `TargetFormat`, under both values: at the end of a
+/// string, at either end of a non-string value, at either end of a comment. A string whose
+/// comment rides `CONTINUE  ''` keeps its trailing blanks, and has only the chain's `Note`; a
+/// chained string without one ends in the blank and is `Altered`.
+#[test]
+fn trimmed_blanks_are_altered() {
+    for conformance in BOTH {
+        for keyword in [
+            string("FOO", "abc "),
+            lit("FOO", " 5"),
+            lit("FOO", "5 "),
+            lit("FOO", "1").with_comment(" c"),
+            lit("FOO", "1").with_comment("c "),
+            string("FOO", &format!("{} ", "x".repeat(99))),
+        ] {
+            assert_eq!(
+                alone(conformance, keyword.clone()),
+                [ALTERED_TF],
+                "{keyword:?}"
+            );
+        }
+        let kept = string("FOO", &format!("{} ", "x".repeat(65))).with_comment(&"c".repeat(60));
+        assert_eq!(alone(conformance, kept), [NOTE_TF]);
+    }
+}
+
+/// An empty comment is not omitted, and is no finding.
+#[test]
+fn an_empty_comment_is_written() {
+    for conformance in BOTH {
+        assert_eq!(alone(conformance, lit("FOO", "1").with_comment("")), []);
+        assert_eq!(alone(conformance, string("FOO", "a").with_comment("")), []);
+    }
+}
+
+/// A keyword the writer does not own passes through as text: `DATE`, `ORIGIN`, `EXTNAME`,
+/// `ROWORDER`, `LONGSTRN`, duplicates included, and what a reserved keyword's value says is
+/// not judged.
+#[test]
+fn keywords_the_writer_does_not_own_pass_through() {
+    let keywords = [
+        string("DATE", "2026-01-01"),
+        string("ORIGIN", "here"),
+        string("EXTNAME", "SCI"),
+        string("ROWORDER", "TOP-DOWN"),
+        string("LONGSTRN", "OGIP 1.0"),
+        string("DATE-OBS", "not a date"),
+        string("BUNIT", "no unit"),
+        lit("CD1_1", "1.0"),
+        lit("PC1_1", "1.0"),
+        lit("FOO", "1"),
+        lit("FOO", "1"),
+        lit("TEMP01", "1"),
+        lit("PV1_0", "1.0"),
+        lit("EXPTIME", "30"),
+        lit("BLOCKED", "T"),
+        lit("FOO", "(1, 2)"),
+        lit("FOO", ""),
+    ];
+    for conformance in BOTH {
+        let document = Document::from(with(u16_image(), &keywords));
+        let plan = plan(&fits(conformance), &document);
+        assert!(
+            !plan
+                .report()
+                .findings()
+                .iter()
+                .any(|f| f.position().is_some()),
+            "{}",
+            plan.report()
+        );
+    }
+}
+
+/// A keyword built by a constructor is judged as one a reader produced with the same name,
+/// kind, text and comment, whatever its origin.
+#[cfg(feature = "read")]
+#[test]
+fn a_constructed_keyword_is_judged_as_a_read_one() {
+    use astroframe::{KeywordOrigin, Reader};
+    use common::{Hdu, file};
+    use std::io::Cursor;
+
+    let bytes = file(&[
+        Hdu::primary()
+            .image_2d(16, 4, 3)
+            .card("BZERO", "32768")
+            .card_with_comment("OBJECT", "42", "a number")
+            .card("lower", "1")
+            .commentary("HISTORY", "done ")
+            .data_i16(&[0; 12]),
+        Hdu::extension("IMAGE")
+            .image_2d(16, 4, 3)
+            .card("PCOUNT", "0")
+            .card("GCOUNT", "1")
+            .card("BZERO", "32768")
+            .card("INHERIT", "T")
+            .data_i16(&[0; 12]),
+    ]);
+    let mut reader = Reader::seekable(Cursor::new(bytes)).expect("constructs");
+    let mut read = Document::new();
+    while reader.next_image().expect("advances") {
+        let header = reader.current_header().expect("advanced");
+        read.push_header(&header).expect("one source");
+    }
+    let mut built = read.clone();
+    for spec in built.images_mut() {
+        let rebuilt: Vec<Keyword> = spec
+            .keywords()
+            .iter()
+            .map(|k| {
+                assert!(matches!(
+                    k.origin(),
+                    KeywordOrigin::Image | KeywordOrigin::PrimaryHeader
+                ));
+                let base = match k.value_kind() {
+                    astroframe::ValueKind::CharacterString => string(k.name(), k.value()),
+                    astroframe::ValueKind::Other => lit(k.name(), k.value()),
+                    _ => commentary(k.name(), ""),
+                };
+                match k.comment() {
+                    Some(c) => base.with_comment(c),
+                    None => base,
+                }
+            })
+            .collect();
+        *spec.keywords_mut() = rebuilt;
+    }
+    for conformance in BOTH {
+        let shapes = |document: &Document| -> Vec<_> {
+            plan(&fits(conformance), document)
+                .report()
+                .findings()
+                .iter()
+                .map(|f| (f.image(), f.position(), f.effect(), f.cause()))
+                .collect()
+        };
+        let read_shapes = shapes(&read);
+        assert!(!read_shapes.is_empty());
+        assert_eq!(read_shapes, shapes(&built), "{conformance:?}");
+    }
+}
+
+// ------------------------------------------------------------------ attributes
+
+/// Step 5.2 on FITS: a stated range is `NotWritten`, `TargetFormat`, or a `Note` when it is the
+/// default a reread reports, compared bit for bit.
+#[test]
+fn a_stated_range_has_no_home() {
+    let bounds = |spec: ImageSpec, range: Option<SampleRange>| {
+        let mut spec = spec;
+        spec.bounds = range;
+        let plan = plan(&fits(Strict), &Document::from(spec));
+        plan.report()
+            .findings()
+            .iter()
+            .filter(|f| f.subject() == Subject::Attribute("bounds"))
+            .map(|f| (f.effect(), f.cause()))
+            .collect::<Vec<_>>()
+    };
+    let range = |lo, hi| SampleRange::new(lo, hi);
+    assert_eq!(bounds(u16_image(), range(0.0, 65535.0)), [NOTE_TF]);
+    assert_eq!(
+        bounds(image(SampleFormat::U8, 1), range(0.0, 255.0)),
+        [NOTE_TF]
+    );
+    assert_eq!(bounds(u16_image(), range(0.0, 65534.0)), [LOST_TF]);
+    assert_eq!(bounds(u16_image(), range(-0.0, 65535.0)), [LOST_TF]);
+    // A signed image rereads with no default, so any range it states is lost.
+    assert_eq!(
+        bounds(image(SampleFormat::I16, 1), range(0.0, 65535.0)),
+        [LOST_TF]
+    );
+    assert_eq!(
+        bounds(image(SampleFormat::F32, 1), range(0.0, 1.0)),
+        [LOST_TF]
+    );
+    assert_eq!(bounds(u16_image(), None), []);
+}
+
+/// Step 5.3 on FITS: each attribute with no FITS home is `NotWritten`, `TargetFormat`, named by
+/// its field, in declaration order; a value equal bit for bit to the XISF default is none.
+#[test]
+fn attributes_with_no_fits_home_are_not_written() {
+    let mut spec = image(SampleFormat::U16, 3);
+    spec.color_space = Some(ColorSpace::Rgb);
+    spec.pixel_storage = Some(PixelStorage::Normal);
+    spec.offset = Some(1.0);
+    spec.orientation = Some(Orientation::Flip);
+    spec.image_type = Some(ImageType::Light);
+    spec.id = Some("frame".into());
+    spec.uuid = Some("a".into());
+    spec.cfa = Some(Cfa::new("RGGB", 2, 2));
+    spec.resolution = Some(Resolution::new(72.0, 72.0, ResolutionUnit::Centimetre));
+    let mut midtones = DisplayFunction::default().midtones();
+    midtones.red_gray = 0.25;
+    spec.display_function = Some(DisplayFunction::default().with_midtones(midtones));
+    let plan = plan(&fits(Strict), &Document::from(spec));
+    let names: Vec<_> = plan
+        .report()
+        .findings()
+        .iter()
+        .map(|f| {
+            assert_eq!((f.effect(), f.cause()), LOST_TF);
+            match f.subject() {
+                Subject::Attribute(name) => name,
+                other => panic!("{other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "color_space",
+            "pixel_storage",
+            "offset",
+            "orientation",
+            "image_type",
+            "id",
+            "uuid",
+            "cfa",
+            "resolution",
+            "display_function",
+        ]
+    );
+    // The defaults, bit for bit.
+    let mut defaults = u16_image();
+    defaults.color_space = Some(ColorSpace::Gray);
+    defaults.pixel_storage = Some(PixelStorage::Planar);
+    defaults.offset = Some(0.0);
+    defaults.orientation = Some(Orientation::Identity);
+    defaults.resolution = Some(Resolution::new(72.0, 72.0, ResolutionUnit::Inch));
+    defaults.display_function = Some(DisplayFunction::default());
+    let plan = self::plan(&fits(Strict), &Document::from(defaults.clone()));
+    assert!(plan.report().findings().is_empty(), "{}", plan.report());
+    defaults.offset = Some(-0.0);
+    let plan = self::plan(&fits(Strict), &Document::from(defaults));
+    assert_eq!(
+        plan.report().findings()[0].subject(),
+        Subject::Attribute("offset")
+    );
+}
+
+/// The colour space: `Rgb` and `CieLab` have no FITS statement, `Gray` on one channel is none,
+/// and `Gray` on several designates alpha channels FITS cannot state. No card is invented for
+/// it, and no `ROWORDER` from an orientation.
+#[test]
+fn the_colour_space_on_fits() {
+    let color = |space: ColorSpace, channels: u32| {
+        let mut spec = image(SampleFormat::U16, channels);
+        spec.color_space = Some(space);
+        let plan = plan(&fits(Strict), &Document::from(spec));
+        plan.report()
+            .findings()
+            .iter()
+            .map(|f| (f.effect(), f.cause()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(color(ColorSpace::Rgb, 3), [LOST_TF]);
+    assert_eq!(color(ColorSpace::CieLab, 3), [LOST_TF]);
+    assert_eq!(color(ColorSpace::Gray, 1), []);
+    assert_eq!(color(ColorSpace::Gray, 2), [LOST_TF]);
+    let mut rgb = image(SampleFormat::U16, 3);
+    rgb.color_space = Some(ColorSpace::Rgb);
+    rgb.orientation = Some(Orientation::Rotate90);
+    // SIMPLE, BITPIX, NAXIS, NAXIS1 to NAXIS3, BSCALE, BZERO, END: nothing more.
+    assert_eq!(records(&fits(Strict), &Document::from(rgb)), 9);
+}
+
+/// A source range the reader could not use, with none stated since, is `NotWritten`,
+/// `ValueUnavailable`, once, for an integer or a float image; stating `bounds` is the statement
+/// and the record then raises nothing more than a stated range does.
+#[cfg(all(feature = "read", feature = "xisf"))]
+#[test]
+fn an_unusable_source_range_is_value_unavailable() {
+    use astroframe::Reader;
+    use common::xisf::{Unit, le_f32};
+    use std::io::Cursor;
+
+    for (template, data) in [
+        (
+            r#"<Image geometry="2:2:1" sampleFormat="Float32" {loc}/>"#,
+            le_f32(&[0.5; 4]),
+        ),
+        (
+            r#"<Image geometry="2:2:1" sampleFormat="UInt16" bounds="5:5" {loc}/>"#,
+            vec![0; 8],
+        ),
+    ] {
+        let bytes = Unit::new().attached(template, data).build();
+        let mut reader = Reader::seekable(Cursor::new(bytes)).expect("constructs");
+        assert!(reader.next_image().expect("advances"));
+        let header = reader.current_header().expect("advanced");
+        let spec = ImageSpec::from_header(&header).expect("decodable");
+        let unavailable: Shape = (Effect::NotWritten, Some(Cause::ValueUnavailable));
+        let bounds = |spec: ImageSpec| {
+            plan(&fits(Strict), &Document::from(spec))
+                .report()
+                .findings()
+                .iter()
+                .filter(|f| f.subject() == Subject::Attribute("bounds"))
+                .map(|f| (f.effect(), f.cause()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bounds(spec.clone()), [unavailable], "{template}");
+        let mut stated = spec;
+        stated.bounds = SampleRange::new(0.0, 1.0);
+        assert_eq!(bounds(stated), [LOST_TF], "{template}");
+    }
+}
+
+/// An XISF image with no properties and no attribute off its default converts to FITS
+/// losslessly.
+#[cfg(all(feature = "read", feature = "xisf"))]
+#[test]
+fn xisf_to_fits_is_lossless_for_a_plain_image() {
+    use astroframe::Reader;
+    use common::xisf::Unit;
+    use std::io::Cursor;
+
+    let bytes = Unit::new().image_u16(2, 2, 1, &[1, 2, 3, 4]).build();
+    let mut reader = Reader::seekable(Cursor::new(bytes)).expect("constructs");
+    assert!(reader.next_image().expect("advances"));
+    let header = reader.current_header().expect("advanced");
+    let document = Document::from_header(&header).expect("decodable");
+    for conformance in BOTH {
+        let plan = plan(&fits(conformance), &document);
+        assert!(plan.is_lossless(), "{}", plan.report());
+    }
+}
+
+// ------------------------------------------------------------------ properties
+
+/// FITS has no home for a property: every one is `NotWritten`, `TargetFormat`, once, document
+/// and image alike, whatever its value; a document copy of a property an XISF writer generates
+/// is a `Note`, `WriterOwned`.
+#[test]
+fn properties_have_no_fits_home() {
+    let object = Property::new("Observation:Object:Name", PropertyType::String, "M31");
+    let generated = [
+        "XISF:CreationTime",
+        "XISF:CreatorApplication",
+        "XISF:CreatorModule",
+        "XISF:CreatorOS",
+        "XISF:CompressionCodecs",
+        "XISF:CompressionLevel",
+        "XISF:ChecksumAlgorithms",
+        "XISF:BlockAlignmentSize",
+        "XISF:MaxInlineBlockSize",
+        "XISF:OutputHints",
+    ];
+    let mut spec = u16_image();
+    spec.properties_mut().push(object.clone());
+    spec.properties_mut().push(Property::new(
+        "XISF:CreatorApplication",
+        PropertyType::String,
+        "x",
+    ));
+    let mut document = two(spec, u16_image());
+    document.properties_mut().push(object);
+    for id in generated {
+        document
+            .properties_mut()
+            .push(Property::new(id, PropertyType::String, "x"));
+    }
+    let plan = plan(&fits(Strict), &document);
+    let on_properties: Vec<_> = plan
+        .report()
+        .findings()
+        .iter()
+        .filter(|f| matches!(f.subject(), Subject::Property(_)))
+        .map(|f| (f.image(), f.position(), f.effect(), f.cause()))
+        .collect();
+    let mut want = vec![(None, Some(0), LOST_TF.0, LOST_TF.1)];
+    want.extend((1..=10).map(|at| (None, Some(at), NOTE_WO.0, NOTE_WO.1)));
+    // An image's own copy of a generated identifier is a property like any other.
+    want.push((Some(0), Some(0), LOST_TF.0, LOST_TF.1));
+    want.push((Some(0), Some(1), LOST_TF.0, LOST_TF.1));
+    assert_eq!(on_properties, want, "{}", plan.report());
+}
+
+// ------------------------------------------------------------------ sizes and limits
+
+fn notes(options: &WriteOptions, document: &Document) -> Vec<String> {
+    plan(options, document)
+        .report()
+        .findings()
+        .iter()
+        .filter(|f| f.cause() == Some(Cause::ReaderLimits))
+        .map(|f| {
+            assert_eq!(f.effect(), Effect::Note);
+            assert_eq!(f.subject(), Subject::Document);
+            let detail = f.detail();
+            let cap = detail
+                .strip_prefix("`Limits::")
+                .and_then(|d| d.split('`').next())
+                .expect("names the cap");
+            cap.to_owned()
+        })
+        .collect()
+}
+
+fn limits(set: impl FnOnce(&mut Limits)) -> WriteOptions {
+    let mut limits = Limits::default();
+    set(&mut limits);
+    fits(Strict).with_limits(limits)
+}
+
+/// Each cap the reader would refuse the output at is one `Note`, `ReaderLimits`, measured as
+/// the reader measures it, and none refuses.
+#[test]
+fn each_cap_the_output_exceeds_is_a_note() {
+    let document = Document::from(u16_image());
+    let cases: [(&str, WriteOptions, Document); 9] = [
+        (
+            "images_per_source",
+            limits(|l| l.images_per_source = 1),
+            two(u16_image(), u16_image()),
+        ),
+        // 12 samples.
+        (
+            "total_samples",
+            limits(|l| l.total_samples = 11),
+            document.clone(),
+        ),
+        // 24 bytes at the written width.
+        (
+            "decoded_output_bytes",
+            limits(|l| l.decoded_output_bytes = 23),
+            document.clone(),
+        ),
+        // A row of 4 two-byte samples.
+        (
+            "materialized_bytes",
+            limits(|l| l.materialized_bytes = 7),
+            document.clone(),
+        ),
+        // The data unit, padded.
+        (
+            "skipped_block_bytes",
+            limits(|l| l.skipped_block_bytes = 2879),
+            document.clone(),
+        ),
+        (
+            "fits_header_cards",
+            limits(|l| l.fits_header_cards = 7),
+            document.clone(),
+        ),
+        (
+            "fits_header_bytes",
+            limits(|l| l.fits_header_bytes = 2880),
+            Document::from(with(
+                u16_image(),
+                &(0..40)
+                    .map(|i| lit(&format!("K{i}"), "1"))
+                    .collect::<Vec<_>>(),
+            )),
+        ),
+        (
+            "hdus_per_advance",
+            limits(|l| l.hdus_per_advance = 0).with_fits_layout(FitsLayout::Extensions),
+            document.clone(),
+        ),
+        (
+            "keyword_value_bytes",
+            limits(|l| l.keyword_value_bytes = 99),
+            Document::from(with(u16_image(), &[string("FOO", &"x".repeat(100))])),
+        ),
+    ];
+    for (cap, options, document) in &cases {
+        assert_eq!(notes(options, document), [*cap], "{cap}");
+        assert!(!options.plan(document).is_refused());
+        // One more and it fits.
+        let mut raised = options.limits;
+        match *cap {
+            "images_per_source" => raised.images_per_source += 1,
+            "total_samples" => raised.total_samples += 1,
+            "decoded_output_bytes" => raised.decoded_output_bytes += 1,
+            "materialized_bytes" => raised.materialized_bytes += 1,
+            "skipped_block_bytes" => raised.skipped_block_bytes += 1,
+            "fits_header_cards" => raised.fits_header_cards += 1,
+            "fits_header_bytes" => raised.fits_header_bytes += 2880,
+            "hdus_per_advance" => raised.hdus_per_advance += 1,
+            _ => raised.keyword_value_bytes += 1,
+        }
+        let raised = options.clone().with_limits(raised);
+        assert_eq!(notes(&raised, document), Vec::<String>::new(), "{cap}");
+    }
+    // The reader reads a header's first block whatever its cap.
+    assert_eq!(
+        notes(&limits(|l| l.fits_header_bytes = 80), &document),
+        Vec::<String>::new()
+    );
+    // A primary that holds the image advances over nothing.
+    assert_eq!(
+        notes(&limits(|l| l.hdus_per_advance = 0), &document),
+        Vec::<String>::new()
+    );
+}
+
+/// The excesses the defaults meet: more than 256 images, a 549-megapixel image, a string of
+/// more than 4096 cards. Each is a note and the write proceeds; a caller that reads with raised
+/// limits passes them and gets none.
+#[test]
+fn the_defaults_meet_the_callers_data() {
+    let many = {
+        let mut document = Document::from(image(SampleFormat::U8, 1));
+        for _ in 0..256 {
+            document.push(image(SampleFormat::U8, 1));
+        }
+        document
+    };
+    assert_eq!(notes(&fits(Strict), &many), ["images_per_source"]);
+    let big = Document::from(ImageSpec::new(27_000, 20_334, 3, SampleFormat::U16).expect("sizes"));
+    let got = notes(&fits(Strict), &big);
+    assert!(got.contains(&"total_samples".to_owned()), "{got:?}");
+    assert!(got.contains(&"decoded_output_bytes".to_owned()), "{got:?}");
+    let long = Document::from(with(u16_image(), &[string("FOO", &"x".repeat(67 * 4200))]));
+    let got = notes(&fits(Strict), &long);
+    assert!(got.contains(&"fits_header_cards".to_owned()), "{got:?}");
+    let mut raised = Limits::default();
+    raised.images_per_source = 1 << 20;
+    raised.total_samples = u64::MAX;
+    raised.decoded_output_bytes = u64::MAX;
+    raised.materialized_bytes = u64::MAX;
+    raised.skipped_block_bytes = u64::MAX;
+    raised.fits_header_cards = u32::MAX;
+    raised.fits_header_bytes = u64::MAX;
+    raised.keyword_value_bytes = u64::MAX;
+    for document in [&many, &big, &long] {
+        let options = fits(Strict).with_limits(raised);
+        assert_eq!(notes(&options, document), Vec::<String>::new());
+    }
+}
+
+/// A header's length depends on its record count only, so every header size is known at plan
+/// time: a `CONTINUE` chain is counted record by record.
+#[test]
+fn a_header_is_counted_record_by_record() {
+    let base = records(&fits(Strict), &Document::from(u16_image()));
+    for (length, chain) in [(68, 1), (69, 2), (134, 2), (135, 3)] {
+        let document = Document::from(with(u16_image(), &[string("FOO", &"x".repeat(length))]));
+        assert_eq!(records(&fits(Strict), &document), base + chain, "{length}");
+    }
+    let checksum = fits(Strict).with_fits_checksum(true);
+    assert_eq!(records(&checksum, &Document::from(u16_image())), base + 2);
+}
