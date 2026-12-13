@@ -1,16 +1,19 @@
 # Examples
 
-Seven programs, simplest first. Each takes a frame path on the command line and works on both
-FITS and XISF — that is the point of most of them.
+Two ladders, simplest first. The reading programs each take a frame path on the command line
+and work on both FITS and XISF — that is the point of most of them. The writing programs
+continue the numbering; `09_lossless_query` takes no argument and writes nothing.
 
 ```sh
 cargo run --release --example 01_header -- /path/to/frame.fits
 ```
 
-The files are in `examples/read/`, one program each. Cargo discovers examples in `examples/`
-itself and not a level down, so every file has an `[[example]]` table in `Cargo.toml` naming
-its path and the direction it needs: these seven need the `read` feature, which is on by
-default. A file with no table would never be built, and a check fails on one.
+The files are in `examples/read/` and `examples/write/`, one program each. Cargo discovers
+examples in `examples/` itself and not a level down, so every file has an `[[example]]` table in
+`Cargo.toml` naming its path and the direction it needs: `read` for `01` to `07`, `write` for
+`09`. A table names a direction and never a format: with a format compiled out, a plan for it is
+refused with `Cause::Build`, and the example prints that finding and stops. A file with no table
+would never be built, and a check fails on one.
 
 Build `--release` for anything that touches pixels. The debug profile decodes megapixel frames
 slowly enough to be misleading about this crate's speed.
@@ -24,6 +27,7 @@ slowly enough to be misleading about this crate's speed.
 | `05_streaming` | Tier 3: chunked delivery, `Reader::normalizer` plus `Chunk::normalize_into` to assemble normalized `f32` from chunks, and `Reader::sequential` over a pipe. Reads `granularity()` first to decide whether streaming buys anything, and on a file checks the assembled buffer against `read_image_into` bit for bit. |
 | `06_untrusted` | `Limits` through `DecodeOptions`, and the error classes — the shape to use for input you did not produce. |
 | `07_channels_and_bounds` | `select_channel`, and `set_bounds` as the escape hatch for a frame whose range the file does not state. |
+| `09_lossless_query` | Ask before writing, with no sink in the file: a float image for XISF with no `bounds` (refused, and the finding names both corrections), the same with `bounds`, and an image with properties for FITS (not refused, not metadata-lossless, each loss listed). Then the four losslessness predicates, `require_lossless` turning the third into an error, and `residency` for both sink kinds. |
 
 ## What they are trying to teach
 
@@ -45,6 +49,9 @@ slowly enough to be misleading about this crate's speed.
   pixel is read.
 - **`Limits` is the knob for hostile input.** The defaults are sized for frames you produced.
   `06` shows which ones matter and why.
+- **The writer writes what the caller states, and says what it cannot.** `plan` answers before
+  a file exists, and every loss is listed with its item and its cause. `residency` is to a
+  writer what `granularity()` is to a reader: what the write holds, asked first.
 
 ## CI, and what is not in it
 
@@ -53,9 +60,11 @@ contract on the public surface: nothing else in the pipeline fails when an API a
 demonstrates gets renamed, because `cargo test` does not build examples and a doc comment
 cannot call a method.
 
-CI does not *run* them, because running them needs a frame, and real frames are not in the
-repository. So an example can compile and still be wrong the moment it meets a file, and the
-half of the contract that catches that is maintainer-local:
+CI does not *run* the reading examples, because running them needs a frame, and real frames
+are not in the repository. `09_lossless_query` needs none and takes no argument, so the corpus
+sweep below leaves it out; it runs as `cargo run --example 09_lossless_query`. So a reading
+example can compile and still be wrong the moment it meets a file, and the half of the contract
+that catches that is maintainer-local:
 
 ```sh
 ASTROFRAME_CORPUS=/path/to/corpus tools/run-examples.sh

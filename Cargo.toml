@@ -119,6 +119,11 @@ name = "07_channels_and_bounds"
 path = "examples/read/07_channels_and_bounds.rs"
 required-features = ["read"]
 
+[[example]]
+name = "09_lossless_query"
+path = "examples/write/09_lossless_query.rs"
+required-features = ["write"]
+
 [profile.test]
 opt-level = 2
 
