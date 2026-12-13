@@ -333,6 +333,9 @@ mod diff {
         ExtraProperties(Option<usize>),
         /// `Subject::Document`, on no image.
         Document,
+        /// A `Metadata` property the XISF writer generates and the document does not state:
+        /// named only by a document `Note` whose detail names its identifier.
+        Generated(&'static str),
         /// `Subject::Setting(name)`.
         Setting(&'static str),
     }
@@ -728,20 +731,22 @@ mod diff {
             );
         }
         if target == Format::Xisf {
-            // The writer generates its `XISF:` properties ahead of the document's.
+            // The writer generates its `XISF:` properties ahead of the document's, and each
+            // one the document does not state is a statement the writer originates: a
+            // difference of its own, which only a `Note` about that identifier names.
             let stated = |id: &str| planned.properties().iter().any(|p| p.id() == id);
-            let generated = reread
-                .properties()
-                .iter()
-                .filter(|p| p.id().starts_with("XISF:Creat") && !stated(p.id()))
-                .count();
-            if generated > 0 {
-                push(
-                    Loss::Restated,
-                    Category::Properties,
-                    Address::Document,
-                    format!("the reread holds {generated} generated Metadata properties"),
-                );
+            for p in reread.properties() {
+                let Some(&id) = GENERATED.iter().find(|id| **id == p.id()) else {
+                    continue;
+                };
+                if !stated(id) {
+                    push(
+                        Loss::Restated,
+                        Category::Properties,
+                        Address::Generated(id),
+                        format!("the reread holds the generated {id}"),
+                    );
+                }
             }
         }
         for (i, (p, q)) in planned.images().iter().zip(reread.images()).enumerate() {

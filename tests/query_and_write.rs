@@ -342,6 +342,8 @@ mod the_comparison_rules {
     use astroframe::{Cause, Effect, Property, PropertyType, Subject};
     use astroframe::{Document, Format, ImageSpec, Keyword, SampleFormat, WriteOptions, WritePlan};
 
+    #[cfg(feature = "xisf")]
+    use super::common::roundtrip::Category;
     use super::common::roundtrip::{Address, Difference, Loss, Native, assert_crossed_samples};
 
     fn options(format: Format) -> WriteOptions {
@@ -813,5 +815,56 @@ mod the_comparison_rules {
         assert!(lost(&diff).is_empty(), "{diff:?}");
         assert_eq!(restated(&diff), restated(&alone_diff) + 1, "{diff:?}");
         assert_eq!(notes(&plan), notes(&alone) + 1, "{}", plan.report());
+    }
+
+    /// Every `XISF:` property the writer generates and the document does not state is a
+    /// difference of its own, restated at the document, and only a `Note` that names that
+    /// identifier names it: a `Note` about another generated property does not.
+    #[cfg(feature = "xisf")]
+    #[test]
+    fn every_generated_property_is_a_difference_its_own_note_names() {
+        let written = Document::from(u16_image());
+        let (plan, diff) = differences(Format::Xisf, &written, &written);
+        assert!(lost(&diff).is_empty(), "{diff:?}");
+        for id in [
+            "XISF:CreationTime",
+            "XISF:CreatorApplication",
+            "XISF:CreatorModule",
+        ] {
+            assert_eq!(
+                at(&diff, &Address::Generated(id)),
+                [Loss::Restated],
+                "{id}: {diff:?}"
+            );
+        }
+        assert!(super::common::agree::unnamed(&plan, &diff).is_empty());
+        // `XISF:CreatorOS` is generated only when stated, so this plan has no `Note` about it,
+        // and its document `Note`s about the other three do not name it.
+        let originated = Difference {
+            loss: Loss::Restated,
+            category: Category::Properties,
+            address: Address::Generated("XISF:CreatorOS"),
+            what: "the reread holds XISF:CreatorOS".to_owned(),
+        };
+        let originated = [originated];
+        assert_eq!(
+            super::common::agree::unnamed(&plan, &originated).len(),
+            1,
+            "{}",
+            plan.report()
+        );
+        // A property the document states under a generated identifier is compared as stated,
+        // and is no generated difference.
+        let mut stated = written.clone();
+        stated.properties_mut().push(Property::new(
+            "XISF:CreatorModule",
+            PropertyType::String,
+            concat!("astroframe ", env!("CARGO_PKG_VERSION")),
+        ));
+        let (_, diff) = differences(Format::Xisf, &stated, &stated);
+        assert!(
+            at(&diff, &Address::Generated("XISF:CreatorModule")).is_empty(),
+            "{diff:?}"
+        );
     }
 }

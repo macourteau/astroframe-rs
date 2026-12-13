@@ -149,6 +149,11 @@ fn names(finding: &Finding, difference: &Difference) -> bool {
         }
         (Address::ExtraProperties(scope), Subject::Property(_)) => finding.image() == *scope,
         (Address::Document, Subject::Document) => finding.image().is_none(),
+        // A generated property has no subject of its own: the plan's `Note` on the document
+        // names it by its identifier.
+        (Address::Generated(id), Subject::Document) => {
+            finding.image().is_none() && finding.detail().contains(&format!("`{id}`"))
+        }
         (Address::Setting(name), Subject::Setting(s)) => s == *name,
         _ => false,
     };
