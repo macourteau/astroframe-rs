@@ -1,4 +1,4 @@
-//! Stations 1 and 2 of the write validation order: one test per step, named for it, that trips
+//! The three stations of the write validation order: one test per step, named for it, that trips
 //! it alone; the two-fault tests that pin which fault a document with two reports first, by the
 //! opener's class and both findings; a plan per target with a fault at every step, listed in
 //! step order; the findings an item and the document carry once; the predicates over the
@@ -4390,5 +4390,382 @@ fn a_value_read_from_a_file_refuses_only_at_a_skip_step() {
     }
     for row in want {
         assert!(seen.contains(row), "{row} not raised: {seen:?}");
+    }
+}
+
+// ------------------------------------------------------------------ station 3
+
+/// The writer's checks, one test each, named for its step: each trips its check alone, returns
+/// `InvalidRequest` with no call made on the sink and the writer's state kept, and the
+/// corrected calls then give the bytes of a write without the misuse. The two-fault tests pin
+/// the order.
+#[cfg(feature = "fits")]
+mod station_3 {
+    use super::*;
+    use astroframe::{FeedOrder, SampleSlice, Writer};
+    use common::sinks::{Failing, Log, Recording};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const POISONED: &str = "invalid request: this writer failed earlier and cannot continue";
+
+    fn spec(width: u32, height: u32, channels: u32, order: FeedOrder) -> ImageSpec {
+        ImageSpec::new(width, height, channels, SampleFormat::U16)
+            .expect("sizes")
+            .with_feed_order(order)
+    }
+
+    fn planar() -> Document {
+        Document::from(spec(5, 3, 2, FeedOrder::Planar))
+    }
+
+    fn interleaved() -> Document {
+        Document::from(spec(5, 3, 2, FeedOrder::RowInterleaved))
+    }
+
+    fn open(document: &Document) -> (Writer<Recording>, Rc<RefCell<Log>>) {
+        let (sink, log) = Recording::new();
+        let writer = WriteOptions::new(Format::Fits)
+            .plan(document)
+            .sequential(sink)
+            .expect("opens");
+        (writer, log)
+    }
+
+    /// The samples of a 5 × 3 × 2 image, each different.
+    fn samples() -> Vec<u16> {
+        (0..30).map(|i| i * 2027 + 1).collect()
+    }
+
+    /// The document's images written whole on a fresh writer: what a misused writer must end
+    /// up holding.
+    fn clean(document: &Document) -> Vec<u8> {
+        let (mut writer, log) = open(document);
+        for _ in document.images() {
+            writer
+                .write_image(SampleSlice::U16(&samples()))
+                .expect("writes");
+        }
+        writer.finish().expect("finishes");
+        log.borrow().bytes.clone()
+    }
+
+    /// The runs of the rest of the current image, in `order`: rows of channel 0 and channel 1
+    /// in turn under `RowInterleaved`, at their channel-planar offsets.
+    fn rest(writer: &mut Writer<Recording>, order: FeedOrder) {
+        let all = samples();
+        while writer.remaining() > 0 {
+            let done = 30 - writer.remaining();
+            let (offset, length) = match order {
+                FeedOrder::RowInterleaved => {
+                    let (row, channel, column) = (done / 10, (done % 10) / 5, done % 5);
+                    (channel * 15 + row * 5 + column, 5 - column)
+                }
+                _ => (done, writer.remaining()),
+            };
+            writer
+                .write_at(offset, SampleSlice::U16(&all[offset..offset + length]))
+                .expect("the next run");
+        }
+    }
+
+    /// Runs `misuse` after `before` on a fresh writer: it must be `InvalidRequest` with no call
+    /// on the sink and the writer's state kept. The rest of the document then goes in whole
+    /// or in runs, and the file must be byte-identical to one written without the misuse.
+    /// Returns the error text.
+    fn trips(
+        document: &Document,
+        before: impl FnOnce(&mut Writer<Recording>),
+        misuse: impl FnOnce(&mut Writer<Recording>) -> astroframe::Result<()>,
+    ) -> String {
+        let (mut writer, log) = open(document);
+        before(&mut writer);
+        let state = (writer.image_index(), writer.remaining());
+        let calls = log.borrow().calls.len();
+        let error = misuse(&mut writer).expect_err("a misuse");
+        assert_eq!(kind(&error), "InvalidRequest", "{error}");
+        let text = error.to_string();
+        assert_eq!(
+            log.borrow().calls.len(),
+            calls,
+            "{text}: the sink was called"
+        );
+        assert_eq!((writer.image_index(), writer.remaining()), state, "{text}");
+        rest(&mut writer, document.images()[0].feed_order());
+        writer.finish().expect("the corrected writer finishes");
+        assert_eq!(
+            log.borrow().bytes,
+            clean(document),
+            "{text}: the bytes moved"
+        );
+        text
+    }
+
+    fn nothing(_: &mut Writer<Recording>) {}
+
+    fn first_run(writer: &mut Writer<Recording>) {
+        writer
+            .write_at(0, SampleSlice::U16(&samples()[..3]))
+            .expect("the first run");
+    }
+
+    #[test]
+    fn step_3_1_a_poisoned_writer_refuses_every_call() {
+        let document = planar();
+        let mut writer = WriteOptions::new(Format::Fits)
+            .plan(&document)
+            .sequential(Failing::after(2880))
+            .expect("the header fits");
+        let error = writer
+            .write_image(SampleSlice::U16(&samples()))
+            .expect_err("the sink is full");
+        assert_eq!(kind(&error), "Io");
+        for result in [
+            writer.write_image(SampleSlice::U16(&samples())),
+            writer.write_at(0, SampleSlice::U16(&samples())),
+            writer.write_at(7, SampleSlice::U8(&[1])),
+            writer.write_at(0, SampleSlice::U16(&[])),
+        ] {
+            let error = result.expect_err("poisoned");
+            assert_eq!(kind(&error), "InvalidRequest");
+            assert_eq!(error.to_string(), POISONED);
+        }
+        let error = writer.finish().expect_err("poisoned");
+        assert_eq!(error.to_string(), POISONED);
+    }
+
+    #[test]
+    fn step_3_2_samples_after_the_last_image() {
+        let document = planar();
+        let whole = |w: &mut Writer<Recording>| {
+            w.write_image(SampleSlice::U16(&samples())).expect("writes");
+            assert_eq!((w.image_index(), w.remaining()), (None, 0));
+        };
+        let text = trips(&document, whole, |w| {
+            w.write_image(SampleSlice::U16(&samples()))
+        });
+        assert_eq!(
+            text,
+            "invalid request: write_image: every image is complete; expected no more samples"
+        );
+        trips(&document, whole, |w| w.write_at(30, SampleSlice::U16(&[1])));
+        trips(&document, whole, |w| w.write_at(0, SampleSlice::U16(&[])));
+    }
+
+    #[test]
+    fn step_3_3_samples_not_of_the_supplied_format() {
+        let document = planar();
+        let text = trips(&document, nothing, |w| {
+            w.write_image(SampleSlice::I16(&[0; 30]))
+        });
+        // The supplied format, and the written and stored ones because they differ from it.
+        assert_eq!(
+            text,
+            "invalid request: write_image: samples of I16; expected U16, the format image 0 was \
+             described with (written as U16 and stored as I16)"
+        );
+        trips(&document, first_run, |w| {
+            w.write_at(3, SampleSlice::U8(&[0; 3]))
+        });
+        // An image whose format is stored as supplied names it alone.
+        let spec = ImageSpec::new(5, 3, 2, SampleFormat::F32).expect("sizes");
+        let (mut writer, _) = open(&Document::from(spec));
+        let error = writer
+            .write_image(SampleSlice::F64(&[0.0; 30]))
+            .expect_err("a misuse");
+        assert_eq!(
+            error.to_string(),
+            "invalid request: write_image: samples of F64; expected F32, the format image 0 was \
+             described with"
+        );
+    }
+
+    #[test]
+    fn step_3_4_write_image_after_write_at_began_the_image() {
+        let text = trips(&planar(), first_run, |w| {
+            w.write_image(SampleSlice::U16(&samples()))
+        });
+        assert!(text.starts_with("invalid request: write_image: "), "{text}");
+        assert!(text.ends_with("; expected write_at at offset 3"), "{text}");
+    }
+
+    #[test]
+    fn step_3_4_a_length_that_is_not_the_sample_count() {
+        for length in [0, 29, 31] {
+            let text = trips(&planar(), nothing, |w| {
+                w.write_image(SampleSlice::U16(&vec![0; length]))
+            });
+            assert_eq!(
+                text,
+                format!(
+                    "invalid request: write_image: {length} samples; expected 30, the sample \
+                     count of image 0"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn step_3_5_an_offset_that_is_not_the_next_in_the_feed_order() {
+        for offset in [0, 2, 4, 30, usize::MAX] {
+            let text = trips(&planar(), first_run, |w| {
+                w.write_at(offset, SampleSlice::U16(&[1]))
+            });
+            assert_eq!(
+                text,
+                format!(
+                    "invalid request: write_at: offset {offset} is not the next sample of image \
+                     0 in Planar order; expected 3"
+                )
+            );
+        }
+        // Row-interleaved: after row 0 of channel 0 comes row 0 of channel 1, at its planar
+        // offset, and not the planar sample after the run.
+        let row = |w: &mut Writer<Recording>| {
+            w.write_at(0, SampleSlice::U16(&samples()[..5]))
+                .expect("row 0 of channel 0");
+        };
+        let text = trips(&interleaved(), row, |w| {
+            w.write_at(5, SampleSlice::U16(&samples()[5..10]))
+        });
+        assert!(
+            text.ends_with("in RowInterleaved order; expected 15"),
+            "{text}"
+        );
+        // An empty run is checked like any other.
+        trips(&planar(), first_run, |w| {
+            w.write_at(4, SampleSlice::U16(&[]))
+        });
+    }
+
+    #[test]
+    fn step_3_5_a_run_past_the_end_of_the_image() {
+        let text = trips(&planar(), first_run, |w| {
+            w.write_at(3, SampleSlice::U16(&[0; 28]))
+        });
+        assert_eq!(
+            text,
+            "invalid request: write_at: a run of 28 samples at offset 3 goes past the end of \
+             image 0; expected at most 27"
+        );
+    }
+
+    #[test]
+    fn step_3_5_a_run_across_a_boundary_the_feed_order_does_not_allow() {
+        let text = trips(&interleaved(), first_run, |w| {
+            w.write_at(3, SampleSlice::U16(&[0; 3]))
+        });
+        assert_eq!(
+            text,
+            "invalid request: write_at: a run of 3 samples at offset 3 goes past the end of row \
+             0 of channel 0 of image 0 in RowInterleaved order; expected at most 2"
+        );
+        // A planar run crosses rows and channels freely.
+        let (mut writer, _) = open(&planar());
+        writer
+            .write_at(0, SampleSlice::U16(&samples()[..17]))
+            .expect("across a row and a channel");
+        writer
+            .write_at(17, SampleSlice::U16(&samples()[17..]))
+            .expect("the rest");
+        writer.finish().expect("finishes");
+    }
+
+    #[test]
+    fn step_3_6_finish_on_an_incomplete_image() {
+        let (mut writer, log) = open(&planar());
+        first_run(&mut writer);
+        assert_eq!((writer.image_index(), writer.remaining()), (Some(0), 27));
+        let calls = log.borrow().calls.len();
+        let error = writer.finish().expect_err("incomplete");
+        assert_eq!(kind(&error), "InvalidRequest");
+        assert_eq!(
+            error.to_string(),
+            "invalid request: finish: image 0 is incomplete, 27 of its 30 samples are still \
+             owed; expected every image complete"
+        );
+        assert_eq!(log.borrow().calls.len(), calls, "finish wrote");
+        // Before any sample, too.
+        let (writer, _) = open(&planar());
+        assert_eq!(writer.remaining(), 30);
+        assert_eq!(
+            kind(&writer.finish().expect_err("incomplete")),
+            "InvalidRequest"
+        );
+    }
+
+    /// An empty run at the expected offset does nothing: no call on the sink, no change of
+    /// state, and the bytes are those of a write without it.
+    #[test]
+    fn an_empty_run_at_the_expected_offset_does_nothing() {
+        for document in [planar(), interleaved()] {
+            let (mut writer, log) = open(&document);
+            let calls = log.borrow().calls.len();
+            writer.write_at(0, SampleSlice::U16(&[])).expect("empty");
+            first_run(&mut writer);
+            writer.write_at(3, SampleSlice::U16(&[])).expect("empty");
+            assert_eq!(writer.remaining(), 27);
+            assert_eq!(
+                log.borrow().calls.len(),
+                calls,
+                "the first run is still held"
+            );
+            rest(&mut writer, document.images()[0].feed_order());
+            writer.finish().expect("finishes");
+            assert_eq!(log.borrow().bytes, clean(&document));
+        }
+        // Not even the header of an image whose first samples have not arrived.
+        let document = Document::from(spec(5, 3, 2, FeedOrder::Planar));
+        let mut two = document.clone();
+        two.push(spec(5, 3, 2, FeedOrder::Planar));
+        let (mut writer, log) = open(&two);
+        writer
+            .write_image(SampleSlice::U16(&samples()))
+            .expect("image 0");
+        let calls = log.borrow().calls.len();
+        writer.write_at(0, SampleSlice::U16(&[])).expect("empty");
+        assert_eq!(
+            log.borrow().calls.len(),
+            calls,
+            "the empty run wrote a header"
+        );
+        writer
+            .write_image(SampleSlice::U16(&samples()))
+            .expect("image 1");
+        writer.finish().expect("finishes");
+        assert_eq!(log.borrow().bytes, clean(&two));
+    }
+
+    /// Two faults in one call: the earlier step is the one reported.
+    #[test]
+    fn station_3_reports_the_first_of_two_faults() {
+        let whole = |w: &mut Writer<Recording>| {
+            w.write_image(SampleSlice::U16(&samples())).expect("writes");
+        };
+        // 2 before 3: complete, and the wrong variant.
+        let text = trips(&planar(), whole, |w| {
+            w.write_image(SampleSlice::U8(&[0; 3]))
+        });
+        assert!(text.contains("every image is complete"), "{text}");
+        // 3 before 4: the wrong variant, and the wrong length.
+        let text = trips(&planar(), nothing, |w| {
+            w.write_image(SampleSlice::U8(&[0; 3]))
+        });
+        assert!(text.contains("samples of U8"), "{text}");
+        // 3 before 5: the wrong variant at the wrong offset.
+        let text = trips(&planar(), first_run, |w| {
+            w.write_at(9, SampleSlice::U8(&[0]))
+        });
+        assert!(text.contains("samples of U8"), "{text}");
+        // 4 before 4: begun, and the wrong length.
+        let text = trips(&planar(), first_run, |w| {
+            w.write_image(SampleSlice::U16(&[0; 3]))
+        });
+        assert!(text.contains("partly written"), "{text}");
+        // 5: the wrong offset before a run past the end.
+        let text = trips(&planar(), first_run, |w| {
+            w.write_at(4, SampleSlice::U16(&[0; 40]))
+        });
+        assert!(text.contains("expected 3"), "{text}");
     }
 }

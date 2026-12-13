@@ -17,6 +17,10 @@
 #[cfg(feature = "read")]
 pub mod xisf;
 
+// Sinks that record, fail or misbehave, for the writer's tests.
+#[cfg(feature = "write")]
+pub mod sinks;
+
 // Documents and options for the property test of the write validation order.
 #[cfg(feature = "write")]
 pub mod generate;
