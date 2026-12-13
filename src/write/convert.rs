@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::Change;
 use super::plan::{Item, display_bits};
 use crate::header::{Format, Geometry};
-use crate::metadata::{Keyword, Property, PropertyValue, Resolution, ValueKind};
+use crate::metadata::{BlockBytes, Keyword, Property, PropertyValue, Resolution, ValueKind};
 use crate::normalize::{SampleRange, Scaling};
 use crate::spec::{Document, ImageSpec};
 
@@ -226,13 +226,22 @@ impl Eq for PropertyTuple<'_> {}
 /// untouched block costs nothing.
 fn same_value(a: &PropertyValue, b: &PropertyValue) -> bool {
     match (a, b) {
-        (PropertyValue::Bytes(a), PropertyValue::Bytes(b)) => {
-            Arc::ptr_eq(&a.shared, &b.shared)
-                || (a.dimensions(), a.byte_order(), a.as_slice())
-                    == (b.dimensions(), b.byte_order(), b.as_slice())
-        }
+        (PropertyValue::Bytes(a), PropertyValue::Bytes(b)) => same_bytes(a, b, |a, b| {
+            (a.dimensions(), a.byte_order(), a.as_slice())
+                == (b.dimensions(), b.byte_order(), b.as_slice())
+        }),
         (a, b) => a == b,
     }
+}
+
+/// Two blocks are one allocation, or `read` compares them: `read` is the only place a block's
+/// contents are reached, and it is not called for shared storage.
+fn same_bytes(
+    a: &BlockBytes,
+    b: &BlockBytes,
+    read: impl FnOnce(&BlockBytes, &BlockBytes) -> bool,
+) -> bool {
+    Arc::ptr_eq(&a.shared, &b.shared) || read(a, b)
 }
 
 /// A keyword as the tuple `(name, value text, value kind, comment)`. The origin tag is the
@@ -382,28 +391,38 @@ struct ConvertShape;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata::{BlockBytes, BlockDimensions, ByteOrder, PropertyType};
+    use crate::metadata::{BlockDimensions, ByteOrder, PropertyType};
 
-    /// Shared storage is compared by pointer before contents, so an untouched block is not read
-    /// however large it is: a hundred comparisons of one 64 MiB block take no measurable time,
-    /// where reading it a hundred times takes most of a second.
+    fn block(bytes: Vec<u8>) -> BlockBytes {
+        let length = bytes.len() as u64;
+        BlockBytes::new(bytes, BlockDimensions::Vector { length }, ByteOrder::Little)
+    }
+
+    /// Shared storage is compared by pointer before contents: the reader of the contents is not
+    /// called for a block and its clone, and is called for two allocations, which `same_value`
+    /// then compares by dimensions, byte order and bytes.
     #[test]
     fn an_untouched_block_is_not_read() {
-        let bytes = BlockBytes::new(
-            vec![0; 64 << 20],
-            BlockDimensions::Vector { length: 64 << 20 },
-            ByteOrder::Little,
-        );
-        let property = Property::block("P:big", PropertyType::UI8Vector, bytes);
-        let copy = property.clone();
-        let started = std::time::Instant::now();
-        for _ in 0..100 {
-            assert!(same_value(property.value(), copy.value()));
-        }
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(20),
-            "{elapsed:?}"
-        );
+        let shared = block(vec![1, 2, 3]);
+        let clone = shared.clone();
+        assert!(same_bytes(&shared, &clone, |_, _| panic!(
+            "read a shared block"
+        )));
+        let mut reads = 0;
+        let other = block(vec![1, 2, 3]);
+        assert!(!same_bytes(&shared, &other, |_, _| {
+            reads += 1;
+            false
+        }));
+        assert_eq!(reads, 1);
+        let property = |bytes| Property::block("P:b", PropertyType::UI8Vector, block(bytes));
+        assert!(same_value(
+            property(vec![1, 2, 3]).value(),
+            property(vec![1, 2, 3]).value()
+        ));
+        assert!(!same_value(
+            property(vec![1, 2, 3]).value(),
+            property(vec![1, 2, 4]).value()
+        ));
     }
 }
