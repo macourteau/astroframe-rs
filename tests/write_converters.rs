@@ -1699,3 +1699,54 @@ fn three_descriptions_of_one_set_of_images_agree() {
         }
     }
 }
+
+/// The supplied and written formats differ only when a conversion applies, which the
+/// `Converted` finding on the samples says: `normalize` over an `F32` image converts and keeps
+/// `F32`. The written and stored formats differ exactly under the flip.
+#[test]
+fn the_formats_of_a_report_differ_only_for_their_reasons() {
+    let same_type = SampleConverter::new("same-type", |image, _| match image.sample_format() {
+        SampleFormat::F32 => Conversion::map(|v: f32| v * 2.0),
+        _ => Conversion::unchanged(),
+    });
+    let converters = [
+        None,
+        Some(SampleConverter::normalize()),
+        Some(SampleConverter::physical_f32()),
+        Some(SampleConverter::physical_f64().where_refused()),
+        Some(same_type),
+    ];
+    let mut kept_by_a_conversion = false;
+    for target in targets() {
+        for converter in &converters {
+            for format in FORMATS {
+                for pair in pairs(format) {
+                    let mut i = described(format, pair);
+                    i.bounds = Some(range(0.0, 1.0));
+                    let mut options = WriteOptions::new(target);
+                    if let Some(c) = converter {
+                        options = options.with_sample_converter(c.clone());
+                    }
+                    let plan = options.plan(&Document::from(i));
+                    let case = format!("{target:?} {converter:?} {format:?} {pair:?}");
+                    let report = &plan.report().images()[0];
+                    let converted = samples_answer(&plan) == Some((Effect::Converted, None));
+                    if report.written_format() != report.supplied_format() {
+                        assert!(converted, "{case}");
+                    }
+                    if converter.is_none() {
+                        assert_eq!(report.written_format(), report.supplied_format(), "{case}");
+                    }
+                    kept_by_a_conversion |=
+                        converted && report.written_format() == report.supplied_format();
+                    assert_eq!(
+                        report.written_format() != report.stored_format(),
+                        report.unsigned_offset(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(kept_by_a_conversion, "a conversion that keeps its type");
+}
