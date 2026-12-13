@@ -2809,7 +2809,11 @@ fn a_commentary_name_of_kind_other_writes_its_value_as_stated() {
         let document = Document::from(spec);
         let plan = plan(&written::stated(Lenient), &document);
         // The reader reports it as commentary: the plan says so.
-        assert!(on(&plan, Some(0), 0).contains(&ALTERED_TF), "{}", plan.report());
+        assert!(
+            on(&plan, Some(0), 0).contains(&ALTERED_TF),
+            "{}",
+            plan.report()
+        );
         let text = written::header(&written::unit(&written::stated(Lenient), &document));
         let want = format!(r#"<FITSKeyword name="{name}" value="{value}" comment="c"/>"#);
         assert!(text.contains(&want), "{want} not in {text}");
