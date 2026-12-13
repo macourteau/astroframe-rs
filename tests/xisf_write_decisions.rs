@@ -1121,6 +1121,11 @@ fn image_attributes_the_setting_moves() {
             "uuid",
             Box::new(|s| s.uuid = Some(Arc::from("123E4567-E89B-42D3-A456-426614174000"))),
         ),
+        // Upper case where the variant digit is lower case: only the case refuses it.
+        (
+            "uuid",
+            Box::new(|s| s.uuid = Some(Arc::from("123E4567-E89B-42D3-a456-426614174000"))),
+        ),
         (
             "uuid",
             Box::new(|s| s.uuid = Some(Arc::from("123e4567-e89b-12d3-a456-426614174000"))),
