@@ -776,6 +776,18 @@ mod tests {
         for r in &laid.records {
             assert!(std::str::from_utf8(r).is_ok());
         }
+        // A window of blanks whose last character straddles the cut: no cut avoids the blanks,
+        // and the one taken is still on a character boundary.
+        let text = format!("{}é{}", " ".repeat(71), "b".repeat(10)).leak();
+        let laid = lay_out(&Card {
+            spans: true,
+            ..card(Name::Field("COMMENT"), Value::Commentary(text), None)
+        })
+        .unwrap();
+        assert!(!laid.recoverable);
+        for r in &laid.records {
+            assert!(std::str::from_utf8(r).is_ok());
+        }
     }
 
     #[test]

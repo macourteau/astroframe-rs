@@ -1121,8 +1121,12 @@ fn a_comment_with_no_room_is_not_written_alone() {
 /// paddings plan the same findings.
 #[test]
 fn padding_gives_way_and_is_no_finding() {
-    for comment_length in [55, 58, 59, 60, 61, 62] {
-        let keyword = string("FOO", "ab").with_comment(&"c".repeat(comment_length));
+    // `OBJECT` under `Strict` has no chain to fall back on: one record holds it or nothing.
+    for (name, comment_length) in [55, 58, 59, 60, 61, 62]
+        .into_iter()
+        .flat_map(|length| [("FOO", length), ("OBJECT", length)])
+    {
+        let keyword = string(name, "ab").with_comment(&"c".repeat(comment_length));
         let document = Document::from(with(u16_image(), &[keyword]));
         let eight = plan(&fits(Strict), &document);
         let natural = plan(
