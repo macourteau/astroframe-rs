@@ -6835,56 +6835,54 @@ mod tests {
         held(&base64_unit, &odd, 20, 0);
     }
 
-    #[cfg(any(feature = "fits", feature = "xisf"))]
+    /// FITS stores channels as planes; one channel has one order.
+    #[cfg(feature = "fits")]
     #[test]
-    fn runs_in_an_order_the_storage_does_not_have_are_accumulated() {
-        let rgb = spec(4, 4, 3);
+    fn fits_runs_in_an_order_the_storage_does_not_have_are_accumulated() {
         let s = 96;
-        // FITS stores channels as planes; one channel has one order.
-        #[cfg(feature = "fits")]
-        {
-            let fits = WriteOptions::new(Format::Fits);
-            let interleaved =
-                Document::from(rgb.clone().with_feed_order(FeedOrder::RowInterleaved));
+        let fits = WriteOptions::new(Format::Fits);
+        let interleaved = Document::from(spec(4, 4, 3).with_feed_order(FeedOrder::RowInterleaved));
+        assert_eq!(
+            residency(&fits, &interleaved, SinkKind::Seekable, Supply::Runs),
+            Residency::Image { bytes: R + s + H },
+            "a planar target fed rows"
+        );
+        assert_eq!(
+            residency(&fits, &interleaved, SinkKind::Seekable, Supply::Whole),
+            Residency::Streaming { bytes: R + H }
+        );
+        let gray = Document::from(spec(4, 4, 1).with_feed_order(FeedOrder::RowInterleaved));
+        assert_eq!(
+            residency(&fits, &gray, SinkKind::Seekable, Supply::Runs),
+            Residency::Streaming { bytes: R + H }
+        );
+    }
+
+    /// XISF stores `Normal` channels interleaved.
+    #[cfg(feature = "xisf")]
+    #[test]
+    fn xisf_runs_in_an_order_the_storage_does_not_have_are_accumulated() {
+        let s = 96;
+        let xisf = WriteOptions::new(Format::Xisf);
+        let mut normal = spec(4, 4, 3);
+        normal.pixel_storage = Some(PixelStorage::Normal);
+        let planar_feed = Document::from(normal.clone());
+        assert_eq!(
+            residency(&xisf, &planar_feed, SinkKind::Seekable, Supply::Runs),
+            Residency::Image {
+                bytes: R + s + h(&xisf, &planar_feed)
+            },
+            "Normal storage fed planes"
+        );
+        let row_feed = Document::from(normal.with_feed_order(FeedOrder::RowInterleaved));
+        for supply in SUPPLIES {
             assert_eq!(
-                residency(&fits, &interleaved, SinkKind::Seekable, Supply::Runs),
-                Residency::Image { bytes: R + s + H },
-                "a planar target fed rows"
-            );
-            assert_eq!(
-                residency(&fits, &interleaved, SinkKind::Seekable, Supply::Whole),
-                Residency::Streaming { bytes: R + H }
-            );
-            let gray = Document::from(spec(4, 4, 1).with_feed_order(FeedOrder::RowInterleaved));
-            assert_eq!(
-                residency(&fits, &gray, SinkKind::Seekable, Supply::Runs),
-                Residency::Streaming { bytes: R + H }
-            );
-        }
-        // XISF stores `Normal` channels interleaved.
-        #[cfg(feature = "xisf")]
-        {
-            let xisf = WriteOptions::new(Format::Xisf);
-            let mut normal = rgb.clone();
-            normal.pixel_storage = Some(PixelStorage::Normal);
-            let planar_feed = Document::from(normal.clone());
-            assert_eq!(
-                residency(&xisf, &planar_feed, SinkKind::Seekable, Supply::Runs),
-                Residency::Image {
-                    bytes: R + s + h(&xisf, &planar_feed)
+                residency(&xisf, &row_feed, SinkKind::Seekable, supply),
+                Residency::Streaming {
+                    bytes: R + 4 * 3 * 2 + h(&xisf, &row_feed)
                 },
-                "Normal storage fed planes"
+                "Normal storage fed rows holds one row of every channel"
             );
-            let row_feed = Document::from(normal.with_feed_order(FeedOrder::RowInterleaved));
-            for supply in SUPPLIES {
-                assert_eq!(
-                    residency(&xisf, &row_feed, SinkKind::Seekable, supply),
-                    Residency::Streaming {
-                        bytes: R + 4 * 3 * 2 + h(&xisf, &row_feed)
-                    },
-                    "Normal storage fed rows holds one row of every channel"
-                );
-            }
         }
     }
 
