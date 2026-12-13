@@ -35,8 +35,13 @@ const LOST_CONF: Shape = (Effect::NotWritten, Some(Cause::Conformance));
 const NONCONF: Shape = (Effect::NonConforming, Some(Cause::Conformance));
 const ALTERED_TF: Shape = (Effect::Altered, Some(Cause::TargetFormat));
 
+/// FITS options under `conformance`, with a stated creation time, as every test that compares
+/// written bytes has.
 fn fits(conformance: Conformance) -> WriteOptions {
-    WriteOptions::new(Format::Fits).with_conformance(conformance)
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    WriteOptions::new(Format::Fits)
+        .with_conformance(conformance)
+        .with_creation_time(time)
 }
 
 /// A one-channel `UInt16` image: stored as `BITPIX = 16` under Table 11's `BZERO = 32768`.

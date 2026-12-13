@@ -12,6 +12,7 @@
 mod common;
 
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
+use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
     Document, Effect, FeedOrder, FitsLayout, FitsStringPadding, Format, ImageSpec, Keyword,
@@ -40,8 +41,14 @@ const LAYOUTS: [FitsLayout; 3] = [
     FitsLayout::Extensions,
 ];
 
+/// FITS options with a stated creation time, as every test that compares written bytes has.
+fn fits() -> WriteOptions {
+    let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    WriteOptions::new(Format::Fits).with_creation_time(time)
+}
+
 fn summed() -> WriteOptions {
-    WriteOptions::new(Format::Fits).with_fits_checksum(true)
+    fits().with_fits_checksum(true)
 }
 
 // ------------------------------------------------------------------ the checker
@@ -752,7 +759,7 @@ fn a_callers_cards_are_never_the_values_written() {
     let document = Document::from(spec);
     let all = samples_for(&document, 6);
     for checksum in [false, true] {
-        let options = WriteOptions::new(Format::Fits).with_fits_checksum(checksum);
+        let options = fits().with_fits_checksum(checksum);
         let plan = plan(&options, &document);
         let notes = plan
             .report()
@@ -798,7 +805,7 @@ fn the_setting_changes_only_the_two_cards() {
             for padding in [FitsStringPadding::Eight, FitsStringPadding::Natural] {
                 let document = document(format, 2, true);
                 let all = samples_for(&document, 8);
-                let without = WriteOptions::new(Format::Fits)
+                let without = fits()
                     .with_fits_layout(layout)
                     .with_fits_string_padding(padding);
                 let with = without.clone().with_fits_checksum(true);

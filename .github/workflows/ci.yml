@@ -444,6 +444,46 @@ jobs:
               exit(/Declared::Logical\s*=>[^,\n]*\blex_logical\(/ ? 0 : 1)' \
             || fail "the Declared::Logical arm of src/write/plan.rs does not call lex_logical"
 
+          # The Table 11 flip is the sign-bit flip of FITS 4.0 §4.4.2.5, footnote 9: the most
+          # significant bit of each sample inverted, with no add or subtract. Adding 2^(n-1)
+          # gives the same bits mod 2^n, so no written output can tell the two apart and only
+          # the source can: `store` in src/write/samples.rs flips by `^ mask` and holds no
+          # arithmetic on a sample word, neither an operator nor a wrapping, overflowing,
+          # checked or saturating method. The function is read from its signature to the first
+          # closing brace in column 0, comments stripped.
+          store="$(sed 's|//.*||' src/write/samples.rs \
+                   | perl -0777 -ne 'print $1 if /(pub\(super\) fn store\b.*?\n\})/s')"
+          [ -n "$store" ] || fail "src/write/samples.rs has no store function"
+          printf '%s' "$store" | grep -qF 'let word = *sample ^ mask;' \
+            || fail "store in src/write/samples.rs does not flip a sample by XOR"
+          hits="$(printf '%s' "$store" \
+                  | grep -nE '[+]|-[^>]|\b(wrapping|overflowing|checked|saturating)_' || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "store in src/write/samples.rs does arithmetic on a sample"; }
+
+          # The flip is fused with the byte-order conversion in one pass (§ Streaming and
+          # memory): in `store` the XOR and `to_be_bytes` are in one loop body, and no other
+          # write file flips a sample or renders a sample's bytes. A second pass gives the same
+          # bytes, so this too is graded on the source. String literals are stripped with the
+          # comments, since a detail text may write a power as `2^30`.
+          printf '%s' "$store" | perl -0777 -ne '
+              exit(/for \([^)]*\) in [^{]*\{\s*let word = \*sample \^ mask;\s*match order \{[^}]*to_be_bytes/s ? 0 : 1)' \
+            || fail "store in src/write/samples.rs does not flip and order a sample in one loop body"
+          for f in $(git ls-files 'src/write/*.rs' | grep -vFx src/write/samples.rs); do
+            hits="$(sed 's|//.*||' "$f" | perl -0777 -pe 's/"(?:[^"\\]|\\.)*"//gs' \
+                    | grep -nE '\^|\bto_(be|le|ne)_bytes\b' || true)"
+            [ -z "$hits" ] || { echo "$f: $hits"; fail "$f flips a sample or renders sample bytes outside samples::store"; }
+          done
+
+          # Every test that compares written bytes states `creation_time`: the default reads the
+          # clock, so a comparison that passes on a FITS target today is a comparison of two
+          # clock readings the day a time-bearing field joins it. A write test file that
+          # compares a byte buffer names `creation_time`.
+          for f in $(git ls-files 'tests/*.rs' | xargs grep -lF 'WriteOptions'); do
+            grep -qE '\bbytes *[!=]=|[!=]= *\*?(reference|first)\b|assert_eq!\(bytes\[' "$f" || continue
+            grep -qF 'creation_time' "$f" \
+              || fail "$f compares written bytes and states no creation_time"
+          done
+
           echo "all grep-shaped criteria pass"
 
   deps-greps:
