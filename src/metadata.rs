@@ -525,6 +525,62 @@ pub enum PropertyType {
 }
 
 impl PropertyType {
+    /// The bytes one item of a vector or matrix type takes: the component width for a real type,
+    /// 1 to 16, and twice that for a complex type, 8 to 32 (§8.4.4.2), the same for a matrix as
+    /// for a vector. `None` for every other type, whose block has no length the type implies: a
+    /// `String`'s is the block's, and a type this crate does not define is read by no table.
+    #[cfg(all(feature = "xisf", any(feature = "read", feature = "write")))]
+    pub(crate) fn item_size(&self) -> Option<u8> {
+        use PropertyType as P;
+        match self {
+            P::I8Vector | P::UI8Vector | P::I8Matrix | P::UI8Matrix => Some(1),
+            P::I16Vector | P::UI16Vector | P::I16Matrix | P::UI16Matrix => Some(2),
+            P::I32Vector
+            | P::UI32Vector
+            | P::F32Vector
+            | P::I32Matrix
+            | P::UI32Matrix
+            | P::F32Matrix => Some(4),
+            P::I64Vector
+            | P::UI64Vector
+            | P::F64Vector
+            | P::C32Vector
+            | P::I64Matrix
+            | P::UI64Matrix
+            | P::F64Matrix
+            | P::C32Matrix => Some(8),
+            P::I128Vector
+            | P::UI128Vector
+            | P::F128Vector
+            | P::C64Vector
+            | P::I128Matrix
+            | P::UI128Matrix
+            | P::F128Matrix
+            | P::C64Matrix => Some(16),
+            P::C128Vector | P::C128Matrix => Some(32),
+            P::Boolean
+            | P::Int8
+            | P::UInt8
+            | P::Int16
+            | P::UInt16
+            | P::Int32
+            | P::UInt32
+            | P::Int64
+            | P::UInt64
+            | P::Int128
+            | P::UInt128
+            | P::Float32
+            | P::Float64
+            | P::Float128
+            | P::Complex32
+            | P::Complex64
+            | P::Complex128
+            | P::String
+            | P::TimePoint
+            | P::Other(_) => None,
+        }
+    }
+
     /// Classify a `type` attribute's text.
     ///
     /// Both a primary specification name and its alternate spelling resolve to the same
