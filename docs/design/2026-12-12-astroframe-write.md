@@ -3853,9 +3853,11 @@ checks no padding. What a reader forgives is asserted on the bytes by tests that
 27. **The query and the write agree.** A property test over 10,000 documents and options from the
     seeded generator of § Testing mechanics, under both settings, fails unless every row a plan can
     raise in § Errors → Write validation order and § Conformance occurred. A row only another build
-    or host can raise (step 1b, a case of step 2b whose feature the build has, the no-clock refusal
-    of step 2c) is outside the table of the build under test, and its own test in
-    `tests/write_validation.rs` grades it in the lane that has it. The first row needs no reader.
+    can raise (step 1b, a case of step 2b whose feature the build has) is outside the table of the
+    build under test, and its own test in `tests/write_validation.rs` grades it in the lane that has
+    it. The no-clock refusal of step 2c is outside the table too, and no lane runs tests on a host
+    without a clock: the unit test that plans with the clock constant forced grades it. The first
+    row needs no reader.
 
     | Property | Assertion |
     | --- | --- |
