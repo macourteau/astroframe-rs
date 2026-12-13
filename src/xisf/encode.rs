@@ -1057,6 +1057,65 @@ mod tests {
         }
     }
 
+    /// The text of `value` is what the reader's float parser reads back as the same bits.
+    fn assert_reparses(value: f64) {
+        let text = float(value);
+        let back = super::super::scalars::parse_float(&text);
+        assert_eq!(
+            back.map(f64::to_bits),
+            Some(value.to_bits()),
+            "{value:e} ({:#018x}) is written {text:?}",
+            value.to_bits()
+        );
+    }
+
+    /// The float formatter of `bounds`, `offset`, `Resolution` and `DisplayFunction` at each
+    /// boundary: both zeros, the subnormals, 0.1, 1/3, either side of 2^53, `MAX`, and the
+    /// four non-finite values `Lenient` writes.
+    #[test]
+    fn the_float_formatter_reparses_at_each_boundary() {
+        let boundaries = [
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE - f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            0.1,
+            1.0 / 3.0,
+            9_007_199_254_740_991.0,
+            9_007_199_254_740_993.0,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for value in boundaries {
+            assert_reparses(value);
+            assert_reparses(-value);
+        }
+    }
+
+    /// 2^20 bit patterns from a fixed xorshift seed, NaN payloads aside: a NaN is written as
+    /// one of two spellings, which state its sign and not its payload.
+    #[test]
+    fn the_float_formatter_reparses_seeded_patterns() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut finite = 0;
+        for _ in 0..1 << 20 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let value = f64::from_bits(state);
+            if value.is_nan() {
+                let back = super::super::scalars::parse_float(&float(value)).expect("a NaN");
+                assert!(back.is_nan());
+                assert_eq!(back.is_sign_negative(), value.is_sign_negative());
+                continue;
+            }
+            assert_reparses(value);
+            finite += 1;
+        }
+        assert!(finite > 1 << 19, "{finite} finite patterns");
+    }
+
     /// A time is its UTC civil date and time, the seconds truncated toward the earlier one, and a
     /// reading outside the years 0000 to 9999 is the nearer end of them.
     #[test]
