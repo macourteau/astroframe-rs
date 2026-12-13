@@ -139,6 +139,65 @@ fn step_1b_an_xisf_target_without_the_xisf_feature() {
     );
 }
 
+/// In a build without the target's format every opener, `write` and `write_file` return
+/// `Unsupported`, with no call on a recording sink and no file at the path.
+#[cfg(not(all(feature = "fits", feature = "xisf")))]
+fn every_opener_refuses(target: Format) {
+    use astroframe::SampleSlice;
+    use common::sinks::Recording;
+    let options = WriteOptions::new(target);
+    let samples = [0u16; 12];
+    let (sink, log) = Recording::new();
+    let error = options
+        .plan(&one_image())
+        .sequential(sink)
+        .expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    let (sink, log_seekable) = Recording::new();
+    let error = options
+        .plan(&one_image())
+        .seekable(sink)
+        .expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    let (sink, log_write) = Recording::new();
+    let error = options
+        .write(sink, &one_image(), SampleSlice::U16(&samples))
+        .expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    for log in [log, log_seekable, log_write] {
+        assert!(
+            log.borrow().calls.is_empty(),
+            "{target:?}: the sink was called"
+        );
+    }
+    let path = std::env::temp_dir().join(format!(
+        "astroframe-step-1b-{}-{target:?}.out",
+        std::process::id()
+    ));
+    let error = options
+        .plan(&one_image())
+        .create(&path)
+        .expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    let error = options
+        .write_file(&path, &one_image(), SampleSlice::U16(&samples))
+        .expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    assert!(!path.exists(), "{target:?}: a file was created");
+}
+
+#[cfg(not(feature = "fits"))]
+#[test]
+fn step_1b_every_opener_refuses_a_fits_target() {
+    every_opener_refuses(Format::Fits);
+}
+
+#[cfg(not(feature = "xisf"))]
+#[test]
+fn step_1b_every_opener_refuses_an_xisf_target() {
+    every_opener_refuses(Format::Xisf);
+}
+
 /// The refusal's text is the reader's for a file of the format this build lacks, byte for byte.
 #[cfg(all(feature = "read", not(feature = "xisf")))]
 #[test]

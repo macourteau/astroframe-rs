@@ -485,6 +485,28 @@ mod xisf_target {
         assert!(refusals(&plan).is_empty(), "{}", plan.report());
     }
 
+    /// When the first `Refused` finding is a `Strict` one with cause `Conformance`, the error
+    /// every opener returns names the setting and the value that lifts it.
+    #[test]
+    fn an_openers_error_names_the_setting_that_lifts_the_refusal() {
+        let (setting, value) = constants();
+        let plan = || with_uuid("123e4567-e89b-12d3-a456-426614174000");
+        let path = std::env::temp_dir().join(format!(
+            "astroframe-conformance-opener-{}.xisf",
+            std::process::id()
+        ));
+        let errors = [
+            plan().sequential(Vec::new()).map(drop),
+            plan().seekable(std::io::Cursor::new(Vec::new())).map(drop),
+            plan().create(&path).map(drop),
+        ];
+        assert!(!path.exists());
+        for error in errors {
+            let text = error.expect_err("refused").to_string();
+            assert!(text.contains(&setting) && text.contains(&value), "{text}");
+        }
+    }
+
     /// A `uuid` in canonical lower-case layout whose version digit is 1 is `Refused`,
     /// `Conformance`.
     #[test]
