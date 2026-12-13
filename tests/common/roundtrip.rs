@@ -532,8 +532,9 @@ mod diff {
             _ => (1.0, 0.0),
         };
         let want = if report.unsigned_offset() {
+            // 2^(bits - 1), exact in an `f64` for every stored width.
             let bits = report.stored_format().bytes() * 8;
-            (1.0, 2f64.powi(bits as i32 - 1))
+            (1.0, (1u64 << (bits - 1)) as f64)
         } else {
             stated
         };
