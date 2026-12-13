@@ -618,6 +618,69 @@ mod xisf {
         assert_eq!(document.images()[1].properties().as_ptr(), own as *const _);
     }
 
+    /// The written half: the same document written to XISF rereads its `Metadata` property
+    /// once, at `Metadata` scope and under no image's own properties, and the second image
+    /// reports no range the first stated. `Lenient`, which writes a `Metadata` property outside
+    /// the `XISF:` namespace.
+    #[test]
+    fn written_metadata_rereads_once_and_bounds_do_not_leak() {
+        use astroframe::{Conformance, Format, Samples, WriteOptions};
+        let bytes = unit(
+            &[
+                (image(r#"bounds="0:100""#, "", 1), 1),
+                (
+                    image("", r#"<Property id="Own:Two" type="String" value="b"/>"#, 1),
+                    1,
+                ),
+            ],
+            META,
+        );
+        let mut document = Document::new();
+        for header in &headers(bytes) {
+            document.push_header(header).expect("one source");
+        }
+        let plan = WriteOptions::new(Format::Xisf)
+            .with_conformance(Conformance::Lenient)
+            .with_creation_time(std::time::UNIX_EPOCH)
+            .plan(&document);
+        assert!(plan.is_lossless(), "{}", plan.report());
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for _ in 0..2 {
+            writer
+                .write_image(Samples::U16(vec![7; 4]).as_slice())
+                .expect("writes");
+        }
+        let written = writer.finish().expect("finishes").0;
+        let site = "Observation:Site:Name";
+        let length = u32::from_le_bytes(written[8..12].try_into().expect("four bytes")) as usize;
+        let xml = std::str::from_utf8(&written[16..16 + length]).expect("UTF-8");
+        assert_eq!(xml.matches(site).count(), 1, "{xml}");
+
+        let reread = headers(written);
+        for (i, header) in reread.iter().enumerate() {
+            let scopes: Vec<_> = header
+                .properties()
+                .iter()
+                .filter(|p| p.id() == site)
+                .map(|p| p.scope())
+                .collect();
+            assert_eq!(scopes, [PropertyScope::Metadata], "image {i}");
+        }
+        let mut again = Document::new();
+        for header in &reread {
+            again.push_header(header).expect("one source");
+        }
+        let at_metadata = again.properties().iter().filter(|p| p.id() == site).count();
+        assert_eq!(at_metadata, 1);
+        for image in again.images() {
+            assert!(image.properties().iter().all(|p| p.id() != site));
+        }
+        assert_eq!(again.images()[1].properties()[0].id(), "Own:Two");
+        assert_eq!(again.images()[0].bounds, SampleRange::new(0.0, 100.0));
+        assert!(again.images()[1].bounds.is_none(), "no leak");
+        assert!(matches!(reread[1].bounds(), Bounds::FormatDefault(_)));
+    }
+
     #[test]
     fn another_sources_metadata_is_an_invalid_request_and_changes_nothing() {
         let first = headers(unit(&[(image("", "", 1), 1)], META)).remove(0);
