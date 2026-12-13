@@ -7,9 +7,9 @@
 //! | Row of criterion 27 | Asserted |
 //! | --- | --- |
 //! | Pure, and the verdict is the outcome | Two plans have equal reports and residencies; a plan not refused builds a writer on both sink kinds, which take the samples and finish, and write the same bytes |
-//! | Lossless means round trip | `samples_lossless()` holds exactly when the plan is not refused and no `Converted` finding is on `Subject::Samples`, and then no Samples or Scaling difference exists; `metadata_lossless()` holds exactly when none is `NotWritten` or `Altered`, and then no other value is lost but a writer-owned card's |
-//! | Complete | Every difference is named where the diff addresses it (image, subject, position): a value lost by `NotWritten` or `Altered`, or by a `Note`, `WriterOwned` keyword finding; a value restated by a `Note` |
-//! | Truthful | An item under `NotWritten` or `Altered` is lost on reread; one under `Note` is not, except a `Note`, `WriterOwned` keyword; one under `NonConforming` rereads as stated; no `NotWritten` or `Altered` finding is on `Subject::Samples` |
+//! | Lossless means round trip | `samples_lossless()` holds exactly when the plan is not refused and no `Converted` finding is on `Subject::Samples`, and then no Samples or Scaling difference exists; `metadata_lossless()` holds exactly when none is `NotWritten` or `Altered`, and then no value is lost |
+//! | Complete | Every difference is named where the diff addresses it (image, subject, position): a value lost by `NotWritten` or `Altered`; a value restated by a `Note`, a copy of a card the writer owns among them, whose fact the diff holds against the reread image |
+//! | Truthful | An item under `NotWritten` or `Altered` is lost on reread; one under `Note` is not; one under `NonConforming` rereads as stated; no `NotWritten` or `Altered` finding is on `Subject::Samples` |
 //! | Converted | With no `Converted` finding, the plan's document is the caller's |
 //! | The same list afterwards | `finish` returns the plan's findings, in order, then only `Note`s, with `bytes_written` the file's length, and every predicate answers as the plan's did |
 //!
@@ -19,7 +19,7 @@
 use std::io::Cursor;
 
 use astroframe::{
-    Cause, Document, Effect, Finding, Format, SinkKind, Subject, Supply, WriteOptions, WritePlan,
+    Document, Effect, Finding, Format, SinkKind, Subject, Supply, WriteOptions, WritePlan,
     WriteReport,
 };
 
@@ -97,11 +97,9 @@ pub fn assert_query_and_write_agree(
                 difference.what
             );
         }
-        if plan.metadata_lossless() && difference.loss == Loss::Lost {
+        if plan.metadata_lossless() {
             assert!(
-                findings
-                    .iter()
-                    .any(|f| writer_owned_keyword(f) && names(f, difference)),
+                difference.loss != Loss::Lost,
                 "{what}: metadata_lossless() and {} is lost",
                 difference.what
             );
@@ -121,22 +119,11 @@ fn xml(bytes: &[u8], planned: &Document, what: &str) {
 #[cfg(not(feature = "xisf"))]
 fn xml(_: &[u8], _: &Document, _: &str) {}
 
-/// A `Note`, `WriterOwned` finding on a keyword: the card is the writer's to render, and a
-/// caller's copy may be absent from the reread.
-fn writer_owned_keyword(finding: &Finding) -> bool {
-    finding.effect() == Effect::Note
-        && finding.cause() == Some(Cause::WriterOwned)
-        && matches!(finding.subject(), Subject::Keyword(_))
-}
-
 /// Whether `finding` names `difference`: it stands at its address, and says of the item what
 /// the difference shows.
 fn names(finding: &Finding, difference: &Difference) -> bool {
     let effect = match difference.loss {
-        Loss::Lost => {
-            matches!(finding.effect(), Effect::NotWritten | Effect::Altered)
-                || writer_owned_keyword(finding)
-        }
+        Loss::Lost => matches!(finding.effect(), Effect::NotWritten | Effect::Altered),
         Loss::Restated => finding.effect() == Effect::Note,
     };
     let at = match (&difference.address, finding.subject()) {
@@ -151,6 +138,7 @@ fn names(finding: &Finding, difference: &Difference) -> bool {
         (Address::Property(scope, position), Subject::Property(_)) => {
             finding.image() == *scope && finding.position() == Some(*position)
         }
+        (Address::ExtraProperties(scope), Subject::Property(_)) => finding.image() == *scope,
         (Address::Document, Subject::Document) => finding.image().is_none(),
         (Address::Setting(name), Subject::Setting(s)) => s == *name,
         _ => false,
@@ -199,8 +187,10 @@ fn assert_truthful(finding: &Finding, diff: &[Difference], what: &str) {
             !at(None),
             "{what}: a NonConforming item does not reread as stated: {finding:?}"
         ),
+        // A `Note`, `WriterOwned` on a keyword whose card is absent states a fact the diff
+        // has held against the reread image: restated, never lost.
         Effect::Note => assert!(
-            !at(Some(Loss::Lost)) || writer_owned_keyword(finding),
+            !at(Some(Loss::Lost)),
             "{what}: an item reported Note is lost on reread: {finding:?}"
         ),
         _ => {}

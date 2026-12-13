@@ -8,10 +8,20 @@
 //!   is never used: it accepts `-0.0 == 0.0` and rejects equal NaN patterns.
 //! - **Native samples across a Table 11 pair**: the counterpart type, each sample differing in
 //!   exactly the most significant bit, flipped here in integer arithmetic and never by the
-//!   crate ([`Native::flipped`]).
+//!   crate ([`Native::flipped`], [`assert_crossed_samples`]), and the normalized `f32` bits.
 //! - **Keywords**: the ordered sequence of (name, value text, `ValueKind`, comment),
-//!   duplicates included ([`Tuple`]).
+//!   duplicates included ([`Tuple`]), at the scope stated, over the keywords the writer does
+//!   not own. A copy of a card the writer owns is compared as a fact, held against the reread
+//!   image, and its text and comment only where it is the card.
+//! - **Properties and attributes**: the ordered (id, type, value, format, comment) at each
+//!   scope, the two compared apart; every `Header` accessor of the reread equal to the planned
+//!   image's ([`HEADER_ACCESSORS`]).
 //! - **A FITS scaling pair**: the two `f64`s by their bits ([`fits_pair`]).
+//!
+//! The document diff ([`diff_fits`], [`diff_xisf`]) applies these rules and exactly the four
+//! equivalences the losslessness table adopts: an absent comment and an empty one; document
+//! scope and "under every image"; the cards of a data-less primary; the interleaving of the two
+//! property scopes.
 
 #![allow(dead_code)] // each integration test binary uses a different subset
 
@@ -275,7 +285,7 @@ mod diff {
     use astroframe::{
         Bounds, BoundsUnavailable, ColorSpace, DisplayFunction, Document, Format, Header,
         ImageReport, ImageSpec, Keyword, Orientation, PixelStorage, Property, PropertyValue,
-        Reader, Resolution, SampleFormat, SampleRange, Scaling,
+        Reader, Resolution, SampleFormat, SampleRange, Scaling, ValueKind,
     };
 
     use super::{Native, Tuple, tuple, xisf_tuples};
@@ -319,6 +329,8 @@ mod diff {
         Extra(Option<usize>),
         /// `Subject::Property` at a position of a scope.
         Property(Option<usize>, usize),
+        /// The reread holds properties at a scope that no planned property rereads as.
+        ExtraProperties(Option<usize>),
         /// `Subject::Document`, on no image.
         Document,
         /// `Subject::Setting(name)`.
@@ -387,35 +399,193 @@ mod diff {
         ("display_function", "other attributes"),
     ];
 
-    /// The names the FITS writer owns: a card under one is the writer's, placed by its rules
-    /// and rendered from the image (a carried `INHERIT` directly after the mandatory cards), and
-    /// a caller's copy is judged as the fact it states, wherever it stood.
-    fn owned(name: &str) -> bool {
-        matches!(
-            name,
-            "SIMPLE"
-                | "INHERIT"
-                | "XTENSION"
-                | "BITPIX"
-                | "NAXIS"
-                | "PCOUNT"
-                | "GCOUNT"
-                | "EXTEND"
-                | "BSCALE"
-                | "BZERO"
-                | "CHECKSUM"
-                | "DATASUM"
-                | "END"
-        ) || name
-            .strip_prefix("NAXIS")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    /// A name the FITS writer owns (§ Writing FITS → Writer-owned keywords): a card under one
+    /// is the writer's, placed by its rules and rendered from the image, and a caller's copy is
+    /// compared as the fact it states, never as text. `NAXISn` is matched by exact name, a
+    /// positive counter with no leading zero, and `CONTINUE` only when it is not commentary.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Owned {
+        Simple,
+        Xtension,
+        Bitpix,
+        Naxis,
+        NaxisN(usize),
+        Pcount,
+        Gcount,
+        Extend,
+        Bscale,
+        Bzero,
+        Inherit,
+        Sum,
+        End,
+        Continue,
     }
 
-    /// Whether two values of a card the writer owns state the same fact: the same text, or the
-    /// same number.
-    fn same_fact(a: &str, b: &str) -> bool {
-        let (a, b) = (a.trim(), b.trim());
-        a == b || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if x == y)
+    fn owned(keyword: &Keyword) -> Option<Owned> {
+        Some(match keyword.name().trim_ascii() {
+            "SIMPLE" => Owned::Simple,
+            "XTENSION" => Owned::Xtension,
+            "BITPIX" => Owned::Bitpix,
+            "NAXIS" => Owned::Naxis,
+            "PCOUNT" => Owned::Pcount,
+            "GCOUNT" => Owned::Gcount,
+            "EXTEND" => Owned::Extend,
+            "BSCALE" => Owned::Bscale,
+            "BZERO" => Owned::Bzero,
+            "INHERIT" => Owned::Inherit,
+            "CHECKSUM" | "DATASUM" => Owned::Sum,
+            "END" => Owned::End,
+            "CONTINUE" if keyword.value_kind() != ValueKind::Commentary => Owned::Continue,
+            name => {
+                let digits = name.strip_prefix("NAXIS")?;
+                let counter = (1..=3).contains(&digits.len())
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && !digits.starts_with('0');
+                return counter.then(|| Owned::NaxisN(digits.parse().expect("digits")));
+            }
+        })
+    }
+
+    /// An integer as §4.2.3 spells one: an optional sign and decimal digits.
+    fn integer(text: &str) -> Option<i128> {
+        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+
+    /// A real as §4.2.4 spells one, `D` exponent included; the integer spellings among them.
+    fn real(text: &str) -> Option<f64> {
+        let numeric = text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"+-.eEdD".contains(&b));
+        if !numeric || !text.bytes().any(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.replace(['d', 'D'], "E").parse().ok()
+    }
+
+    fn logical(text: &str) -> Option<bool> {
+        match text {
+            "T" => Some(true),
+            "F" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// What a reread HDU states, which a copy of a card the writer owns is judged against:
+    /// what it holds, read from the reread image, never from the description.
+    #[derive(Clone, Debug)]
+    struct Facts {
+        primary: bool,
+        dataless: bool,
+        /// The file has more than one HDU.
+        several: bool,
+        bitpix: i128,
+        axes: Vec<u64>,
+        pair: (f64, f64),
+        /// The HDU carries `INHERIT = T`.
+        inherit: bool,
+    }
+
+    impl Facts {
+        /// A data-less primary HDU of a file of more than one HDU.
+        fn dataless() -> Facts {
+            Facts {
+                primary: true,
+                dataless: true,
+                several: true,
+                bitpix: 8,
+                axes: Vec::new(),
+                pair: (1.0, 0.0),
+                inherit: false,
+            }
+        }
+
+        /// The HDU a reread FITS image `image` came from.
+        fn image(image: &ImageSpec, several: bool) -> Facts {
+            let has = |name: &str| image.keywords().iter().any(|k| k.name() == name);
+            let mut axes = vec![u64::from(image.width()), u64::from(image.height())];
+            if image.channels() > 1 {
+                axes.push(u64::from(image.channels()));
+            }
+            Facts {
+                primary: has("SIMPLE"),
+                dataless: false,
+                several,
+                bitpix: bitpix(image.sample_format()),
+                axes,
+                pair: pair(image.scaling()),
+                inherit: image
+                    .keywords()
+                    .iter()
+                    .find(|k| k.name() == "INHERIT")
+                    .is_some_and(|k| k.value() == "T"),
+            }
+        }
+
+        fn may_appear(&self, owned: Owned) -> bool {
+            match owned {
+                Owned::Simple | Owned::Extend => self.primary,
+                Owned::Xtension | Owned::Pcount | Owned::Gcount => !self.primary,
+                Owned::Bitpix | Owned::Naxis | Owned::Bscale | Owned::Bzero => true,
+                Owned::NaxisN(n) => n <= self.axes.len(),
+                Owned::Inherit => !self.primary && self.inherit,
+                Owned::Sum | Owned::End | Owned::Continue => false,
+            }
+        }
+
+        /// Whether a copy states the fact: a value of the type §4.4 gives the keyword, equal
+        /// to what the HDU holds. A quoted value states no number and no logical.
+        fn agrees(&self, owned: Owned, keyword: &Keyword) -> bool {
+            if owned == Owned::Xtension {
+                return keyword.value_kind() == ValueKind::CharacterString
+                    && keyword.value().trim_ascii_end() == "IMAGE";
+            }
+            if keyword.value_kind() != ValueKind::Other {
+                return false;
+            }
+            let text = keyword.value().trim_ascii();
+            let is = |n: u64| integer(text) == Some(i128::from(n));
+            match owned {
+                Owned::Simple => logical(text) == Some(true),
+                Owned::Bitpix if self.dataless => {
+                    integer(text).is_some_and(|v| [8, 16, 32, 64, -32, -64].contains(&v))
+                }
+                Owned::Bitpix => integer(text) == Some(self.bitpix),
+                Owned::Naxis => is(self.axes.len() as u64),
+                Owned::NaxisN(n) => is(self.axes.get(n - 1).copied().unwrap_or(1)),
+                Owned::Pcount => is(0),
+                Owned::Gcount => is(1),
+                Owned::Extend if self.several => logical(text) == Some(true),
+                Owned::Extend => logical(text).is_some(),
+                Owned::Bscale => real(text) == Some(self.pair.0),
+                Owned::Bzero => real(text) == Some(self.pair.1),
+                Owned::Inherit => logical(text) == Some(self.inherit),
+                Owned::Xtension | Owned::Sum | Owned::End | Owned::Continue => false,
+            }
+        }
+    }
+
+    /// The `BITPIX` of a FITS sample type.
+    fn bitpix(format: SampleFormat) -> i128 {
+        match format {
+            SampleFormat::U8 => 8,
+            SampleFormat::I16 | SampleFormat::U16 => 16,
+            SampleFormat::I32 | SampleFormat::U32 => 32,
+            SampleFormat::I64 | SampleFormat::U64 => 64,
+            SampleFormat::F32 => -32,
+            _ => -64,
+        }
+    }
+
+    /// A scaling as its pair, (1, 0) where none is reported.
+    fn pair(scaling: Option<Scaling>) -> (f64, f64) {
+        match scaling {
+            Some(Scaling::Fits { bscale, bzero }) => (bscale, bzero),
+            _ => (1.0, 0.0),
+        }
     }
 
     /// A planned keyword and where it stands.
@@ -542,9 +712,21 @@ mod diff {
         }
         match target {
             Format::Fits => keywords(planned, &reread, &mut push),
-            _ => xisf_keywords(planned, &reread, &mut push),
+            _ => xisf_keywords(planned, reports, &reread, &mut push),
         }
         properties(None, planned.properties(), reread.properties(), &mut push);
+        let both = !planned.properties().is_empty()
+            && planned.images().iter().any(|s| !s.properties().is_empty());
+        if target == Format::Xisf && both {
+            // The reader merges the two scopes in element order, and the writer puts
+            // `Metadata` first: each scope rereads equal, the merged list in that order.
+            push(
+                Loss::Restated,
+                Category::Properties,
+                Address::Document,
+                "the merged properties reread with the document's first".to_owned(),
+            );
+        }
         if target == Format::Xisf {
             // The writer generates its `XISF:` properties ahead of the document's.
             let stated = |id: &str| planned.properties().iter().any(|p| p.id() == id);
@@ -811,21 +993,31 @@ mod diff {
                 "the reread holds a data-less primary the document does not state".to_owned(),
             );
         }
-        let mut scopes: Vec<(Option<usize>, Vec<Planned<'_>>, &[Keyword])> = Vec::new();
+        let hdus = reread.images().len() + usize::from(!reread.keywords().is_empty());
+        let several = hdus > 1;
+        let mut scopes: Vec<(Option<usize>, Vec<Planned<'_>>, &[Keyword], Facts)> = Vec::new();
         if in_primary {
-            scopes.push((None, listed(None, document), reread.keywords()));
+            let got = reread.keywords();
+            scopes.push((None, listed(None, document), got, Facts::dataless()));
         }
         for (i, spec) in planned.images().iter().enumerate() {
             let mut list = listed(Some(i), spec.keywords());
             if i == 0 && !in_primary {
                 list.extend(listed(None, document));
             }
-            let got = reread.images().get(i).map_or(&[][..], |q| q.keywords());
-            scopes.push((Some(i), list, got));
+            let Some(image) = reread.images().get(i) else {
+                continue;
+            };
+            scopes.push((
+                Some(i),
+                list,
+                image.keywords(),
+                Facts::image(image, several),
+            ));
         }
         let mut sums = false;
-        for (scope, list, got) in scopes {
-            compare(scope, &list, got, &mut sums, push);
+        for (scope, list, got, facts) in scopes {
+            compare(scope, &list, got, &facts, &mut sums, push);
         }
         if sums {
             push(
@@ -839,9 +1031,15 @@ mod diff {
 
     /// The keywords of an XISF reread: each image's own, then the document's, as the same
     /// tuples in order, a keyword with no comment rereading with an empty one; nothing at the
-    /// document scope.
+    /// document scope. The copies of FITS cards an XISF unit holds as text are tuples like any
+    /// other. Those the writer judges are compared as the fact each states: a document keyword
+    /// under a name the FITS writer owns against a data-less primary, which the unit does not
+    /// have, and a `BSCALE` or `BZERO` beside flipped samples against the pair the reread's
+    /// unsigned type stands for. `CHECKSUM`, `DATASUM`, a valued `CONTINUE` and a `BLANK`
+    /// beside flipped samples are never text here.
     fn xisf_keywords(
         planned: &Document,
+        reports: &[ImageReport],
         reread: &Document,
         push: &mut impl FnMut(Loss, Category, Address, String),
     ) {
@@ -878,11 +1076,48 @@ mod diff {
             let mut list = listed(Some(i), spec.keywords());
             list.extend(listed(None, document));
             let got = reread.images().get(i).map_or(&[][..], |q| q.keywords());
+            let flip = reports
+                .get(i)
+                .filter(|r| r.unsigned_offset())
+                .map(|r| Facts {
+                    pair: (1.0, (1u64 << (r.stored_format().bytes() * 8 - 1)) as f64),
+                    ..Facts::dataless()
+                });
             let rest = xisf_tuples(got);
             let mut at = 0;
             let mut extra = 0;
             for p in &list {
-                let want = xisf_tuples([p.keyword]).remove(0);
+                let k = p.keyword;
+                let as_fact = |facts: &Facts, o| match facts.agrees(o, k) {
+                    true => Loss::Restated,
+                    false => Loss::Lost,
+                };
+                let judged = match (owned(k), p.scope) {
+                    (Some(Owned::Sum), _) => Some(Loss::Restated),
+                    (Some(Owned::Continue), _) => Some(Loss::Lost),
+                    (Some(Owned::End), _) => None,
+                    (Some(o), None) => Some(as_fact(&Facts::dataless(), o)),
+                    (Some(o @ (Owned::Bscale | Owned::Bzero)), Some(_)) => {
+                        flip.as_ref().map(|f| as_fact(f, o))
+                    }
+                    (None, Some(_)) if flip.is_some() && k.name().trim_ascii() == "BLANK" => {
+                        Some(Loss::Lost)
+                    }
+                    _ => None,
+                };
+                if let Some(loss) = judged {
+                    // A document keyword is judged once, on the first image.
+                    if p.scope.is_some() || i == 0 {
+                        push(
+                            loss,
+                            Category::Keywords,
+                            Address::Keyword(p.scope, p.position),
+                            format!("the copy {:?} is not text on this target", tuple(k)),
+                        );
+                    }
+                    continue;
+                }
+                let want = xisf_tuples([k]).remove(0);
                 match rest[at..].iter().position(|t| *t == want) {
                     Some(k) => {
                         extra += k;
@@ -908,18 +1143,29 @@ mod diff {
         }
     }
 
-    /// One reread scope against the planned keywords that land in it.
+    /// One reread scope against the planned keywords that land in it: those the writer does
+    /// not own as tuples in order; each copy of an owned card as the fact it states, held
+    /// against the HDU the reread shows. The first agreeing copy of a name that may appear in
+    /// the HDU is its card, compared as text and comment; any other agreeing copy is restated
+    /// by the card, or by its absence where that is what it means; a copy that states another
+    /// fact is lost. A document keyword with no data-less primary to hold it is judged against
+    /// one, as the plan judges it.
     fn compare(
         scope: Option<usize>,
         list: &[Planned<'_>],
         got: &[Keyword],
+        facts: &Facts,
         sums: &mut bool,
         push: &mut impl FnMut(Loss, Category, Address, String),
     ) {
-        let rest: Vec<Tuple> = got.iter().filter(|k| !owned(k.name())).map(tuple).collect();
+        let rest: Vec<Tuple> = got
+            .iter()
+            .filter(|k| owned(k).is_none())
+            .map(tuple)
+            .collect();
         let mut at = 0;
         let mut extra = 0;
-        for p in list.iter().filter(|p| !owned(p.keyword.name())) {
+        for p in list.iter().filter(|p| owned(p.keyword).is_none()) {
             let want = tuple(p.keyword);
             match rest[at..].iter().position(|t| *t == want) {
                 Some(k) => {
@@ -943,19 +1189,39 @@ mod diff {
                 format!("{extra} reread keywords of scope {scope:?} are not as planned"),
             );
         }
-        for p in list.iter().filter(|p| owned(p.keyword.name())) {
+        let mut carded: Vec<&str> = Vec::new();
+        for p in list {
             let k = p.keyword;
-            let rereads = got.iter().any(|g| {
-                g.name() == k.name()
-                    && same_fact(g.value(), k.value())
-                    && g.comment() == k.comment()
-            });
-            if !rereads {
+            let Some(o) = owned(k) else { continue };
+            let name = k.name();
+            let card = got.iter().find(|g| g.name() == name);
+            let fact = |facts: &Facts| match facts.agrees(o, k) {
+                true => Some(Loss::Restated),
+                false => Some(Loss::Lost),
+            };
+            let loss = match o {
+                Owned::Sum if card.is_some_and(|g| tuple(g) == tuple(k)) => None,
+                Owned::Sum => Some(Loss::Restated),
+                Owned::End | Owned::Continue => Some(Loss::Lost),
+                _ if p.scope.is_none() && scope.is_some() => fact(&Facts::dataless()),
+                _ if !facts.agrees(o, k) => Some(Loss::Lost),
+                _ if !facts.may_appear(o) || carded.contains(&name) => Some(Loss::Restated),
+                _ => {
+                    carded.push(name);
+                    match card {
+                        Some(g) if tuple(g) == tuple(k) => None,
+                        // The writer's spelling of the same value, with the copy's comment.
+                        Some(g) if g.comment() == k.comment() => Some(Loss::Restated),
+                        _ => Some(Loss::Lost),
+                    }
+                }
+            };
+            if let Some(loss) = loss {
                 push(
-                    Loss::Lost,
+                    loss,
                     Category::Keywords,
                     Address::Keyword(p.scope, p.position),
-                    format!("the copy {:?} does not reread as its fact", tuple(k)),
+                    format!("the copy {:?} is judged as its fact: {loss:?}", tuple(k)),
                 );
             }
         }
@@ -1007,27 +1273,33 @@ mod diff {
         )
     }
 
-    /// One scope's properties, in order.
+    /// One scope's properties, in order: each planned one rereads as the same tuple, and the
+    /// reread holds nothing else but, at the document scope of an XISF unit, the properties
+    /// the writer generates.
     fn properties(
         scope: Option<usize>,
         planned: &[Property],
         got: &[Property],
         push: &mut impl FnMut(Loss, Category, Address, String),
     ) {
-        let got: Vec<String> = got.iter().map(property).collect();
+        let generated = |p: &Property| scope.is_none() && GENERATED.contains(&p.id());
+        let rest: Vec<String> = got.iter().map(property).collect();
         let mut at = 0;
+        let mut extra = 0;
         for (position, p) in planned.iter().enumerate() {
             let want = property(p);
             // A copy of a property an XISF writer generates states a fact about the source's
             // header and encoder, which the output does not have: compared as that fact, it is
             // restated whatever the reread holds under its identifier.
-            let loss = if scope.is_none() && GENERATED.contains(&p.id()) {
-                Loss::Restated
-            } else {
-                Loss::Lost
+            let loss = match generated(p) {
+                true => Loss::Restated,
+                false => Loss::Lost,
             };
-            match got[at..].iter().position(|g| *g == want) {
-                Some(k) => at += k + 1,
+            match rest[at..].iter().position(|g| *g == want) {
+                Some(k) => {
+                    extra += got[at..at + k].iter().filter(|g| !generated(g)).count();
+                    at += k + 1;
+                }
                 None => push(
                     loss,
                     Category::Properties,
@@ -1035,6 +1307,15 @@ mod diff {
                     format!("{want} does not reread"),
                 ),
             }
+        }
+        extra += got[at..].iter().filter(|g| !generated(g)).count();
+        if extra > 0 {
+            push(
+                Loss::Lost,
+                Category::Properties,
+                Address::ExtraProperties(scope),
+                format!("{extra} reread properties of scope {scope:?} are not as planned"),
+            );
         }
     }
 }
