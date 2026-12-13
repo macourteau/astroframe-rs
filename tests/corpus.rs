@@ -839,7 +839,8 @@ fn the_documented_census() -> BlockCensus {
             .collect::<std::collections::BTreeMap<_, _>>()
     };
     BlockCensus {
-        frames: 1391,
+        // The corpus's 1,391 XISF frames less the five under `negative/`, which no sweep walks.
+        frames: 1386,
         frames_with_blocks: 419,
         properties: 2052,
         most_in_one_frame: 37,

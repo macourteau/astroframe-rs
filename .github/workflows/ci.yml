@@ -305,7 +305,7 @@ jobs:
                 if (depth <= 0) {
                   depth = 0
                   if (text ~ /(Samples|SampleSlice)::F(32|64)|\[f32\]|\[f64\]|Vec<f32>|Vec<f64>/ ||
-                      (text ~ /(into_samples\(\)|samples\(\)|channel\([^)])/ && text !~ /\.len\(\)/))
+                      (text ~ /(into_samples\(\)|samples\(\)|(^|[^_[:alnum:]])channel\([^)])/ && text !~ /\.len\(\)/))
                     print FILENAME ":" start ":" text
                 }
               }' || true)"
