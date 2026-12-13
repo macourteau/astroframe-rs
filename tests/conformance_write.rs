@@ -7,6 +7,8 @@
 
 #![cfg(all(feature = "write", feature = "fits"))]
 
+mod common;
+
 use astroframe::{
     Cause, Conformance, Document, Effect, Format, ImageSpec, Keyword, SampleFormat, Subject,
     WriteOptions, WritePlan,
@@ -383,5 +385,146 @@ fn lenient_departs_only_where_strict_reports_a_loss() {
         assert_eq!(shapes(&strict), [NOTE_TF], "{keyword:?}");
         assert_eq!(shapes(&strict), shapes(&lenient), "{keyword:?}");
         assert!(lenient.report().is_conforming());
+    }
+}
+
+/// The setting's two constants, as every `Strict` detail with cause `Conformance` spells them.
+/// They are built from the field and the variant, which the code names: renaming either fails
+/// to compile here, and a message left behind fails below.
+fn constants() -> (String, String) {
+    // Reading the field: a rename of `WriteOptions::conformance` does not compile.
+    let options = WriteOptions::new(Format::Fits);
+    assert_eq!(options.conformance, Conformance::Strict);
+    let field = "conformance";
+    // Naming the variant: a rename of `Conformance::Lenient` does not compile, and its `Debug`
+    // spelling is what the detail must carry.
+    let variant = format!("{:?}", Conformance::Lenient);
+    (
+        format!("`WriteOptions::{field}`"),
+        format!("`Conformance::{variant}`"),
+    )
+}
+
+/// The `detail()` of every `Strict` finding with cause `Conformance` names the setting and the
+/// value that lifts it, over the rules of this file and over seeded documents and options on
+/// each built target.
+#[test]
+fn every_strict_conformance_detail_names_the_setting_and_the_value() {
+    let (setting, value) = constants();
+    assert_eq!(setting, "`WriteOptions::conformance`");
+    assert_eq!(value, "`Conformance::Lenient`");
+    let mut checked = 0;
+    let mut grade = |plan: &WritePlan, what: &str| {
+        for f in plan.report().findings() {
+            if f.cause() == Some(Cause::Conformance) {
+                checked += 1;
+                let detail = f.detail();
+                assert!(
+                    detail.contains(&setting) && detail.contains(&value),
+                    "{what}: {f}"
+                );
+            }
+        }
+    };
+    for seed in 0..2_000 {
+        let case = common::generate::case(seed);
+        let mut options = case.options;
+        options.conformance = Conformance::Strict;
+        grade(&options.plan(&case.document), &format!("seed {seed}"));
+    }
+    for keyword in [
+        lit("FOO", "1.0e-5"),
+        lit("NAXIS01", "1"),
+        string("BLANK", "5"),
+    ] {
+        let plan = plan(Conformance::Strict, SampleFormat::U16, &[keyword], false);
+        grade(&plan, "a rule of this file");
+    }
+    assert!(checked > 0);
+}
+
+/// Losslessness and conformance are independent: a document whose only non-conforming item is
+/// a lower-case exponent is `metadata_lossless()` and not `is_conforming()` under `Lenient`, and
+/// the reverse under `Strict`.
+#[test]
+fn losslessness_and_conformance_are_independent() {
+    let keywords = [lit("FOO", "1.0e-5")];
+    let lenient = plan(Conformance::Lenient, SampleFormat::U16, &keywords, false);
+    assert!(lenient.metadata_lossless(), "{}", lenient.report());
+    assert!(!lenient.report().is_conforming(), "{}", lenient.report());
+    let strict = plan(Conformance::Strict, SampleFormat::U16, &keywords, false);
+    assert!(strict.report().is_conforming(), "{}", strict.report());
+    assert!(!strict.metadata_lossless(), "{}", strict.report());
+}
+
+/// The named `Strict` cases on an XISF target, and the same constants in each detail.
+#[cfg(feature = "xisf")]
+mod xisf_target {
+    use super::*;
+    use std::sync::Arc;
+
+    fn with_uuid(uuid: &str) -> WritePlan {
+        let mut spec = image(SampleFormat::U16);
+        spec.uuid = Some(Arc::from(uuid));
+        WriteOptions::new(Format::Xisf).plan(&Document::from(spec))
+    }
+
+    fn refusals(plan: &WritePlan) -> Vec<(Shape, String)> {
+        plan.report()
+            .findings()
+            .iter()
+            .filter(|f| f.effect() == Effect::Refused)
+            .map(|f| ((f.effect(), f.cause()), format!("{:?}", f.subject())))
+            .collect()
+    }
+
+    /// The control: a canonical lower-case version 4 `uuid` with variant 8 is written.
+    #[test]
+    fn a_canonical_version_4_uuid_is_written() {
+        let plan = with_uuid("123e4567-e89b-42d3-a456-426614174000");
+        assert!(refusals(&plan).is_empty(), "{}", plan.report());
+    }
+
+    /// A `uuid` in canonical lower-case layout whose version digit is 1 is `Refused`,
+    /// `Conformance`.
+    #[test]
+    fn a_version_1_uuid_is_refused() {
+        let plan = with_uuid("123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(
+            refusals(&plan),
+            [(
+                (Effect::Refused, Some(Cause::Conformance)),
+                format!("{:?}", Subject::Attribute("uuid"))
+            )],
+            "{}",
+            plan.report()
+        );
+    }
+
+    /// A `uuid` in canonical lower-case layout, version digit 4, whose variant digit is `c` is
+    /// `Refused`, `Conformance`.
+    #[test]
+    fn a_variant_c_uuid_is_refused() {
+        let plan = with_uuid("123e4567-e89b-42d3-c456-426614174000");
+        assert_eq!(
+            refusals(&plan),
+            [(
+                (Effect::Refused, Some(Cause::Conformance)),
+                format!("{:?}", Subject::Attribute("uuid"))
+            )],
+            "{}",
+            plan.report()
+        );
+        let (setting, value) = constants();
+        let detail = plan
+            .report()
+            .findings()
+            .iter()
+            .find(|f| f.effect() == Effect::Refused);
+        let detail = detail.expect("the refusal").detail();
+        assert!(
+            detail.contains(&setting) && detail.contains(&value),
+            "{detail}"
+        );
     }
 }
