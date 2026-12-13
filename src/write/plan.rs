@@ -4591,6 +4591,27 @@ mod tests {
         );
     }
 
+    /// Step 6a sums every header with its blocks as well as every data unit: a header whose
+    /// length does not compute refuses the plan as a data unit does.
+    #[test]
+    fn step_6a_counts_the_headers_in_checked_arithmetic() {
+        let document = Document::from(spec(4, 3, 1));
+        let plan = super::plan(&WriteOptions::new(Format::Fits), &document);
+        let reports = &plan.report.images;
+        let size = |records| HduSize {
+            records,
+            chain_bytes: 0,
+        };
+        assert_eq!(step_6a_fits(&document, reports, &[size(8)]), None);
+        for records in [u64::MAX / RECORD_BYTES + 1, u64::MAX / RECORD_BYTES] {
+            let refusal = step_6a_fits(&document, reports, &[size(records)]).expect("refused");
+            assert_eq!(
+                (refusal.effect(), refusal.cause(), refusal.subject()),
+                (Effect::Refused, Some(Cause::TargetFormat), Subject::Document)
+            );
+        }
+    }
+
     #[test]
     fn the_residency_bound_saturates() {
         let huge = ImageSpec::new(u32::MAX, 1 << 31, 1, SampleFormat::U16).expect("sizes");

@@ -1224,6 +1224,12 @@ fn keywords_the_writer_does_not_own_pass_through() {
         lit("TEMP01", "1"),
         lit("PV1_0", "1.0"),
         lit("EXPTIME", "30"),
+        // An integer spelling satisfies a real-typed keyword.
+        lit("DATAMAX", "30"),
+        lit("CRVAL1", "5"),
+        // The table and pixel-list forms of Table 22 pass in an image HDU.
+        string("TCTYP3", "RA---TAN"),
+        lit("TCRVL3", "1.5"),
         lit("BLOCKED", "T"),
         lit("FOO", "(1, 2)"),
         lit("FOO", ""),
@@ -1244,49 +1250,22 @@ fn keywords_the_writer_does_not_own_pass_through() {
 }
 
 /// A keyword built by a constructor is judged as one a reader produced with the same name,
-/// kind, text and comment, whatever its origin.
+/// kind, text and comment. The origin is not part of that tuple: a data-less primary's cards,
+/// reported `PrimaryHeader`, are judged as the same keywords built with `Image`.
 #[cfg(feature = "read")]
 #[test]
 fn a_constructed_keyword_is_judged_as_a_read_one() {
-    use astroframe::{KeywordOrigin, Reader};
-    use common::{Hdu, file};
+    use astroframe::{KeywordOrigin, Reader, ValueKind};
+    use common::{Hdu, empty_primary, file};
     use std::io::Cursor;
 
-    let bytes = file(&[
-        Hdu::primary()
-            .image_2d(16, 4, 3)
-            .card("BZERO", "32768")
-            .card_with_comment("OBJECT", "42", "a number")
-            .card("lower", "1")
-            .commentary("HISTORY", "done ")
-            .data_i16(&[0; 12]),
-        Hdu::extension("IMAGE")
-            .image_2d(16, 4, 3)
-            .card("PCOUNT", "0")
-            .card("GCOUNT", "1")
-            .card("BZERO", "32768")
-            .card("INHERIT", "T")
-            .data_i16(&[0; 12]),
-    ]);
-    let mut reader = Reader::seekable(Cursor::new(bytes)).expect("constructs");
-    let mut read = Document::new();
-    while reader.next_image().expect("advances") {
-        let header = reader.current_header().expect("advanced");
-        read.push_header(&header).expect("one source");
-    }
-    let mut built = read.clone();
-    for spec in built.images_mut() {
-        let rebuilt: Vec<Keyword> = spec
-            .keywords()
+    fn rebuild(keywords: &[Keyword]) -> Vec<Keyword> {
+        keywords
             .iter()
             .map(|k| {
-                assert!(matches!(
-                    k.origin(),
-                    KeywordOrigin::Image | KeywordOrigin::PrimaryHeader
-                ));
                 let base = match k.value_kind() {
-                    astroframe::ValueKind::CharacterString => string(k.name(), k.value()),
-                    astroframe::ValueKind::Other => lit(k.name(), k.value()),
+                    ValueKind::CharacterString => string(k.name(), k.value()),
+                    ValueKind::Other => lit(k.name(), k.value()),
                     _ => commentary(k.name(), ""),
                 };
                 match k.comment() {
@@ -1294,21 +1273,66 @@ fn a_constructed_keyword_is_judged_as_a_read_one() {
                     None => base,
                 }
             })
-            .collect();
-        *spec.keywords_mut() = rebuilt;
+            .collect()
     }
-    for conformance in BOTH {
-        let shapes = |document: &Document| -> Vec<_> {
-            plan(&fits(conformance), document)
-                .report()
-                .findings()
-                .iter()
-                .map(|f| (f.image(), f.position(), f.effect(), f.cause()))
-                .collect()
-        };
-        let read_shapes = shapes(&read);
-        assert!(!read_shapes.is_empty());
-        assert_eq!(read_shapes, shapes(&built), "{conformance:?}");
+    let extension = || {
+        Hdu::extension("IMAGE")
+            .image_2d(16, 4, 3)
+            .card("PCOUNT", "0")
+            .card("GCOUNT", "1")
+            .card("BZERO", "32768")
+            .card("INHERIT", "T")
+            .data_i16(&[0; 12])
+    };
+    let array_primary = file(&[
+        Hdu::primary()
+            .image_2d(16, 4, 3)
+            .card("BZERO", "32768")
+            .card_with_comment("OBJECT", "42", "a number")
+            .card("lower", "1")
+            .commentary("HISTORY", "done ")
+            .data_i16(&[0; 12]),
+        extension(),
+    ]);
+    let data_less_primary = file(&[
+        empty_primary()
+            .card("EXTEND", "T")
+            .card("OBSERVER", "'A '")
+            .card("date obs", "1")
+            .commentary("HISTORY", "done "),
+        extension(),
+    ]);
+    for bytes in [array_primary, data_less_primary] {
+        let mut reader = Reader::seekable(Cursor::new(bytes)).expect("constructs");
+        let mut read = Document::new();
+        while reader.next_image().expect("advances") {
+            let header = reader.current_header().expect("advanced");
+            read.push_header(&header).expect("one source");
+        }
+        let mut built = read.clone();
+        *built.keywords_mut() = rebuild(read.keywords());
+        for spec in built.images_mut() {
+            let rebuilt = rebuild(spec.keywords());
+            *spec.keywords_mut() = rebuilt;
+        }
+        let tagged = read
+            .keywords()
+            .iter()
+            .all(|k| k.origin() == KeywordOrigin::PrimaryHeader);
+        assert!(tagged);
+        for conformance in BOTH {
+            let shapes = |document: &Document| -> Vec<_> {
+                plan(&fits(conformance), document)
+                    .report()
+                    .findings()
+                    .iter()
+                    .map(|f| (f.image(), f.position(), f.effect(), f.cause()))
+                    .collect()
+            };
+            let read_shapes = shapes(&read);
+            assert!(read_shapes.iter().any(|f| f.1.is_some()));
+            assert_eq!(read_shapes, shapes(&built), "{conformance:?}");
+        }
     }
 }
 
