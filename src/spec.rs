@@ -642,6 +642,12 @@ impl Document {
         self.properties.make_mut()
     }
 
+    /// Whether a pushed header's array-describing primary list was left out of
+    /// [`keywords`](Self::keywords). The plan reports it.
+    pub(crate) fn left_out_primary(&self) -> bool {
+        self.left_out_primary.is_some()
+    }
+
     /// [`describes_an_array`], answered from the record for the list it already holds: every
     /// extension of one file carries the same primary allocation.
     fn describes_an_array(&self, list: &Arc<[Keyword]>) -> bool {

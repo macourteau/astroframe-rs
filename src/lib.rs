@@ -111,6 +111,8 @@ pub(crate) mod keyword_text;
 // The writing direction.
 #[cfg(feature = "write")]
 pub(crate) mod spec;
+#[cfg(feature = "write")]
+pub(crate) mod write;
 
 /// The `read` gate, graded. A disabled direction removes its types, so with `read` off none of
 /// these lines compiles. Each item has its own block: a block fails as a whole, and one item
@@ -170,6 +172,26 @@ struct ReadGate;
 ///
 /// ```compile_fail
 /// use astroframe::FeedOrder;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::WriteOptions;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::WritePlan;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::WriteReport;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Finding;
+/// ```
+///
+/// ```compile_fail
+/// use astroframe::Residency;
 /// ```
 ///
 /// ```compile_fail
@@ -286,3 +308,9 @@ pub use samples::{F64Iter, SampleFormat, SampleSlice, Samples};
 pub use source::{Seekable, Sequential, Source};
 #[cfg(feature = "write")]
 pub use spec::{Document, FeedOrder, ImageSpec};
+#[cfg(feature = "write")]
+pub use write::{
+    BlockLocation, Cause, Change, Checksum, Codec, Compression, Conformance, Effect, Finding,
+    FitsLayout, FitsStringPadding, ImageReport, Residency, SinkKind, Subblocks, Subject, Supply,
+    WriteOptions, WritePlan, WriteReport,
+};
