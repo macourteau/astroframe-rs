@@ -3258,6 +3258,79 @@ mod reread {
         )
     }
 
+    /// The header of the first image of a FITS file built byte by byte.
+    fn read_fixture(bytes: Vec<u8>) -> astroframe::Header {
+        let mut reader = Reader::seekable(Cursor::new(bytes)).expect("reads");
+        assert!(reader.next_image().expect("an image"));
+        reader.current_header().expect("a header")
+    }
+
+    /// Whether a writer-owned copy agrees is the reader's lexers' verdict: each spelling of a
+    /// caller's `BZERO` copy beside a `U16` image agrees with the Table 11 `bzero` of 2^15
+    /// exactly when this crate's reader, given the same text in a file, reports that `bzero`.
+    /// The first five are the spellings the reader reads as 2^15; the last two it reads as
+    /// another value and as no value.
+    #[test]
+    fn whether_a_bzero_copy_agrees_is_the_readers_lexers_verdict() {
+        use common::{Hdu, file};
+        let table_11 = pair_bits((1.0, 32_768.0));
+        for (text, agrees) in [
+            ("32768.", true),
+            ("3.2768E4", true),
+            ("3.2768D4", true),
+            ("+32768", true),
+            ("0032768", true),
+            ("32768.5", false),
+            ("3.2768F4", false),
+        ] {
+            let fixture = Hdu::primary()
+                .image_2d(16, 2, 1)
+                .card("BSCALE", "1")
+                .card("BZERO", text)
+                .data_i16(&[1, 2]);
+            let header = read_fixture(file(&[fixture]));
+            let read_as = fits_pair(header.scaling());
+            assert_eq!(read_as == table_11, agrees, "{text}: the reader's verdict");
+            let want: &[Shape] = if agrees { &[] } else { &[ALTERED_WO] };
+            assert_eq!(alone(Strict, lit("BZERO", text)), want, "{text}");
+        }
+    }
+
+    /// A record `COMMENT = 'x' / y` is commentary to the reader, with the text `= 'x' / y`;
+    /// described with the header constructors and written back to FITS, it rereads as the
+    /// same tuple.
+    #[test]
+    fn a_comment_record_with_a_value_indicator_is_written_back_as_read() {
+        use common::{Hdu, file};
+        let fixture = Hdu::primary()
+            .image_2d(16, 2, 1)
+            .raw(b"COMMENT = 'x' / y")
+            .data_i16(&[1, 2]);
+        let header = read_fixture(file(&[fixture]));
+        let comment = |header: &astroframe::Header| {
+            let found: Vec<_> = tuples(header)
+                .into_iter()
+                .filter(|t| t.0 == "COMMENT")
+                .collect();
+            assert_eq!(found.len(), 1, "{found:?}");
+            found[0].clone()
+        };
+        let read = comment(&header);
+        assert_eq!(
+            read,
+            (
+                "COMMENT".to_owned(),
+                String::new(),
+                astroframe::ValueKind::Commentary,
+                Some("= 'x' / y".to_owned())
+            )
+        );
+        let document = Document::from_header(&header).expect("a description");
+        let bytes = written(&fits(Strict), &document, &[SampleSlice::I16(&[1, 2])]);
+        let back = read_fixture(bytes);
+        assert_eq!(comment(&back), read);
+    }
+
     /// The keywords the writer does not own reread as the same tuples, in order with
     /// duplicates, under both paddings: a padded string, the null string, an absent and an
     /// empty comment kept apart, a literal as given, a `CONTINUE` chain and commentary.
