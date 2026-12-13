@@ -553,41 +553,49 @@ fn a_seekable_fits_write_is_the_sequential_one() {
 }
 
 /// A unit begins where the sink stands when its writer is built: 1000 bytes before it are
-/// untouched, and bytes a seekable sink holds past its end are still there.
+/// untouched, and bytes a seekable sink holds past its end are still there. With and without
+/// `fits_checksum`, whose seekable patches seek within the unit.
 #[test]
 fn a_sink_begins_where_its_writer_is_built() {
-    let alone = fits()
-        .write(Vec::new(), &small(), SampleSlice::U16(&ramp(15)))
-        .expect("writes")
-        .0;
-    let before: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
-    // Sequential, after 1000 bytes the caller wrote.
-    let mut sink = before.clone();
-    let mut writer = fits().plan(&small()).sequential(&mut sink).expect("opens");
-    writer
-        .write_image(SampleSlice::U16(&ramp(15)))
-        .expect("writes");
-    let (_, report) = writer.finish().expect("finishes");
-    assert_eq!(sink[..1000], before[..]);
-    assert_eq!(sink[1000..], alone[..]);
-    assert_eq!(report.bytes_written(), Some(alone.len() as u64));
-    // Seekable, at byte 1000 of a sink holding more past where the unit ends.
-    let tail = vec![0xA5u8; alone.len() + 777];
-    let mut held = before.clone();
-    held.extend_from_slice(&tail);
-    let mut cursor = Cursor::new(held);
-    cursor.seek(SeekFrom::Start(1000)).expect("seeks");
-    let mut writer = fits().plan(&small()).seekable(&mut cursor).expect("opens");
-    writer
-        .write_image(SampleSlice::U16(&ramp(15)))
-        .expect("writes");
-    let (_, report) = writer.finish().expect("finishes");
-    let bytes = cursor.into_inner();
-    assert_eq!(bytes.len(), 1000 + alone.len() + 777, "seekable truncated");
-    assert_eq!(bytes[..1000], before[..]);
-    assert_eq!(bytes[1000..1000 + alone.len()], alone[..]);
-    assert!(bytes[1000 + alone.len()..].iter().all(|&b| b == 0xA5));
-    assert_eq!(report.bytes_written(), Some(alone.len() as u64));
+    for checksum in [false, true] {
+        let options = fits().with_fits_checksum(checksum);
+        let alone = options
+            .write(Vec::new(), &small(), SampleSlice::U16(&ramp(15)))
+            .expect("writes")
+            .0;
+        let before: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+        // Sequential, after 1000 bytes the caller wrote.
+        let mut sink = before.clone();
+        let mut writer = options.plan(&small()).sequential(&mut sink).expect("opens");
+        writer
+            .write_image(SampleSlice::U16(&ramp(15)))
+            .expect("writes");
+        let (_, report) = writer.finish().expect("finishes");
+        assert_eq!(sink[..1000], before[..], "fits_checksum = {checksum}");
+        assert_eq!(sink[1000..], alone[..], "fits_checksum = {checksum}");
+        assert_eq!(report.bytes_written(), Some(alone.len() as u64));
+        // Seekable, at byte 1000 of a sink holding more past where the unit ends.
+        let tail = vec![0xA5u8; alone.len() + 777];
+        let mut held = before.clone();
+        held.extend_from_slice(&tail);
+        let mut cursor = Cursor::new(held);
+        cursor.seek(SeekFrom::Start(1000)).expect("seeks");
+        let mut writer = options.plan(&small()).seekable(&mut cursor).expect("opens");
+        writer
+            .write_image(SampleSlice::U16(&ramp(15)))
+            .expect("writes");
+        let (_, report) = writer.finish().expect("finishes");
+        let bytes = cursor.into_inner();
+        let what = format!("seekable, fits_checksum = {checksum}");
+        assert_eq!(bytes.len(), 1000 + alone.len() + 777, "{what}: truncated");
+        assert_eq!(bytes[..1000], before[..], "{what}");
+        assert_eq!(bytes[1000..1000 + alone.len()], alone[..], "{what}");
+        assert!(
+            bytes[1000 + alone.len()..].iter().all(|&b| b == 0xA5),
+            "{what}"
+        );
+        assert_eq!(report.bytes_written(), Some(alone.len() as u64));
+    }
 }
 
 /// A seekable sink standing where the unit's bound no longer fits in a `u64`.
