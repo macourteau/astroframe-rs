@@ -2073,4 +2073,77 @@ mod tests {
             other => panic!("expected InvalidRequest, got {other:?}"),
         }
     }
+
+    /// With no sample converter attached, or with every one answering `unchanged`, the plan
+    /// holds no function for any image, so the writer reaches nothing of layer 2; a converter
+    /// that maps gives its image one.
+    #[test]
+    fn only_an_attached_converter_gives_the_writer_a_function() {
+        let mut document =
+            Document::from(ImageSpec::new(2, 2, 1, SampleFormat::U16).expect("sizes"));
+        document.push(ImageSpec::new(2, 2, 1, SampleFormat::U8).expect("sizes"));
+        let unchanged = SampleConverter::new("u", |_, _| crate::write::Conversion::unchanged());
+        for options in [
+            WriteOptions::new(Format::Fits),
+            WriteOptions::new(Format::Fits).with_sample_converter(unchanged),
+        ] {
+            let plan = options.plan(&document);
+            assert_eq!(plan.conversions.len(), 2);
+            assert!(plan.conversions.iter().all(Option::is_none));
+        }
+        let plan = WriteOptions::new(Format::Fits)
+            .with_sample_converter(SampleConverter::normalize())
+            .plan(&document);
+        assert!(plan.conversions.iter().all(Option::is_some));
+    }
+
+    /// The conversion scratch is allocated once per writer and reused for every later image
+    /// written in the same format: a scratch the test put in its place, of a capacity no
+    /// allocation of the writer has, is still there after the second image. A conversion to
+    /// another format releases it for one of that format.
+    #[test]
+    fn the_conversion_scratch_is_allocated_once_per_writer() {
+        use crate::samples::Samples;
+        let mut document = Document::new();
+        for format in [SampleFormat::U16, SampleFormat::U8, SampleFormat::F64] {
+            document.push(ImageSpec::new(3, 2, 1, format).expect("sizes"));
+        }
+        let to_f32 = SampleConverter::new("to-f32", |image, _| match image.sample_format() {
+            SampleFormat::U16 => crate::write::Conversion::map(|v: u16| f32::from(v)),
+            SampleFormat::U8 => crate::write::Conversion::map(|v: u8| f32::from(v)),
+            _ => crate::write::Conversion::map(|v: f64| v),
+        });
+        let plan = WriteOptions::new(Format::Fits)
+            .with_sample_converter(to_f32)
+            .plan(&document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let mut writer = Writer::from_plan(plan, Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the headers go out");
+        writer
+            .write_image(SampleSlice::U16(&[1; 6]))
+            .expect("image 0");
+        let per_piece = (super::CONVERSION_SCRATCH / 4) as usize;
+        let capacity = |w: &Writer<Recording>| match &w.scratch {
+            Some(Samples::F32(v)) => Some(v.capacity()),
+            _ => None,
+        };
+        assert_eq!(capacity(&writer), Some(per_piece));
+        writer.scratch = Some(Samples::F32(Vec::with_capacity(per_piece + 7)));
+        writer
+            .write_image(SampleSlice::U8(&[2; 6]))
+            .expect("image 1");
+        assert_eq!(
+            capacity(&writer),
+            Some(per_piece + 7),
+            "the scratch was allocated again"
+        );
+        writer
+            .write_image(SampleSlice::F64(&[3.0; 6]))
+            .expect("image 2");
+        match &writer.scratch {
+            Some(Samples::F64(v)) => assert_eq!(v.capacity(), per_piece / 2),
+            other => panic!("{other:?}"),
+        }
+        writer.finish().expect("finishes");
+    }
 }
