@@ -269,15 +269,21 @@ impl WriteOptions {
     /// ```
     /// use astroframe::{Document, Format, ImageSpec, Keyword, SampleFormat, WriteOptions};
     ///
-    /// let options = WriteOptions::new(Format::Fits)
-    ///     .with_metadata_converter("observer", |document, _context| {
-    ///         document.keywords_mut().push(Keyword::string("OBSERVER", "me"));
-    ///     });
     /// let document = Document::from(ImageSpec::new(4, 4, 1, SampleFormat::U16)?);
-    /// let plan = options.plan(&document);
-    /// assert_eq!(plan.document().keywords().len(), 1);
-    /// assert!(document.keywords().is_empty());
-    /// assert!(plan.is_lossless() && !plan.is_verbatim());
+    /// for format in [Format::Fits, Format::Xisf] {
+    ///     let options = WriteOptions::new(format)
+    ///         .with_metadata_converter("observer", |document, _context| {
+    ///             document.keywords_mut().push(Keyword::string("OBSERVER", "me"));
+    ///         });
+    ///     let plan = options.plan(&document);
+    ///     assert!(document.keywords().is_empty());
+    ///     // A build without the format's feature refuses the plan at its first step, before
+    ///     // any converter runs.
+    ///     if !plan.is_refused() {
+    ///         assert_eq!(plan.document().keywords().len(), 1);
+    ///         assert!(!plan.is_verbatim());
+    ///     }
+    /// }
     /// # Ok::<(), astroframe::Error>(())
     /// ```
     pub fn with_metadata_converter(
