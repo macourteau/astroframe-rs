@@ -310,6 +310,7 @@ fn normalized_output_is_the_readers_normalization() {
         let mut writer = plan.sequential(Vec::new()).expect("opens");
         writer.write_image(native.as_slice()).expect("writes");
         let (bytes, report) = writer.finish().expect("finishes");
+        common::appendix_a::assert_conforming_fits_parses(&bytes, &report, "the converted file");
         assert_eq!(
             report.images()[0].written_format(),
             SampleFormat::F32,

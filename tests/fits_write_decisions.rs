@@ -1772,6 +1772,7 @@ fn a_header_is_counted_record_by_record() {
 mod bytes {
     use super::*;
     use astroframe::{FitsStringPadding::Natural, SampleSlice};
+    use common::appendix_a::assert_conforming_fits_parses;
 
     const BLOCK: usize = 2880;
 
@@ -1787,7 +1788,9 @@ mod bytes {
         for run in samples {
             writer.write_image(*run).expect("writes");
         }
-        writer.finish().expect("finishes").0
+        let (bytes, report) = writer.finish().expect("finishes");
+        assert_conforming_fits_parses(&bytes, &report, "the written file");
+        bytes
     }
 
     /// One HDU as the bytes lay it out: its records up to and including `END`, the header

@@ -857,10 +857,11 @@ fn supply_does_not_change_bytes() {
     let options = fits().with_creation_time(time);
     let reference = {
         let document = Document::from(u16_spec(width, height, channels));
-        options
+        let (bytes, report) = options
             .write(Vec::new(), &document, SampleSlice::U16(&samples))
-            .expect("writes")
-            .0
+            .expect("writes");
+        common::appendix_a::assert_conforming_fits_parses(&bytes, &report, "the reference");
+        bytes
     };
     for order in [FeedOrder::Planar, FeedOrder::RowInterleaved] {
         let document = Document::from(u16_spec(width, height, channels).with_feed_order(order));

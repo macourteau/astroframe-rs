@@ -304,15 +304,18 @@ fn write(
     supply: Supply,
 ) -> Vec<u8> {
     let plan = plan(options, document);
-    if seekable {
+    let (bytes, report) = if seekable {
         let mut writer = plan.seekable(Cursor::new(Vec::new())).expect("opens");
         feed(&mut writer, document, all, supply);
-        writer.finish().expect("finishes").0.into_inner()
+        let (sink, report) = writer.finish().expect("finishes");
+        (sink.into_inner(), report)
     } else {
         let mut writer = plan.sequential(Vec::new()).expect("opens");
         feed(&mut writer, document, all, supply);
-        writer.finish().expect("finishes").0
-    }
+        writer.finish().expect("finishes")
+    };
+    common::appendix_a::assert_conforming_fits_parses(&bytes, &report, "the written file");
+    bytes
 }
 
 fn image(width: u32, height: u32, channels: u32, format: SampleFormat) -> ImageSpec {

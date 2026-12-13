@@ -291,3 +291,15 @@ pub fn assert_every_record_parses(bytes: &[u8], what: &str) -> Vec<Vec<Record>> 
     }
     headers
 }
+
+/// [`assert_every_record_parses`] for a file a write finished with `report`, when that file
+/// is FITS from its first byte and the report says it conforms: what `Strict` writes, and
+/// what `Lenient` writes with no `NonConforming` finding. A file behind bytes the sink
+/// already held, and an XISF file, are not FITS from byte 0, and are left alone.
+#[cfg(feature = "write")]
+#[track_caller]
+pub fn assert_conforming_fits_parses(bytes: &[u8], report: &astroframe::WriteReport, what: &str) {
+    if bytes.starts_with(b"SIMPLE  =") && report.is_conforming() {
+        assert_every_record_parses(bytes, what);
+    }
+}

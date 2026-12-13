@@ -267,7 +267,9 @@ fn unobserved(options: &WriteOptions, document: &Document) -> (Vec<u8>, WriteRep
     let mut writer = open(options.plan(document), false);
     supply(&mut writer, document, &expected(document).supplied, None, 0);
     let (sink, report) = writer.finish().expect("finishes");
-    (sink.into_inner(), report)
+    let bytes = sink.into_inner();
+    common::appendix_a::assert_conforming_fits_parses(&bytes, &report, "an unobserved write");
+    (bytes, report)
 }
 
 /// What `log` shows of `document` agrees with criterion 38: at each tap, every sample from
