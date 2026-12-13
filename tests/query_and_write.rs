@@ -666,7 +666,8 @@ mod the_comparison_rules {
         };
         use std::sync::Arc;
         let written = Document::from(u16_image());
-        let changes: [(&str, fn(&mut ImageSpec)); 11] = [
+        type Change = (&'static str, fn(&mut ImageSpec));
+        let changes: [Change; 11] = [
             ("bounds", |s| s.bounds = SampleRange::new(1.0, 2.0)),
             ("color_space", |s| s.color_space = Some(ColorSpace::Rgb)),
             ("pixel_storage", |s| {

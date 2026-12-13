@@ -857,7 +857,19 @@ mod diff {
             Some(ColorSpace::Gray) if channels == 1 => None,
             other => other,
         };
-        if colour(spec.color_space) != colour(header.color_space()) {
+        // On XISF none stated is the default, `Gray`, which on several channels reads the later
+        // ones as alpha: the statement restated, which a `Note` names.
+        let defaulted = target == Format::Xisf
+            && spec.color_space.is_none()
+            && header.color_space() == Some(ColorSpace::Gray);
+        if defaulted && channels > 1 {
+            push(
+                Loss::Restated,
+                Category::ColorSpace,
+                Address::Attribute(i, "color_space"),
+                format!("image {i} rereads the default colour space on {channels} channels"),
+            );
+        } else if colour(spec.color_space) != colour(header.color_space()) && !defaulted {
             push(
                 Loss::Lost,
                 Category::ColorSpace,
@@ -995,7 +1007,9 @@ mod diff {
         }
         let hdus = reread.images().len() + usize::from(!reread.keywords().is_empty());
         let several = hdus > 1;
-        let mut scopes: Vec<(Option<usize>, Vec<Planned<'_>>, &[Keyword], Facts)> = Vec::new();
+        // (scope, the planned keywords, the reread's, the facts its owned cards are held to)
+        type Scope<'a> = (Option<usize>, Vec<Planned<'a>>, &'a [Keyword], Facts);
+        let mut scopes: Vec<Scope<'_>> = Vec::new();
         if in_primary {
             let got = reread.keywords();
             scopes.push((None, listed(None, document), got, Facts::dataless()));
