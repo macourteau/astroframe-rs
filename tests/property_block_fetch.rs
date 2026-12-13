@@ -1,13 +1,16 @@
-//! The fetch of a block-valued XISF property held in the header: what `read_property_block`
-//! returns, in what order it refuses, and what it charges. Graded through the public API.
+//! The fetch of a block-valued XISF property: what `read_property_block` returns, in what order
+//! it refuses, and what it charges. Graded through the public API.
 //!
-//! The criteria here, by name, for the blocks held in the header (`inline` and `embedded`):
+//! The criteria here, by name, for the blocks held in the header (`inline` and `embedded`) and,
+//! where a criterion names every location form, for an attachment too:
 //! *The bytes are the block, whatever the stored form*, *Empty blocks yield zero bytes*, *A
 //! fetch is repeatable and its result is the caller's*, *Every fetch error has its class, in the
 //! stated order*, *Checksums gate the bytes*, *Both caps trip, in both directions* and *A
 //! description is good for its own reader only*. The allocation half of *Both caps trip, in both
 //! directions* measures the process's allocator and so lives in `tests/property_block_alloc.rs`;
-//! what a build without the `checksum` feature does is in `tests/checksum_feature_off.rs`.
+//! what a build without the `checksum` feature does is in `tests/checksum_feature_off.rs`. What
+//! only an attachment reaches, the source and the forward-only rule among it, is in
+//! `tests/property_block_attachments.rs`.
 //!
 //! Every fixture is built byte by byte here, through `common::xisf`'s builder and the element
 //! writer below, and byte buffers are compared exactly.
@@ -101,6 +104,32 @@ fn unit(children: &str) -> Vec<u8> {
             le_u16(&samples()),
         )
         .build()
+}
+
+/// A one-image unit whose image carries property `P` as an attachment after its pixel block:
+/// `attrs` on the element beside `block` (the `compression` and `subblocks`), and `stored` the
+/// attached bytes.
+fn attached_unit(attrs: &str, block: &str, stored: &[u8]) -> Vec<u8> {
+    Unit::new()
+        .attached_blocks(
+            &format!(
+                r#"<Image {IMAGE} {{loc}}><Property id="P" {attrs} {block} {{loc1}}/></Image>"#
+            ),
+            vec![le_u16(&samples()), stored.to_vec()],
+        )
+        .build()
+}
+
+/// The class of the error fetching `P` from `bytes` under `limits`.
+#[track_caller]
+fn unit_fails(bytes: Vec<u8>, limits: Limits, want: &str, what: &str) {
+    match fetch_under(bytes, limits, "P") {
+        Ok(bytes) => panic!(
+            "{what}: fetched {} bytes, wanted {want}",
+            bytes.as_slice().len()
+        ),
+        Err(e) => assert_eq!(kind(&e), want, "{what}: {e}"),
+    }
 }
 
 /// The default limits with one field changed: `Limits` is `#[non_exhaustive]`, so a test outside
@@ -316,6 +345,65 @@ fn the_bytes_are_the_block_whatever_the_stored_form() {
             }
         }
     }
+    // The attachment form: the stored bytes are the `size` bytes at `position`, through a
+    // seekable source and a sequential one alike.
+    for (name, block_attrs, stored) in stored_forms() {
+        let mut variants = vec![(
+            format!("attachment, {name}"),
+            r#"type="F64Vector" length="6""#.to_owned(),
+        )];
+        #[cfg(feature = "checksum")]
+        variants.push((
+            format!("attachment, {name}, checksummed"),
+            format!(
+                r#"type="F64Vector" length="6" {}"#,
+                common::xisf::checksum_attr("sha-512", &stored)
+            ),
+        ));
+        for (what, attrs) in variants {
+            let bytes = attached_unit(&attrs, &block_attrs, &stored);
+            let got = fetch_under(bytes.clone(), Limits::default(), "P")
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(got.as_slice(), data.as_slice(), "{what}");
+            assert_eq!(got.dimensions(), BlockDimensions::Vector { length: 6 });
+            let mut reader = Reader::sequential(Cursor::new(bytes)).expect("the unit constructs");
+            assert!(reader.next_image().expect("the walk advances"));
+            let header = reader.current_header().expect("the image");
+            let got = reader
+                .read_property_block(block(&header, "P"))
+                .unwrap_or_else(|e| panic!("{what}, sequential: {e}"));
+            assert_eq!(got.as_slice(), data.as_slice(), "{what}, sequential");
+        }
+    }
+}
+
+/// Criterion *The bytes are the block, whatever the stored form*: §10.3's `attached:` spelling
+/// of an attachment reads as `attachment:` does, the stored bytes the `size` bytes at
+/// `position`.
+#[test]
+fn the_attached_spelling_reads_as_an_attachment() {
+    let data = payload();
+    let spelled = attached_unit(r#"type="F64Vector" length="6""#, "", &data);
+    // The same length, so every offset the builder solved still holds.
+    let from = br#"length="6"  location="attachment:"#;
+    let to = br#"length="6"    location="attached:"#;
+    assert_eq!(from.len(), to.len());
+    let at = spelled
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("the element as the builder wrote it");
+    let mut bytes = spelled.clone();
+    bytes[at..at + to.len()].copy_from_slice(to);
+    let (mut reader, header) = reader(bytes);
+    let p = block(&header, "P");
+    assert!(p.position().is_some(), "an attachment");
+    assert_eq!(
+        reader
+            .read_property_block(p)
+            .expect("the attached spelling")
+            .as_slice(),
+        data.as_slice()
+    );
 }
 
 /// The `compression` and `subblocks` of an embedded block are its `Data` element's: on the
@@ -445,6 +533,10 @@ fn nothing_is_reconciled_but_the_length() {
                 vec![2u8; 5],
             ),
             (r#"id="P" type="Float64""#, vec![3u8; 3]),
+            // A complex scalar and a `TimePoint`: no item size, whatever their value's width.
+            (r#"id="P" type="Complex32""#, vec![8u8; 5]),
+            (r#"id="P" type="Complex128""#, vec![9u8; 32]),
+            (r#"id="P" type="TimePoint""#, vec![10u8; 11]),
             (r#"id="P" type="String""#, vec![4u8; 9]),
             (r#"id="P" type="C64Vector" length="1""#, vec![5u8; 16]),
             (
@@ -460,6 +552,22 @@ fn nothing_is_reconciled_but_the_length() {
             let got = fetch_under(bytes, Limits::default(), "P")
                 .unwrap_or_else(|e| panic!("{form:?}, {attrs}: {e}"));
             assert_eq!(got.as_slice(), stored.as_slice(), "{form:?}, {attrs}");
+            assert_eq!(
+                got.dimensions(),
+                block(
+                    &reader(unit(&stored_element(form, attrs, "", &stored))).1,
+                    "P"
+                )
+                .dimensions(),
+                "{form:?}, {attrs}: the bytes carry the description's dimensions"
+            );
+            if form == Held::InlineHex {
+                // The same element attached, its `id` the builder's.
+                let attrs = attrs.trim_start_matches(r#"id="P" "#);
+                let got = fetch_under(attached_unit(attrs, "", &stored), Limits::default(), "P")
+                    .unwrap_or_else(|e| panic!("attachment, {attrs}: {e}"));
+                assert_eq!(got.as_slice(), stored.as_slice(), "attachment, {attrs}");
+            }
         }
     }
 }
@@ -532,6 +640,26 @@ fn empty_blocks_yield_zero_bytes() {
         let got = fetch_under(unit(&children), Limits::default(), "P")
             .unwrap_or_else(|e| panic!("{children}: {e}"));
         assert!(got.as_slice().is_empty(), "{children}");
+    }
+    // A zero-length attachment, through a seekable source and a sequential one.
+    for (attrs, block_attrs) in [
+        (r#"type="F64Vector" length="0""#, ""),
+        (r#"type="I32Matrix" rows="0" columns="4""#, ""),
+        (r#"type="String""#, ""),
+        (r#"type="UI8Vector" length="0""#, r#"compression="zlib:0""#),
+    ] {
+        let bytes = attached_unit(attrs, block_attrs, &[]);
+        let what = format!("attachment, {attrs} {block_attrs}");
+        let got = fetch_under(bytes.clone(), Limits::default(), "P")
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(got.as_slice().is_empty(), "{what}");
+        let mut reader = Reader::sequential(Cursor::new(bytes)).expect("the unit constructs");
+        assert!(reader.next_image().expect("the walk advances"));
+        let header = reader.current_header().expect("the image");
+        let got = reader
+            .read_property_block(block(&header, "P"))
+            .unwrap_or_else(|e| panic!("{what}, sequential: {e}"));
+        assert!(got.as_slice().is_empty(), "{what}, sequential");
     }
 }
 
@@ -1315,8 +1443,9 @@ fn a_failed_fetch_leaves_everything_else_readable() {
 
 // ------------------------------------------------------------------ checksums
 
-/// Criterion *Checksums gate the bytes*: a wrong digest is `ChecksumMismatch` in each form held
-/// in the header and for each algorithm §10.5 requires of a decoder, and the right one reads. A
+/// Criterion *Checksums gate the bytes*: a wrong digest is `ChecksumMismatch` in each location
+/// form, attached and held in the header, and for each algorithm §10.5 requires of a decoder,
+/// and the right one reads. A
 /// compressed block with a wrong digest is never decompressed: its stream is one that refuses
 /// to decompress, and the fetch reports the digest.
 #[cfg(feature = "checksum")]
@@ -1400,6 +1529,64 @@ fn checksums_gate_the_bytes() {
             "P",
             "ChecksumMismatch",
             &format!("{form:?}, a digest of the decompressed bytes"),
+        );
+    }
+    // The attachment form, the digest over the `size` bytes at `position`.
+    for algorithm in ["sha-1", "sha-256", "sha-512"] {
+        let what = format!("attachment, {algorithm}");
+        let right = checksum_attr(algorithm, &data);
+        let wrong = checksum_attr(algorithm, b"other bytes");
+        let string = |checksum: &str| format!(r#"type="String" {checksum}"#);
+        let got = fetch_under(
+            attached_unit(&string(&right), "", &data),
+            Limits::default(),
+            "P",
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(got.as_slice(), data.as_slice(), "{what}");
+        unit_fails(
+            attached_unit(&string(&wrong), "", &data),
+            Limits::default(),
+            "ChecksumMismatch",
+            &what,
+        );
+        unit_fails(
+            attached_unit(
+                &string(&checksum_attr(algorithm, &garbage)),
+                r#"compression="zlib:48""#,
+                &garbage,
+            ),
+            Limits::default(),
+            "Malformed",
+            &format!("{what}, a right digest over a stream that does not decompress"),
+        );
+        unit_fails(
+            attached_unit(&string(&wrong), r#"compression="zlib:48""#, &garbage),
+            Limits::default(),
+            "ChecksumMismatch",
+            &format!("{what}, a wrong digest over the same stream"),
+        );
+        let stored = zlib(&data);
+        let got = fetch_under(
+            attached_unit(
+                &string(&checksum_attr(algorithm, &stored)),
+                r#"compression="zlib:48""#,
+                &stored,
+            ),
+            Limits::default(),
+            "P",
+        )
+        .unwrap_or_else(|e| panic!("{what}, a digest of the stored bytes: {e}"));
+        assert_eq!(got.as_slice(), data.as_slice(), "{what}");
+        unit_fails(
+            attached_unit(
+                &string(&checksum_attr(algorithm, &data)),
+                r#"compression="zlib:48""#,
+                &stored,
+            ),
+            Limits::default(),
+            "ChecksumMismatch",
+            &format!("{what}, a digest of the decompressed bytes"),
         );
     }
 }

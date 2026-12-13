@@ -185,13 +185,9 @@ fn a_checksummed_property_block_is_unsupported_in_every_location_form() {
             "the image",
         );
     }
-    // Without the attribute, a block held in the header reads as it does in any build.
-    for stored in [
-        Stored::InlineBase64,
-        Stored::InlineHex,
-        Stored::EmbeddedBase64,
-        Stored::EmbeddedHex,
-    ] {
+    // Without the attribute, a block reads as it does in any build, attached or held in the
+    // header.
+    for stored in Stored::ALL {
         let mut reader =
             Reader::seekable(Cursor::new(unit_with_property(stored, ""))).expect("opens");
         assert!(reader.next_image().expect("the walk advances"));
@@ -230,15 +226,10 @@ fn an_over_cap_checksummed_property_block_is_unsupported() {
 
 /// Criterion *Checksums gate the bytes*: a refused fetch charges nothing. Under a total equal to
 /// one block's size, the block without the checksum attribute reads after a checksummed block
-/// of that size was refused.
+/// of that size was refused, in every location form.
 #[test]
 fn a_refused_checksummed_property_block_charges_nothing() {
-    for stored in [
-        Stored::InlineBase64,
-        Stored::InlineHex,
-        Stored::EmbeddedBase64,
-        Stored::EmbeddedHex,
-    ] {
+    for stored in Stored::ALL {
         let bytes = Unit::new()
             .image_with_properties(
                 r#"geometry="4:3:1" sampleFormat="UInt16""#,

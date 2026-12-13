@@ -459,7 +459,8 @@ impl Decoder {
         let reader = next_reader_id();
         let mut occurrences =
             walk_occurrences(&doc, limits, options.equal_length_subblocks, reader)?;
-        refuse_attachments_inside_the_header(&mut occurrences, PREAMBLE + declared);
+        let header_end = PREAMBLE + declared;
+        refuse_attachments_inside_the_header(&mut occurrences, header_end);
         verify_materialized_blocks(&mut occurrences)?;
 
         Ok(Decoder {
@@ -469,21 +470,24 @@ impl Decoder {
             pixels: None,
             spare: Spare::default(),
             pixels_read: false,
-            fetches: Fetches::new(reader),
+            fetches: Fetches::new(reader, header_end),
         })
     }
 
     /// The bytes of a block-valued property this reader reported, by [`Fetches::fetch`].
     ///
     /// Touches nothing of the pixel state: a fetch changes nothing about which read comes
-    /// next, nor about what a pixel read reuses.
-    pub(crate) fn read_property_block(
+    /// next, nor about what a pixel read reuses. An attachment moves the cursor the pixel
+    /// blocks share, which is all a pixel read after it can see: on a sequential source a
+    /// pixel block the fetch passed lies behind the cursor.
+    pub(crate) fn read_property_block<S: Source>(
         &mut self,
         block: &PropertyBlock,
+        src: &mut S,
         options: &DecodeOptions,
     ) -> Result<BlockBytes> {
         self.fetches
-            .fetch(block, &options.limits, options.equal_length_subblocks)
+            .fetch(block, src, &options.limits, options.equal_length_subblocks)
     }
 
     /// End the current read, keeping its working set for the next.

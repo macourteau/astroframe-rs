@@ -821,7 +821,15 @@ impl<S: Source> Reader<S> {
     /// caller's, usable after the reader is dropped.
     ///
     /// A block held in the header (an `inline` or `embedded` location) is available from any
-    /// source at any time.
+    /// source at any time. An attached block is read from the source, at
+    /// [`PropertyBlock::position`], through the cursor the pixel blocks use. A seekable source
+    /// reaches it at any time, in any order and repeatedly. A sequential source reaches one
+    /// ahead of its cursor by reading and discarding up to it, under
+    /// [`Limits::skipped_block_bytes`], and refuses one behind it: so on a pipe, fetch
+    /// attachments in ascending `position()`, and read the pixels before the attachments that
+    /// follow them. The header reports the block as
+    /// [`PropertyValue::Block`](crate::PropertyValue::Block) either way, since it does not
+    /// depend on the cursor. A fetch refused before its read leaves the cursor where it was.
     ///
     /// Each fetch is bounded by [`Limits::property_block_bytes`] and charged against
     /// [`Limits::property_blocks_total_bytes`] once it is admitted, whether or not it then
@@ -835,23 +843,29 @@ impl<S: Source> Reader<S> {
     /// - [`Error::InvalidRequest`] when `block` was reported by another reader, even one over
     ///   the same bytes.
     /// - [`Error::Malformed`] when a `compression`, `subblocks` or `checksum` attribute does not
-    ///   parse, when the block's text is not Base64 or Base16, when the subblock sums disagree
-    ///   with the block's sizes, when a vector or matrix decodes to a length other than its
-    ///   dimensions times its item size, and when decompression does not end at exactly the
-    ///   declared size.
-    /// - [`Error::Unsupported`] for an unknown codec or checksum algorithm, and for a block that
-    ///   declares a checksum in a build without the `checksum` feature.
+    ///   parse, when the block's text is not Base64 or Base16, when an attachment starts inside
+    ///   the header region or runs past the end of a source of known length, when the source
+    ///   ends inside the block, when the subblock sums disagree with the block's sizes, when a
+    ///   vector or matrix decodes to a length other than its dimensions times its item size,
+    ///   and when decompression does not end at exactly the declared size.
+    /// - [`Error::Unsupported`] for an unknown codec or checksum algorithm, for a block that
+    ///   declares a checksum in a build without the `checksum` feature, and for an attachment
+    ///   behind a sequential source's cursor.
     /// - [`Error::ChecksumMismatch`] when the digest of the stored bytes differs from the
     ///   declared one. No byte of such a block is returned, and a compressed one is never
     ///   decompressed.
     /// - [`Error::LimitExceeded`] when the block's stored or decoded size is over
     ///   [`Limits::property_block_bytes`], when admitting it would take this reader past
     ///   [`Limits::property_blocks_total_bytes`], or when its `subblocks` list or a zstd frame
-    ///   trips [`Limits::subblock_count`] or [`Limits::zstd_window_bytes`].
+    ///   trips [`Limits::subblock_count`] or [`Limits::zstd_window_bytes`], and when reaching
+    ///   an attachment on a sequential source would discard more than
+    ///   [`Limits::skipped_block_bytes`].
+    /// - [`Error::Io`] when the source fails.
     ///
     /// The checks run in a fixed order, so a block with two faults reports the first: the
-    /// request, the stored-form attributes, the sizes, the per-block cap, the total, then the
-    /// bytes themselves.
+    /// request, the stored-form attributes, the sizes, the per-block cap, the source, the total,
+    /// then the bytes themselves. Everything the file alone decides comes before the source, so
+    /// one file fails the same way through either kind of source until that step.
     ///
     /// # Examples
     ///
@@ -869,8 +883,9 @@ impl<S: Source> Reader<S> {
     /// # Ok(()) }
     /// ```
     pub fn read_property_block(&mut self, block: &PropertyBlock) -> Result<BlockBytes> {
+        let src = &mut self.source;
         let options = &self.options;
-        dispatch!(&mut self.inner, d => d.read_property_block(block, options), Result<BlockBytes>)
+        dispatch!(&mut self.inner, d => d.read_property_block(block, src, options), Result<BlockBytes>)
     }
 
     // -------------------------------------------------------------- pixel phase

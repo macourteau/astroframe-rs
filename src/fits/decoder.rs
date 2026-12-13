@@ -159,9 +159,10 @@ impl Decoder {
 
     /// A FITS reader reports no property, so every description handed to it came from another
     /// reader.
-    pub(crate) fn read_property_block(
+    pub(crate) fn read_property_block<S: Source>(
         &mut self,
         _block: &PropertyBlock,
+        _src: &mut S,
         _options: &DecodeOptions,
     ) -> Result<BlockBytes> {
         Err(Error::invalid_request(
