@@ -74,3 +74,10 @@ path = "fuzz_targets/xisf_property_blocks.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "copy_lenient"
+path = "fuzz_targets/copy_lenient.rs"
+test = false
+doc = false
+bench = false

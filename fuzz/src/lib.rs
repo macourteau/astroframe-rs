@@ -9,6 +9,8 @@
 //! It lives **here, in the fuzz crate, not in the library**, so the library's
 //! `#![forbid(unsafe_code)]` is unaffected.
 
+pub mod copy_lenient;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

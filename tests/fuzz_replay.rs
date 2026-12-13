@@ -749,6 +749,65 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
         }
         seeds.push(("fits/inherited-roworder-chain".into(), common::file(&hdus)));
     }
+    // Three files a copy reaches, for `copy_lenient`, whose oracle needs positions the reader
+    // accepts: the decline-shaped seeds above give it nothing to copy. Every keyword form a
+    // conforming header holds; the records of the rules `Conformance` moves, beside a float
+    // extension; an image-holding primary whose scaled extension asks for `INHERIT`.
+    seeds.push((
+        "fits/copy-every-form".into(),
+        common::file(&[Hdu::primary()
+            .image_2d(16, 2, 2)
+            .unsigned_convention(16)
+            .card("OBJECT", "'M31     '")
+            .card_with_comment("EXPTIME", "300.0", "[s] exposure")
+            .raw(b"BARE    = 1/tight")
+            .card("OBJECT", "'M31'")
+            .raw(
+                b"LONG    = 'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmno&'",
+            )
+            .raw(b"CONTINUE  'pqrstuvwxyz' / the long one")
+            .raw(b"HIERARCH ESO DET CHIP = 'CCD-1' / the chip")
+            .commentary("HISTORY", "calibrated")
+            .raw(b"        blank-name commentary")
+            .card("CHECKSUM", "'0000000000000000'")
+            .data_i16(&[-32768, -1, 0, 32767])]),
+    ));
+    seeds.push((
+        "fits/copy-lenient-rules".into(),
+        common::file(&[
+            Hdu::primary()
+                .image_2d(16, 2, 1)
+                .raw(b"NAXIS01 =                    1")
+                .raw(b"GROUPS  =                    F")
+                .raw(b"TFORM1  = 'J       '")
+                .raw(b"OBJECT  =                   42")
+                .raw(b"OBJECT  = M31")
+                .raw(b"a  b    =                    1")
+                .raw(b"PLAIN   =                    1")
+                .raw(b"CONTINUE  plain")
+                .data_i16(&[1, -2]),
+            Hdu::extension("IMAGE")
+                .image_2d(-32, 2, 1)
+                .card("PCOUNT", "0")
+                .card("GCOUNT", "1")
+                .card("BLANK", "5")
+                .data_f32(&[1.5, -0.0]),
+        ]),
+    ));
+    seeds.push((
+        "fits/copy-inherit-behind-an-image".into(),
+        common::file(&[
+            Hdu::primary().image_2d(8, 2, 1).data_u8(&[1, 2]),
+            Hdu::extension("IMAGE")
+                .image_2d(16, 2, 1)
+                .card("PCOUNT", "0")
+                .card("GCOUNT", "1")
+                .card("INHERIT", "T")
+                .card("BSCALE", "2.0")
+                .card("BZERO", "10.0")
+                .data_i16(&[3, -4]),
+        ]),
+    ));
 
     // **Property blocks**, for `xisf_property_blocks`. A mutator assembles none of these from
     // nothing: a `type` naming a block, a `location` whose form agrees with where the bytes
@@ -943,7 +1002,7 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
 #[test]
 #[ignore = "writes fuzz/corpus; run deliberately"]
 fn seed_the_fuzz_corpus() {
-    const TARGETS: [&str; 7] = [
+    const TARGETS: [&str; 8] = [
         "fits_header",
         "xisf_header",
         "xisf_block",
@@ -951,6 +1010,7 @@ fn seed_the_fuzz_corpus() {
         "decode_sequential",
         "decode_alloc",
         "xisf_property_blocks",
+        "copy_lenient",
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
     let seeds = synthetic_seeds();
@@ -958,6 +1018,11 @@ fn seed_the_fuzz_corpus() {
         let dir = root.join(target);
         std::fs::create_dir_all(&dir).expect("create the corpus directory");
         for (name, bytes) in &seeds {
+            // `copy_lenient` copies FITS to FITS; another format is turned away at its first
+            // header, and seeding it would spend the fuzzer on the signature check.
+            if target == "copy_lenient" && !name.starts_with("fits/") {
+                continue;
+            }
             let seed: &[u8] = match target {
                 // `fits_header` and `xisf_header` prepend the format's signature themselves,
                 // so their corpora hold the seed with that prefix taken off — written whole,
