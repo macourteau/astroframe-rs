@@ -153,6 +153,63 @@ run_alone() {
     tally "$label"
 }
 
+# The converter tool, over the whole pool. Its outputs go to a directory of their own under the
+# scratch directory, never beside a frame, and each output is reread by `01_header` and
+# `03_native_samples` and deleted as soon as it has been: converted corpus frames carry the
+# coordinates their sources do. A reread that exits anything but 0 is fatal, since that is a file
+# this crate wrote and then declined to read. `--dry-run` must leave the directory empty.
+#
+# `@same` stands for the input's own format, read from its signature as the tool reads it. The
+# range is a sweep fixture and not advice, and it is an XISF setting, so a FITS input copied to
+# FITS goes without it.
+converted="$scratch/convert"
+mkdir -p "$converted"
+sweep_convert() {
+    local label="$1"
+    shift
+    while IFS= read -r frame; do
+        [ -n "$frame" ] || continue
+        local status=0 output args=() arg
+        for arg in "$@"; do
+            if [ "$arg" = "@same" ]; then
+                if [ "$(head -c 8 "$frame")" = "XISF0100" ]; then
+                    args+=(--to xisf --bounds 0:1)
+                else
+                    args+=(--to fits)
+                fi
+            else
+                args+=("$arg")
+            fi
+        done
+        output="$("$examples/convert" "$frame" --out-dir "$converted" -q "${args[@]}" \
+            2>&1 </dev/null)" || status=$?
+        record "$status" "$label" "$frame" "$output"
+        local written
+        for written in "$converted"/* "$converted"/.[!.]*; do
+            [ -e "$written" ] || continue
+            if [ "$status" -ne 0 ] || [[ " $* " == *" --dry-run "* ]]; then
+                printf 'FAIL: %s left %s behind — %s\n' "$label" "${written##*/}" \
+                    "${frame#"$ASTROFRAME_CORPUS"/}" >&2
+                broke=$((broke + 1))
+            else
+                local reread
+                for reread in 01_header 03_native_samples; do
+                    local again=0
+                    output="$("$examples/$reread" "$written" 2>&1 </dev/null)" || again=$?
+                    if [ "$again" -ne 0 ]; then
+                        printf 'FAIL (exit %s): %s of the output of %s — %s\n' "$again" \
+                            "$reread" "$label" "${frame#"$ASTROFRAME_CORPUS"/}" >&2
+                        printf '%s\n' "$output" | sed 's/^/    /' >&2
+                        broke=$((broke + 1))
+                    fi
+                done
+            fi
+            rm -f "$written"
+        done
+    done <<<"$pool"
+    tally "$label"
+}
+
 # The forward-only path, which is the one thing about `05_streaming` a path argument cannot
 # reach: the frame arrives on stdin and the source refuses to seek.
 sweep_stdin() {
@@ -184,6 +241,15 @@ sweep "07_channels_and_bounds 0" 07_channels_and_bounds 0
 sweep "10_streamed_copy" 10_streamed_copy
 sweep "10_streamed_copy OUT" 10_streamed_copy "$scratch/copy"
 sweep "11_converters" 11_converters
+sweep_convert "convert --to fits" --to fits
+sweep_convert "convert --to xisf --bounds 0:1" --to xisf --bounds 0:1
+sweep_convert "convert --to xisf zlib+sh sha-1" \
+    --to xisf --codec zlib --shuffle --checksum sha-1 --bounds 0:1
+sweep_convert "convert --to xisf lz4+sh sha-1" \
+    --to xisf --codec lz4 --shuffle --checksum sha-1 --bounds 0:1
+sweep_convert "convert --lenient --to <same>" --lenient @same
+sweep_convert "convert --to xisf --lossy float32" --to xisf --lossy float32 --bounds 0:1
+sweep_convert "convert --dry-run --strict --to fits" --dry-run --strict --to fits
 run_alone "08_write_image" 08_write_image "$scratch/08"
 run_alone "09_lossless_query" 09_lossless_query
 run_alone "12_multi_image" 12_multi_image "$scratch/12"
