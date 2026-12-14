@@ -1807,6 +1807,16 @@ fn plumbing() {
     }
     assert_eq!(bins.len(), targets.len(), "fuzz/Cargo.toml: {bins:?}");
     assert_eq!(matrix.len(), targets.len(), "heavy.yml: {matrix:?}");
+    let files = std::fs::read_dir(root.join("fuzz/fuzz_targets"))
+        .expect("reads fuzz/fuzz_targets")
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+        .count();
+    assert_eq!(
+        files,
+        targets.len(),
+        "fuzz/fuzz_targets holds {files} targets"
+    );
     let features = manifest
         .split("[dependencies.astroframe]")
         .nth(1)
