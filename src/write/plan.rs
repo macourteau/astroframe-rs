@@ -1933,10 +1933,13 @@ fn flipped(format: SampleFormat) -> SampleFormat {
 }
 
 /// The pair a description states, `None` standing for (1, 0): stating none and stating (1, 0)
-/// say the same thing.
+/// say the same thing. Told apart by bits, because a reread reports the pair as the same two
+/// `f64`s: (1, -0) is a pair, and one a reread can report only from its cards.
 pub(super) fn stated_pair(spec: &ImageSpec) -> Option<(f64, f64)> {
     match spec.scaling() {
-        Some(Scaling::Fits { bscale, bzero }) if !(bscale == 1.0 && bzero == 0.0) => {
+        Some(Scaling::Fits { bscale, bzero })
+            if (bscale.to_bits(), bzero.to_bits()) != (1f64.to_bits(), 0f64.to_bits()) =>
+        {
             Some((bscale, bzero))
         }
         _ => None,
@@ -3270,7 +3273,11 @@ impl Hdu {
     fn writer_formats(&self, owned: Owned) -> bool {
         match owned {
             Owned::Extend => self.primary && self.several,
-            Owned::Bscale | Owned::Bzero => self.pair != (1.0, 0.0),
+            // By bits: `BZERO = -0` is a pair a reread reports as stated only from its card.
+            Owned::Bscale | Owned::Bzero => {
+                (self.pair.0.to_bits(), self.pair.1.to_bits())
+                    != (1.0f64.to_bits(), 0.0f64.to_bits())
+            }
             Owned::Inherit | Owned::Sum | Owned::End | Owned::Continue => false,
             other => Hdu::mandatory(other) && self.may_appear(other, false),
         }
@@ -3298,8 +3305,9 @@ impl Hdu {
             Owned::Gcount => fact(1),
             Owned::Extend if self.several => lex_logical(text) == Some(true),
             Owned::Extend => lex_logical(text).is_some(),
-            Owned::Bscale => lex_number(text) == Some(self.pair.0),
-            Owned::Bzero => lex_number(text) == Some(self.pair.1),
+            // By bits, as the reread compares the pair: `0` does not agree with a `-0`.
+            Owned::Bscale => lex_number(text).map(f64::to_bits) == Some(self.pair.0.to_bits()),
+            Owned::Bzero => lex_number(text).map(f64::to_bits) == Some(self.pair.1.to_bits()),
             Owned::Inherit => lex_logical(text) == Some(inherit),
             Owned::Xtension | Owned::Sum | Owned::End | Owned::Continue => false,
         }

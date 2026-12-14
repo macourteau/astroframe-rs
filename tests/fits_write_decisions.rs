@@ -2027,6 +2027,36 @@ mod bytes {
     /// The Table 11 flip on the emitted bytes: the sign bit inverted, big-endian, for all
     /// 65 536 `U16` values and for the named values at 32 and 64 bits, under `BSCALE = 1` and
     /// the exact `BZERO` of each width.
+    /// A pair is told from (1, 0) by its bits: `BZERO = -0` is written, and a reread reports the
+    /// zero's sign as stated, where an absent card would reread as a positive zero.
+    #[test]
+    fn a_negative_zero_bzero_is_written() {
+        let spec = image(SampleFormat::F32, 1)
+            .with_fits_scaling(1.0, -0.0)
+            .expect("a pair");
+        let plan = plan(&fits(Strict), &Document::from(spec.clone()));
+        assert!(plan.report().findings().is_empty(), "{}", plan.report());
+        let bytes = written(
+            &fits(Strict),
+            &Document::from(spec),
+            &[SampleSlice::F32(&[1.5; 12])],
+        );
+        let unit = units(&bytes).remove(0);
+        assert_eq!(unit.value("BSCALE"), Some("1"));
+        assert_eq!(unit.value("BZERO"), Some("-0"));
+        let mut reader = astroframe::Reader::seekable(std::io::Cursor::new(bytes)).expect("opens");
+        assert!(reader.next_image().expect("an image"));
+        match reader.current_header().expect("a header").scaling() {
+            Some(Scaling::Fits { bscale, bzero }) => {
+                assert_eq!(
+                    (bscale.to_bits(), bzero.to_bits()),
+                    (1f64.to_bits(), (-0f64).to_bits())
+                );
+            }
+            other => panic!("no FITS pair: {other:?}"),
+        }
+    }
+
     #[test]
     fn the_table_11_flip_is_on_the_emitted_bytes() {
         let all: Vec<u16> = (0..=u16::MAX).collect();

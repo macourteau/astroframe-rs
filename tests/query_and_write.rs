@@ -305,6 +305,37 @@ fn no_silent_loss_for_an_xisf_target() {
     }
 }
 
+/// A pair whose `BZERO` is negative zero is a stated pair, told from (1, 0) by its bits as a
+/// reread reports it: a FITS target writes its cards and an XISF target, which has no scaling,
+/// names it; on every sample format and under both conformance values, nothing is silent.
+#[test]
+fn a_negative_zero_bzero_is_never_silently_dropped() {
+    use SampleFormat::{F32, I16, U8, U16};
+    let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let targets = [
+        #[cfg(feature = "fits")]
+        Format::Fits,
+        #[cfg(feature = "xisf")]
+        Format::Xisf,
+    ];
+    for target in targets {
+        for format in [U8, I16, U16, F32] {
+            for conformance in [Conformance::Strict, Conformance::Lenient] {
+                let what = format!("{target:?}, {format:?}, {conformance:?}");
+                let spec = ImageSpec::new(1, 1, 1, format)
+                    .expect("sizes")
+                    .with_fits_scaling(1.0, -0.0)
+                    .expect("a pair");
+                let options = WriteOptions::new(target)
+                    .with_creation_time(time)
+                    .with_conformance(conformance);
+                let samples = [Native::from(astroframe::Samples::zeroed(format, 1))];
+                assert_query_and_write_agree(&options, &Document::from(spec), &samples, &what);
+            }
+        }
+    }
+}
+
 /// The comparator's list of `Header` accessors is every public accessor `src/header.rs`
 /// defines on `Header`, in its order: an accessor added there fails here until the comparator
 /// grades it.
