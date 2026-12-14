@@ -22,16 +22,40 @@ pub(crate) fn subblock(bytes: u64, size: Option<u64>, at: u64) -> u64 {
 
 /// The encoders of one unit, with the state that outlives a subblock: libzstd's compression
 /// context, which the opener creates before it writes a byte and every zstd subblock of the
-/// unit reuses, and the zlib compressor, created at the first zlib subblock and reset for each
-/// later one at the same level. LZ4 keeps nothing between calls.
+/// unit reuses; the zlib compressor, created at the first zlib subblock and reset for each
+/// later one at the same level; and LZ4's hash tables, created at the first subblock that uses
+/// each and cleared for each later one.
 ///
-/// The zlib compressor's state is a few hundred kilobytes whatever the subblock's length, so a
-/// fresh one per subblock made a block cut every 7 bytes allocate that state once per 7 bytes
-/// (the `write_xisf_block` fuzz target found it). Reset, it is allocated once, and a reset
-/// stream compresses as a new one does.
+/// The zlib compressor's state is a few hundred kilobytes, and an LZ4 table 8 or 16 KiB,
+/// whatever the subblock's length, so a fresh one per subblock made a block cut every few bytes
+/// allocate that state once per subblock (the `write_xisf_block` fuzz target found both). Held,
+/// each is allocated once, and a reset stream or a cleared table compresses as a new one does.
 pub(crate) struct Encoder {
     zstd: Option<Zstd>,
     zlib: Option<(u32, flate2::Compress)>,
+    lz4: Lz4Tables,
+}
+
+/// LZ4's two hash tables, each made when first used: the one of 16-bit entries for a subblock
+/// shorter than 65,535 bytes, the one of 32-bit entries for any other, the choice
+/// `lz4_flex::block::compress_into` makes on every call, so a held table writes what a fresh
+/// one does.
+#[derive(Default)]
+struct Lz4Tables {
+    small: Option<lz4_flex::block::CompressTable>,
+    large: Option<lz4_flex::block::CompressTable>,
+}
+
+impl Lz4Tables {
+    fn compress(&mut self, input: &[u8], out: &mut [u8]) -> Option<usize> {
+        use lz4_flex::block::CompressTable;
+        let table = if input.len() < usize::from(u16::MAX) {
+            self.small.get_or_insert_with(CompressTable::small)
+        } else {
+            self.large.get_or_insert_with(CompressTable::large)
+        };
+        lz4_flex::block::compress_into_with_table(input, out, table).ok()
+    }
 }
 
 impl Encoder {
@@ -43,7 +67,11 @@ impl Encoder {
             Some(level) => Zstd::new(level)?,
             None => None,
         };
-        Ok(Encoder { zstd, zlib: None })
+        Ok(Encoder {
+            zstd,
+            zlib: None,
+            lz4: Lz4Tables::default(),
+        })
     }
 
     /// `input`, one subblock, compressed under `codec` at the resolved `level` into `out`, the
@@ -65,7 +93,7 @@ impl Encoder {
     ) -> io::Result<Option<usize>> {
         let length = match codec {
             Codec::Zlib => level.and_then(|level| zlib(&mut self.zlib, level, input, out)),
-            Codec::Lz4 => lz4_flex::block::compress_into(input, out).ok(),
+            Codec::Lz4 => self.lz4.compress(input, out),
             Codec::Zstd => match (&mut self.zstd, level) {
                 (Some(zstd), Some(level)) => zstd.compress(level, input, out)?,
                 _ => None,
@@ -220,6 +248,32 @@ mod tests {
                 let m = compress(Codec::Zlib, Some(level), input, &mut fresh).expect("shrinks");
                 assert_eq!(held[..n], fresh[..m], "level {level}");
             }
+        }
+    }
+
+    /// One unit's LZ4 tables, held across subblocks of both sizes in either order, write each
+    /// subblock as `lz4_flex`'s fresh-table entry point does.
+    #[test]
+    fn a_held_lz4_table_writes_what_a_new_one_writes() {
+        let smooth: Vec<u8> = (0..200_000u32).map(|i| (i / 9) as u8).collect();
+        let subblocks = [
+            &smooth[..1000],
+            &smooth[1000..1700],
+            &smooth[..70_000],
+            &smooth[1700..4096],
+            &smooth[..65_535],
+            &smooth[..65_534],
+        ];
+        let mut encoder = Encoder::new(None).expect("no context");
+        for input in subblocks {
+            let bound = input.len() + input.len().div_ceil(10) + 20;
+            let (mut held, mut fresh) = (vec![0u8; bound], vec![0u8; bound]);
+            let n = encoder
+                .compress(Codec::Lz4, None, input, &mut held)
+                .expect("no allocation is refused")
+                .expect("smooth bytes shrink");
+            let m = lz4_flex::block::compress_into(input, &mut fresh).expect("fits");
+            assert_eq!(held[..n], fresh[..m], "{} bytes", input.len());
         }
     }
 
