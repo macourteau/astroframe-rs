@@ -91,6 +91,7 @@ fn the_writer_holds_what_a_compressed_block_needs() {
     a_whole_shuffled_image_is_gathered_without_a_copy(&noise);
     runs_and_conversions_are_accumulated_then_released(&noise);
     an_unsplit_input_goes_before_its_stored_form_is_copied();
+    an_unsplit_output_buffer_goes_with_its_image();
     a_split_block_holds_one_subblock_and_one_output_buffer(&noise);
     #[cfg(feature = "checksum")]
     a_digest_is_computed_as_the_block_is_stored(&noise);
@@ -328,6 +329,47 @@ fn an_unsplit_input_goes_before_its_stored_form_is_copied() {
         "{live} bytes held after image 0, above its {stored}-byte segment: the output buffer \
          outlived its image"
     );
+}
+
+/// Shuffled under zlib, which `Auto` leaves unsplit and where `B(S)` is `S`: the output buffer
+/// goes with its image whether the shuffled block was gathered from an image supplied whole or
+/// from one accumulated from runs. Once the first of two images is complete the writer holds
+/// that image's segment and nothing sample-sized besides.
+fn an_unsplit_output_buffer_goes_with_its_image() {
+    let half = half();
+    let mut document = document();
+    document.push(ImageSpec::new(SIDE, SIDE, 1, SampleFormat::U16).expect("sizes"));
+    let shuffled = Compression::new(Codec::Zlib).with_shuffle(true);
+    for runs in [false, true] {
+        let plan = options(shuffled).plan(&document);
+        let mut writer = plan.sequential(std::io::sink()).expect("opens");
+        let mut image = |what| {
+            if runs {
+                for (k, run) in half.chunks(100_003).enumerate() {
+                    writer
+                        .write_at(k * 100_003, SampleSlice::U16(run))
+                        .expect(what);
+                }
+            } else {
+                writer.write_image(SampleSlice::U16(&half)).expect(what);
+            }
+        };
+        alloc::reset();
+        image("image 0");
+        let live = alloc::live() as u64;
+        image("image 1");
+        let (_, report) = writer.finish().expect("finishes");
+        let stored = report.images()[0].stored_bytes().expect("a stored size");
+        assert!(
+            stored > 2 * SLACK && stored < S,
+            "runs {runs}: the fixture shrinks to about half: {stored} bytes"
+        );
+        assert!(
+            live <= stored + SLACK,
+            "runs {runs}: {live} bytes held after image 0, above its {stored}-byte segment: the \
+             output buffer outlived its image"
+        );
+    }
 }
 
 /// Under `Bytes(n)` of 64 KiB, unshuffled in runs and shuffled supplied whole: what the write
