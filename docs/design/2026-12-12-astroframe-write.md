@@ -4378,6 +4378,43 @@ measured residency of an unsplit shuffled block; the header sizes of the two sha
 What a hostile source can make the writer hold; encode throughput; the powerset's time; the five
 maintainer-local checks.
 
+**Peak write memory, measured 2026-12-14** by `tests/peak_memory_write.rs` (allocation form,
+macOS arm64, release profile) and `tests/peak_memory_resident_write.rs` (resident form, the
+`rust:1` Linux container). `S` is the 25 MP frame, 50,331,648 bytes.
+
+`E` per codec and level. `E_bare` is one bare encoder call on an 8 MiB incompressible subblock
+into a supplied buffer; the constant is what `residency` adds, which the criterion holds between
+`E_bare` and twice it.
+
+| Codec, level | `E_bare`, bytes | Constant |
+| --- | --- | --- |
+| `zlib`, 1 to 9 | 319,326 at every level | 384 KiB |
+| `lz4` | 16,384 (the table of 32-bit entries) | 24 KiB, both tables |
+| `zstd` 1, 2, 3 | 582,704; 779,312; 1,303,600 | 704, 896, 1,472 KiB |
+| `zstd` 4, 5 and 6, 7 and 8 | 2,614,320; 3,138,608; 5,760,048 | 2,880, 3,456, 6,336 KiB |
+| `zstd` 9, 10 and 11, 12 | 11,002,928; 21,488,688; 42,460,208 | 12,096, 23,616, 46,656 KiB |
+| `zstd` 13, 14, 15 | 34,071,600; 50,848,816; 67,626,032 | 37,440, 55,872, 74,304 KiB |
+| `zstd` 16, 17, 18, 19 | 34,220,848; 50,998,064; 51,642,542; 85,196,974 | 37,632, 56,064, 56,768, 93,632 KiB |
+
+The estimates these replace stated 512 KiB for `zlib`, 64 KiB for `lz4` and 16 to 256 MiB for
+`zstd`. The writer's own state beside its named buffers, its positions, generated text and digest
+state, peaked 1,705 bytes over `H + R` (an XISF digest on a seekable sink), so `residency` adds
+4 KiB for it.
+
+The unsplit shuffled block, `Subblocks::Auto` on a seekable sink: under `zlib` the peak is
+100,982,846 bytes (2.006 `S`) under both supplies, against a residency of 101,061,414; under
+`zstd` level 1, 101,442,832 against 101,585,701. An unshuffled block under `Whole` peaks at
+100,982,782 under both. The resident form converts the frame to shuffled `zstd` at 2.015 `S`
+above the baseline streamed and 2.006 `S` by `read_samples` then `write_image`, against an
+allowance of 2.466 `S`; to FITS at 299,008 bytes and to plain XISF at 262,144.
+
+The measurement behind `WRITE_MULTIPLE`, 16: over the seven write targets' seeds and a 60-second
+run of each, no write allocated more than the header-cap term plus 2.8 times its predicted
+output. On documents past that term, plain samples cost 1 to 1.4 times, an XISF digest or a
+shuffle 2, FITS `CHECKSUM` 3, Base16 text with a digest 5, and 20,000 duplicate-named FITS
+keywords of quotes under `Lenient` 14.1. The 25 MP frame shuffled under `zlib` into a `Vec`
+allocates 3.01 times its prediction.
+
 ### Testing mechanics
 
 The test tree is the implementer's, except as follows. Test files are gated in-file.
