@@ -134,14 +134,14 @@ fn assert_reread_agrees(plan: &WritePlan, bytes: &[u8], samples: &[Native], what
         }
         if plan.metadata_lossless() {
             assert!(
-                difference.loss != Loss::Lost,
+                difference.loss != Loss::Lost || difference.category.is_samples(),
                 "{what}: metadata_lossless() and {} is lost",
                 difference.what
             );
         }
     }
     for finding in findings {
-        assert_truthful(finding, &diff, what);
+        assert_truthful(finding, findings, &diff, what);
     }
 }
 
@@ -213,6 +213,11 @@ pub fn unnamed<'a>(plan: &WritePlan, diff: &'a [Difference]) -> Vec<&'a Differen
 /// the difference shows.
 fn names(finding: &Finding, difference: &Difference) -> bool {
     let effect = match difference.loss {
+        // A sample converter's output is not the samples supplied: the `Converted` finding on
+        // them is what names that (criterion 27's Converted row).
+        Loss::Lost if difference.category.is_samples() && finding.effect() == Effect::Converted => {
+            true
+        }
         Loss::Lost => matches!(finding.effect(), Effect::NotWritten | Effect::Altered),
         Loss::Restated => finding.effect() == Effect::Note,
     };
@@ -224,11 +229,19 @@ fn names(finding: &Finding, difference: &Difference) -> bool {
         (Address::Keyword(scope, position), Subject::Keyword(_)) => {
             finding.image() == *scope && finding.position() == Some(*position)
         }
-        (Address::Extra(scope), Subject::Keyword(_)) => finding.image() == *scope,
+        // A document keyword an XISF unit writes under every image rereads there, so one
+        // altered, or written without a part of it, is an unplanned keyword of each image as
+        // well as its own difference.
+        (Address::Extra(scope), Subject::Keyword(_)) => {
+            finding.image() == *scope || finding.image().is_none()
+        }
         (Address::Property(scope, position), Subject::Property(_)) => {
             finding.image() == *scope && finding.position() == Some(*position)
         }
         (Address::ExtraProperties(scope), Subject::Property(_)) => finding.image() == *scope,
+        // A finding on the members of a namespace, an astrometric solution not written whole,
+        // names each member of its list.
+        (Address::Property(scope, _), Subject::Properties) => finding.image() == *scope,
         (Address::Document, Subject::Document) => finding.image().is_none(),
         // A generated property has no subject of its own: the plan's `Note` on the document
         // names it by its identifier.
@@ -242,7 +255,7 @@ fn names(finding: &Finding, difference: &Difference) -> bool {
 }
 
 /// The Truthful row: what a finding says of its item is what the reread shows.
-fn assert_truthful(finding: &Finding, diff: &[Difference], what: &str) {
+fn assert_truthful(finding: &Finding, findings: &[Finding], diff: &[Difference], what: &str) {
     let address = match finding.subject() {
         Subject::Keyword(_) => finding
             .position()
@@ -272,12 +285,33 @@ fn assert_truthful(finding: &Finding, diff: &[Difference], what: &str) {
         diff.iter()
             .any(|d| d.address == address && loss.is_none_or(|l| d.loss == l))
     };
+    // A source's range the reader could not use is a declaration `WritePlan::document()` does
+    // not hold, its `bounds` being `None`: it is absent on reread when the reread shows what
+    // the document states there.
+    if finding.effect() == Effect::NotWritten
+        && finding.cause() == Some(astroframe::Cause::ValueUnavailable)
+        && address == Address::Attribute(finding.image().unwrap_or_default(), "bounds")
+    {
+        assert!(
+            !at(None),
+            "{what}: an unusable range rereads as other than unstated: {finding:?}"
+        );
+        return;
+    }
+    // An item another finding reports a part of lost, a comment outside `Char` say, rereads as
+    // stated but for that part, which is that finding's to grade.
+    let part_lost = findings.iter().any(|f| {
+        matches!(f.effect(), Effect::NotWritten | Effect::Altered)
+            && (f.image(), f.subject(), f.position())
+                == (finding.image(), finding.subject(), finding.position())
+    });
     match finding.effect() {
         Effect::NotWritten | Effect::Altered => assert!(
             at(Some(Loss::Lost)),
             "{what}: an item reported {:?} is not lost on reread: {finding:?}",
             finding.effect()
         ),
+        Effect::NonConforming if part_lost => {}
         Effect::NonConforming => assert!(
             !at(None),
             "{what}: a NonConforming item does not reread as stated: {finding:?}"

@@ -808,6 +808,19 @@ mod diff {
                     report.stored_format()
                 ),
             );
+        } else if let Some(written) = written.filter(|w| w.format() != report.written_format()) {
+            // Samples a converter replaced: the caller supplied others than the written ones,
+            // a difference only the `Converted` finding on the samples can name.
+            push(
+                Loss::Lost,
+                Category::Samples,
+                Address::Samples(i),
+                format!(
+                    "image {i} was supplied as {:?} and written as {:?}",
+                    written.format(),
+                    report.written_format()
+                ),
+            );
         } else if let Some(written) = written {
             let want = if report.unsigned_offset() {
                 written.flipped()

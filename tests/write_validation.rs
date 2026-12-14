@@ -2679,6 +2679,107 @@ mod rows {
         }
     }
 
+    /// The samples written for `spec`: a seeded walk of its format, finite for a float, or
+    /// `None` past what a test writes. A geometry the generator draws to judge a size (gigabytes,
+    /// or more than a machine holds) is planned and opened but not written.
+    #[cfg(feature = "read")]
+    fn samples(spec: &ImageSpec, seed: u64) -> Option<common::roundtrip::Native> {
+        use common::roundtrip::Native;
+        let n = Some(spec.sample_count()).filter(|&n| n <= 1 << 20)?;
+        let mut rng = generate::Rng::new(seed);
+        let mut draw = || rng.next();
+        let native = match spec.sample_format() {
+            SampleFormat::U8 => Native::U8((0..n).map(|_| draw() as u8).collect()),
+            SampleFormat::U16 => Native::U16((0..n).map(|_| draw() as u16).collect()),
+            SampleFormat::U32 => Native::U32((0..n).map(|_| draw() as u32).collect()),
+            SampleFormat::U64 => Native::U64((0..n).map(|_| draw()).collect()),
+            SampleFormat::I16 => Native::I16((0..n).map(|_| draw() as i16).collect()),
+            SampleFormat::I32 => Native::I32((0..n).map(|_| draw() as i32).collect()),
+            SampleFormat::I64 => Native::I64((0..n).map(|_| draw() as i64).collect()),
+            SampleFormat::F32 => {
+                let value = |b: u64| ((b % 2001) as f32 / 1000.0 - 1.0).to_bits();
+                Native::F32((0..n).map(|_| value(draw())).collect())
+            }
+            SampleFormat::F64 => {
+                let value = |b: u64| ((b % 2001) as f64 / 1000.0 - 1.0).to_bits();
+                Native::F64((0..n).map(|_| value(draw())).collect())
+            }
+            other => panic!("no sample format {other:?} in the generator"),
+        };
+        Some(native)
+    }
+
+    /// The bytes of every block-valued property `document` holds, a shared one once per
+    /// occurrence, as a writer stores them.
+    #[cfg(feature = "read")]
+    fn block_bytes(document: &Document) -> usize {
+        let images = document.images().iter().flat_map(|s| s.properties());
+        document
+            .properties()
+            .iter()
+            .chain(images)
+            .filter_map(|p| p.value().as_bytes())
+            .map(|b| b.as_slice().len())
+            .sum()
+    }
+
+    /// Criterion 27, *The query and the write agree*, over the generator's documents and
+    /// options under both settings: every row of its table on every case (`tests/common/agree.rs`
+    /// grades purity, the verdict on both sink kinds, the round trip, completeness,
+    /// truthfulness, the converters and the list afterwards). A case whose samples are past
+    /// what a test writes is planned twice and opened on both sinks; its rows that read a
+    /// written unit are graded on every other case. A failure names the seed.
+    #[cfg(feature = "read")]
+    #[test]
+    fn the_query_and_the_write_agree_over_generated_cases() {
+        use std::time::{Duration, SystemTime};
+        let mut written = 0;
+        for seed in 0..10_000 {
+            let case = generate::case(seed);
+            for conformance in [
+                astroframe::Conformance::Strict,
+                astroframe::Conformance::Lenient,
+            ] {
+                let what = format!("seed {seed} {conformance:?}");
+                let mut options = case.options.clone().with_conformance(conformance);
+                if options.creation_time.is_none() {
+                    options = options
+                        .with_creation_time(SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30));
+                }
+                let images = case.document.images().iter().enumerate();
+                let samples: Option<Vec<_>> = images
+                    .map(|(i, spec)| samples(spec, seed ^ (i as u64) << 32))
+                    .collect();
+                let samples = samples.filter(|_| block_bytes(&case.document) <= 1 << 24);
+                match samples {
+                    Some(samples) => {
+                        common::agree::assert_query_and_write_agree(
+                            &options,
+                            &case.document,
+                            &samples,
+                            &what,
+                        );
+                        written += 1;
+                    }
+                    None => {
+                        let first = options.plan(&case.document);
+                        let second = options.plan(&case.document);
+                        assert_eq!(first.report(), second.report(), "{what}");
+                        if !first.is_refused() {
+                            drop(first.sequential(Vec::new()).expect(&what));
+                            drop(
+                                second
+                                    .seekable(std::io::Cursor::new(Vec::new()))
+                                    .expect(&what),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(written > 18_000, "{written} cases written");
+    }
+
     /// § Errors → Write validation order: the `Invalid` refusals are steps 1a, 2a, 2c and the
     /// scaling case of 5.1, and the table holds no other row that refuses with that cause.
     #[test]
