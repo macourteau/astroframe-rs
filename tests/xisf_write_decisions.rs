@@ -2924,3 +2924,322 @@ fn commentary_under_another_valid_name_has_an_empty_value() {
         "{text}"
     );
 }
+
+/// The block settings as a written unit stores them: the codec spellings, the shuffle dropped
+/// for one-byte samples, the level property, and the raw fallback of a block that did not
+/// shrink. Random samples are the fallback's fixture: no encoder shrinks them.
+mod compressed {
+    use super::written::{header, images, stated};
+    use super::*;
+    use astroframe::{SampleSlice, WriteReport};
+
+    fn zlib() -> Compression {
+        Compression::new(Codec::Zlib)
+    }
+
+    /// Bytes no encoder shrinks, from a xorshift stream.
+    fn random(n: usize, seed: u64) -> Vec<u16> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u16
+            })
+            .collect()
+    }
+
+    /// Samples every encoder shrinks.
+    fn ramp(n: usize) -> Vec<u16> {
+        (0..n).map(|i| (i / 4) as u16).collect()
+    }
+
+    fn le(samples: &[u16]) -> Vec<u8> {
+        samples.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// `document` written under `compression` with `samples`, its header parsed by `roxmltree`:
+    /// the bytes, the plan's findings and the final report.
+    fn write(
+        compression: Option<Compression>,
+        document: &Document,
+        samples: &[SampleSlice<'_>],
+    ) -> (Vec<u8>, Vec<Finding>, WriteReport) {
+        let mut options = stated(Strict);
+        if let Some(compression) = compression {
+            options = options.with_compression(compression);
+        }
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let planned = plan.document().clone();
+        let findings = plan.report().findings().to_vec();
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for image in samples {
+            writer.write_image(*image).expect("writes");
+        }
+        let (bytes, report) = writer.finish().expect("finishes");
+        common::xml::assert_xisf_header_parses(&bytes, &planned, "a compressed decision");
+        (bytes, findings, report)
+    }
+
+    /// The `compression` attribute of each `Image`, in order.
+    fn codings(text: &str) -> Vec<Option<String>> {
+        images(text)
+            .iter()
+            .map(|image| {
+                let tag = &image[..image.find('>').expect("a start tag")];
+                assert!(!tag.contains("subblocks="), "{tag}");
+                tag.split(" compression=\"")
+                    .nth(1)
+                    .map(|rest| rest[..rest.find('"').expect("a quote")].to_owned())
+            })
+            .collect()
+    }
+
+    /// The stored bytes of attachment `i`.
+    fn block(bytes: &[u8], text: &str, i: usize) -> Vec<u8> {
+        let image = images(text)[i];
+        let location = image
+            .split("location=\"attachment:")
+            .nth(1)
+            .expect("attached");
+        let location = &location[..location.find('"').expect("a quote")];
+        let (position, size) = location.split_once(':').expect("position:size");
+        let (position, size): (usize, usize) = (
+            position.parse().expect("decimal"),
+            size.parse().expect("decimal"),
+        );
+        bytes[position..position + size].to_vec()
+    }
+
+    fn property<'a>(text: &'a str, id: &str) -> Option<&'a str> {
+        let at = text.find(&format!("<Property id=\"{id}\""))?;
+        let rest = &text[at..];
+        Some(
+            &rest[..rest
+                .find("/>")
+                .into_iter()
+                .chain(rest.find("</Property>"))
+                .min()?],
+        )
+    }
+
+    /// What `finish` added to the plan's findings.
+    fn added<'a>(plan: &[Finding], report: &'a WriteReport) -> &'a [Finding] {
+        let all = report.findings();
+        assert!(
+            all[..plan.len()] == *plan,
+            "finish moved the plan's findings"
+        );
+        &all[plan.len()..]
+    }
+
+    /// The `Note`, `WriterOwned`, on image `i`'s `compression` setting.
+    fn fallback_note(f: &Finding, i: usize) -> bool {
+        f.effect() == Effect::Note
+            && f.cause() == Some(Cause::WriterOwned)
+            && f.subject() == Subject::Setting("compression")
+            && f.image() == Some(i)
+    }
+
+    /// Each codec is written under its own name, `+sh` when shuffled: fast LZ4 is `lz4`, and
+    /// never `lz4hc`, which the writer has no encoder for.
+    #[test]
+    fn each_codec_is_written_under_its_own_spelling() {
+        let document = Document::from(image(SampleFormat::U16, 5, 3, 1));
+        let samples = ramp(15);
+        for (codec, name) in [(Codec::Zlib, "zlib"), (Codec::Lz4, "lz4")] {
+            for shuffle in [false, true] {
+                let compression = Compression::new(codec).with_shuffle(shuffle);
+                let (bytes, _, _) =
+                    write(Some(compression), &document, &[SampleSlice::U16(&samples)]);
+                let text = &header(&bytes);
+                let want = match shuffle {
+                    true => format!("{name}+sh:30:2"),
+                    false => format!("{name}:30"),
+                };
+                assert_eq!(codings(text), [Some(want)], "{text}");
+                assert!(!text.contains("lz4hc"), "{text}");
+            }
+        }
+    }
+
+    /// A one-byte image drops the shuffle and is stored under the plain name, the other images
+    /// of the unit keeping theirs; `XISF:CompressionCodecs` lists the spellings stored, in order
+    /// of first use, and one `XISF:CompressionLevel` stands for both.
+    #[test]
+    fn one_byte_samples_drop_the_shuffle_image_by_image() {
+        let bytes8: Vec<u8> = (0..1024).map(|i| (i / 32) as u8).collect();
+        let samples16 = ramp(512);
+        let shuffled = zlib().with_shuffle(true);
+        let mut first_u8 = Document::from(image(SampleFormat::U8, 64, 16, 1));
+        first_u8.push(image(SampleFormat::U16, 32, 16, 1));
+        let (bytes, _, report) = write(
+            Some(shuffled),
+            &first_u8,
+            &[SampleSlice::U8(&bytes8), SampleSlice::U16(&samples16)],
+        );
+        let text = &header(&bytes);
+        assert_eq!(
+            codings(text),
+            [
+                Some("zlib:1024".to_owned()),
+                Some("zlib+sh:1024:2".to_owned())
+            ]
+        );
+        assert!(
+            property(text, "XISF:CompressionCodecs").is_some_and(|p| p.ends_with(">zlib,zlib+sh")),
+            "{text}"
+        );
+        assert_eq!(text.matches("XISF:CompressionLevel").count(), 1, "{text}");
+        assert!(
+            !report.images()[0]
+                .compression()
+                .expect("compressed")
+                .shuffle
+        );
+        assert!(
+            report.images()[1]
+                .compression()
+                .expect("compressed")
+                .shuffle
+        );
+        let mut first_u16 = Document::from(image(SampleFormat::U16, 32, 16, 1));
+        first_u16.push(image(SampleFormat::U8, 64, 16, 1));
+        let (bytes, _, _) = write(
+            Some(shuffled),
+            &first_u16,
+            &[SampleSlice::U16(&samples16), SampleSlice::U8(&bytes8)],
+        );
+        assert!(
+            property(&header(&bytes), "XISF:CompressionCodecs")
+                .is_some_and(|p| p.ends_with(">zlib+sh,zlib")),
+            "{}",
+            header(&bytes)
+        );
+    }
+
+    /// An unshuffled block in which nothing shrank, on every codec: no `compression`, no
+    /// `subblocks`, its plain bytes, a `Note` on its image appended at `finish` and its
+    /// `compression()` then `None`; and no write error, whatever the encoder made of it. Its
+    /// neighbour, which shrank, is compressed: nothing decided for one image is reused for the
+    /// next. A unit whose blocks are all stored plain has neither generated property.
+    #[test]
+    fn an_unshuffled_block_that_does_not_shrink_is_stored_plain() {
+        let noise = random(15, 1);
+        let samples = ramp(15);
+        for codec in [Codec::Zlib, Codec::Lz4] {
+            let mut document = Document::from(image(SampleFormat::U16, 5, 3, 1));
+            document.push(image(SampleFormat::U16, 5, 3, 1));
+            let (bytes, plan, report) = write(
+                Some(Compression::new(codec)),
+                &document,
+                &[SampleSlice::U16(&noise), SampleSlice::U16(&samples)],
+            );
+            let text = &header(&bytes);
+            let stated = codings(text);
+            assert_eq!(stated[0], None, "{codec:?}: {text}");
+            assert!(stated[1].is_some(), "{codec:?}: {text}");
+            assert_eq!(block(&bytes, text, 0), le(&noise), "{codec:?}");
+            let notes = added(&plan, &report);
+            assert_eq!(notes.len(), 1, "{codec:?}: {report}");
+            assert!(fallback_note(&notes[0], 0), "{codec:?}: {report}");
+            assert_eq!(report.images()[0].compression(), None, "{codec:?}");
+            assert_eq!(report.images()[0].stored_bytes(), Some(30), "{codec:?}");
+            assert!(report.images()[1].compression().is_some(), "{codec:?}");
+            assert!(report.images()[1].stored_bytes().is_some_and(|n| n < 30));
+
+            let (bytes, plan, report) = write(
+                Some(Compression::new(codec)),
+                &Document::from(image(SampleFormat::U16, 5, 3, 1)),
+                &[SampleSlice::U16(&noise)],
+            );
+            let text = &header(&bytes);
+            assert_eq!(codings(text), [None], "{codec:?}: {text}");
+            assert!(!text.contains("XISF:Compression"), "{codec:?}: {text}");
+            assert!(fallback_note(&added(&plan, &report)[0], 0));
+        }
+    }
+
+    /// A shuffled block in which nothing shrank keeps its `compression`, is stored at its own
+    /// length in shuffled order, the order the attribute says, and is never rewritten in
+    /// natural order; a `Note` on its image is appended at `finish`, and `compression()` stays
+    /// `Some`.
+    #[test]
+    fn a_shuffled_block_that_does_not_shrink_keeps_its_compression() {
+        let noise = random(15, 2);
+        for codec in [Codec::Zlib, Codec::Lz4] {
+            let (bytes, plan, report) = write(
+                Some(Compression::new(codec).with_shuffle(true)),
+                &Document::from(image(SampleFormat::U16, 5, 3, 1)),
+                &[SampleSlice::U16(&noise)],
+            );
+            let text = &header(&bytes);
+            let name = codec.as_str();
+            assert_eq!(codings(text), [Some(format!("{name}+sh:30:2"))]);
+            let natural = le(&noise);
+            let shuffled: Vec<u8> = (0..2)
+                .flat_map(|k| natural.iter().skip(k).step_by(2).copied())
+                .collect();
+            assert_eq!(block(&bytes, text, 0), shuffled, "{codec:?}");
+            let notes = added(&plan, &report);
+            assert_eq!(notes.len(), 1, "{codec:?}: {report}");
+            assert!(fallback_note(&notes[0], 0), "{codec:?}: {report}");
+            assert!(report.images()[0].compression().is_some());
+            assert_eq!(report.images()[0].stored_bytes(), Some(30));
+        }
+    }
+
+    /// `XISF:CompressionLevel` is written with the level in force, the default one included,
+    /// on §11.4.2's scale: `12` for zlib's default of 1, the same bytes as a level of 1 stated.
+    /// LZ4 has no levels and no property.
+    #[test]
+    fn the_level_in_force_is_written_whether_or_not_stated() {
+        let document = Document::from(image(SampleFormat::U16, 5, 3, 1));
+        let samples = ramp(15);
+        let one = |c: Compression| write(Some(c), &document, &[SampleSlice::U16(&samples)]).0;
+        let default = one(zlib());
+        assert!(
+            property(&header(&default), "XISF:CompressionLevel")
+                .is_some_and(|p| p.contains("type=\"Int32\" value=\"12\"")),
+            "{}",
+            header(&default)
+        );
+        assert!(
+            default == one(zlib().with_level(1)),
+            "the default is level 1"
+        );
+        let nine = one(zlib().with_level(9));
+        assert!(
+            property(&header(&nine), "XISF:CompressionLevel")
+                .is_some_and(|p| p.contains("value=\"100\""))
+        );
+        let lz4 = one(Compression::new(Codec::Lz4));
+        assert!(!header(&lz4).contains("XISF:CompressionLevel"));
+        assert!(property(&header(&lz4), "XISF:CompressionCodecs").is_some());
+    }
+
+    /// Without compression a block has no `compression` attribute, and nothing is reported on
+    /// the setting.
+    #[test]
+    fn no_compression_asked_is_no_attribute_and_no_finding() {
+        let samples = ramp(15);
+        let (bytes, plan, report) = write(
+            None,
+            &Document::from(image(SampleFormat::U16, 5, 3, 1)),
+            &[SampleSlice::U16(&samples)],
+        );
+        let text = &header(&bytes);
+        assert_eq!(codings(text), [None]);
+        assert!(!text.contains("XISF:Compression"));
+        assert!(added(&plan, &report).is_empty());
+        assert!(
+            report
+                .findings()
+                .iter()
+                .all(|f| f.subject() != Subject::Setting("compression"))
+        );
+        assert_eq!(report.images()[0].compression(), None);
+    }
+}
