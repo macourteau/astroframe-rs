@@ -30,8 +30,9 @@
 use std::io::Cursor;
 
 use astroframe::{
-    Cause, DecodeOptions, Document, Effect, Finding, Format, Header, ImageSpec, Keyword, Limits,
-    Property, PropertyValue, Reader, Samples, Scaling, Seekable, Subject, ValueKind,
+    Cause, DecodeOptions, Document, Effect, Finding, FitsLayout, Format, Header, ImageSpec,
+    Keyword, Limits, Property, PropertyValue, Reader, Samples, Scaling, Seekable, Subject,
+    ValueKind,
 };
 
 use crate::alloc;
@@ -578,14 +579,19 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         }
     }
     fetched(&mut copy, &mut again);
-    // FITS: the writer owns the structural cards. XISF: no card is the writer's, and the
-    // document keywords reread under every image, after its own.
+    // FITS: the writer owns the structural cards, and under `FitsLayout::PrimaryImage` the
+    // document keywords are written in the primary header after the first image's own, which a
+    // reread reports as that image's. XISF: no card is the writer's, and the document keywords
+    // reread under every image, after its own.
     let owned = |k: &Keyword| format == Format::Fits && owned(k);
+    let in_primary = format == Format::Fits && write.fits_layout == FitsLayout::PrimaryImage;
     let scopes = std::iter::once(None).chain((0..planned.images().len()).map(Some));
     for image in scopes {
         let shared = match (format, image) {
             (Format::Xisf, None) => continue,
             (Format::Xisf, Some(_)) => planned.keywords(),
+            (_, None) if in_primary => continue,
+            (_, Some(0)) if in_primary => planned.keywords(),
             _ => &[],
         };
         let as_kept = |scope: Option<usize>, at: usize, k: &Keyword| {

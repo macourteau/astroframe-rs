@@ -768,6 +768,29 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
             )
             .data_u8(&[7])]),
     ));
+    // A data-less primary holding document keywords, then an image whose data fills its block,
+    // so that the copy's option bytes, read backwards from the byte before the last, are the
+    // sample bytes: the eleventh draws `FitsLayout::PrimaryImage`, under which the document
+    // keywords are written after the image's own and reread as its. Found by the fuzzer.
+    let mut pixels = vec![0u8; 2880];
+    pixels[2880 - 12] = 1;
+    seeds.push((
+        "fits/copy-primary-image-layout".into(),
+        common::file(&[
+            Hdu::primary()
+                .card("BITPIX", "8")
+                .card("NAXIS", "0")
+                .card("EXTEND", "T")
+                .commentary("HISTORY", "card 0")
+                .commentary("HISTORY", "card 1"),
+            Hdu::extension("IMAGE")
+                .image_2d(8, 2880, 1)
+                .card("PCOUNT", "0")
+                .card("GCOUNT", "1")
+                .card("OBJECT", "'M31'")
+                .data_u8(&pixels),
+        ]),
+    ));
     seeds.push((
         "fits/copy-later-blank".into(),
         common::file(&[Hdu::primary()
@@ -1417,6 +1440,16 @@ fn write_seeds() -> Vec<(&'static str, String, Vec<u8>)> {
         "xisf-header-past-a-small-cap".into(),
         structured(1, option(0, 1), &header_cap, None),
     ));
+    // An attribute cap of 69 bytes, below the root's schema location, 70: the plan reports it,
+    // and the reread under the plan's limits is skipped. Found by the fuzzer.
+    let mut attribute_cap = vec![1, 0, 0, 1];
+    attribute_cap.extend_from_slice(&69u16.to_le_bytes());
+    attribute_cap.extend_from_slice(&[0; 17]);
+    seeds.push((
+        "write_structured",
+        "xisf-attribute-cap-below-the-schema-location".into(),
+        structured(1, option(0, 1), &attribute_cap, None),
+    ));
     // A pair whose BZERO is negative zero: unscaled by `==`, and a reread that reports a
     // positive zero has lost the sign the caller stated. The fuzzer's first finding.
     seeds.push((
@@ -1501,7 +1534,9 @@ fn write_lane(target: &str, name: &str, data: &[u8], tally: &mut Tally) {
         }
         "write_structured" => {
             let report = write::write_structured(data);
-            if name.ends_with("xisf-header-past-a-small-cap") {
+            if name.ends_with("xisf-header-past-a-small-cap")
+                || name.ends_with("xisf-attribute-cap-below-the-schema-location")
+            {
                 assert!(
                     report
                         .findings()
@@ -1559,6 +1594,19 @@ fn copy_lenient_lane(name: &str, data: &[u8], tally: &mut Tally) {
     use copy_lenient::{Copied, check};
     let outcome = check(data, &options(data));
     tally.copy_seeds += 1;
+    if name.ends_with("fits-copy-primary-image-layout") {
+        let tail: Vec<u8> = data[..data.len() - 1].iter().rev().copied().collect();
+        let drawn = input::copy_options(&mut input::Input::new(&tail), astroframe::Format::Fits);
+        assert_eq!(
+            drawn.fits_layout,
+            astroframe::FitsLayout::PrimaryImage,
+            "{name}: the seed no longer draws PrimaryImage"
+        );
+        assert!(
+            matches!(outcome, Copied::Positions { .. }),
+            "{name}: {outcome:?}"
+        );
+    }
     if name.ends_with("xisf-copy-zstd-draw") {
         let tail: Vec<u8> = data[..data.len() - 1].iter().rev().copied().collect();
         let mut drawn = input::Input::new(&tail);
