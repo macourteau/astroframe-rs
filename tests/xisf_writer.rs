@@ -870,7 +870,6 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
     let mut normal = u16_spec(5, 3, 3);
     normal.pixel_storage = Some(PixelStorage::Normal);
     let cases = [
-        (xisf().with_location(BlockLocation::EmbeddedBase64), small()),
         (xisf().with_byte_order(ByteOrder::Big), small()),
         (xisf(), Document::from(normal)),
         (xisf(), block),
@@ -1115,6 +1114,365 @@ fn write_on_a_seekable_sink_holds_the_sequential_unit() {
         assert_eq!(sink.into_inner(), sequential, "{options:?}");
         assert_eq!(report.bytes_written(), Some(sequential.len() as u64));
     }
+}
+
+// ------------------------------------------------------------------ embedded blocks
+
+/// The two embedded locations, the `encoding` each is written with, and the text of a block
+/// as §10.3 spells it: Base64 in the standard alphabet with padding and no line break, by the
+/// `base64` crate, and Base16 in lowercase.
+const EMBEDDINGS: [(BlockLocation, &str, fn(&[u8]) -> String); 2] = [
+    (
+        BlockLocation::EmbeddedBase64,
+        "base64",
+        common::xisf::base64,
+    ),
+    (BlockLocation::EmbeddedBase16, "hex", common::xisf::hex),
+];
+
+/// An embedded pixel block as its `Image` element states it (§10.3).
+#[derive(Debug)]
+struct Embedded {
+    /// The `Image` start tag's `location`.
+    location: Option<String>,
+    /// Whether the `Image` start tag states `compression` or `subblocks`.
+    coded_on_image: bool,
+    /// The `Image` start tag's `checksum`.
+    checksum: Option<String>,
+    /// The `Data` child's `encoding`, `compression` and `subblocks`.
+    encoding: Option<String>,
+    compression: Option<String>,
+    subblocks: Option<String>,
+    /// Whether `Data` states a `checksum`.
+    checksum_on_data: bool,
+    /// The `Data` child's text, whole.
+    text: String,
+}
+
+/// Each `Image` element's embedded block, in order, parsed by `roxmltree`: every `Image` has
+/// exactly one `Data` child, and it is the last child element.
+fn embedded(header: &str) -> Vec<Embedded> {
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: false,
+        ..roxmltree::ParsingOptions::default()
+    };
+    let tree = roxmltree::Document::parse_with_options(header, options).expect("parses");
+    tree.root_element()
+        .children()
+        .filter(|n| n.has_tag_name("Image"))
+        .map(|image| {
+            let elements: Vec<_> = image.children().filter(|n| n.is_element()).collect();
+            let data: Vec<_> = elements.iter().filter(|n| n.has_tag_name("Data")).collect();
+            assert_eq!(data.len(), 1, "one Data child: {header}");
+            let data = *data[0];
+            assert_eq!(
+                elements.last(),
+                Some(&data),
+                "Data is the last child: {header}"
+            );
+            assert_eq!(
+                data.children().filter(|n| n.is_element()).count(),
+                0,
+                "{header}"
+            );
+            let attribute = |name: &str| data.attribute(name).map(str::to_owned);
+            Embedded {
+                location: image.attribute("location").map(str::to_owned),
+                coded_on_image: image.attribute("compression").is_some()
+                    || image.attribute("subblocks").is_some(),
+                checksum: image.attribute("checksum").map(str::to_owned),
+                encoding: attribute("encoding"),
+                compression: attribute("compression"),
+                subblocks: attribute("subblocks"),
+                checksum_on_data: data.attribute("checksum").is_some(),
+                text: data.children().filter_map(|n| n.text()).collect(),
+            }
+        })
+        .collect()
+}
+
+/// The header text of a unit, after its preamble is checked (§9.2).
+fn header_of(bytes: &[u8]) -> &str {
+    assert_eq!(&bytes[..8], b"XISF0100", "the signature");
+    assert_eq!(bytes[12..16], [0; 4], "the reserved bytes");
+    let length = u32::from_le_bytes(bytes[8..12].try_into().expect("four bytes")) as usize;
+    std::str::from_utf8(&bytes[16..16 + length]).expect("UTF-8")
+}
+
+/// Two images, of 2480 and 400 bytes, and their samples: neither a whole number of Base64
+/// groups, so that one block's text ends in one padding character and the other's in two.
+fn two_images() -> (Document, Vec<Vec<u16>>) {
+    let mut document = Document::from(u16_spec(40, 31, 1));
+    document.push(u16_spec(20, 10, 1));
+    (document, vec![ramp(1240), vec![7; 200]])
+}
+
+/// B-935, B-372, B-1921, B-948: an embedded unit is held on either sink. The opener and the
+/// sample calls write nothing, and `finish` hands the sink the whole unit in one write, with no
+/// seek: the header is the unit, every block in it as text and none after it. Each `Image` is
+/// `location="embedded"`, with no `compression`, `subblocks` or `checksum` of an uncompressed,
+/// undigested block, and its last child is a `Data` element whose `encoding` is `base64` or
+/// `hex` and whose text is the block's little-endian bytes in that encoding exactly: the
+/// standard alphabet with padding and no line break, or lowercase Base16. Both sinks write the
+/// same bytes, and `stored_bytes` is each block's decoded length.
+#[test]
+fn an_embedded_unit_is_held_and_written_at_finish() {
+    let (document, samples) = two_images();
+    for (location, encoding, text) in EMBEDDINGS {
+        let options = xisf().with_location(location);
+        let mut units = Vec::new();
+        for seekable in [false, true] {
+            let what = format!("{location:?}, seekable {seekable}");
+            let plan = options.plan(&document);
+            assert!(!plan.is_refused(), "{what}: {}", plan.report());
+            let planned = plan.document().clone();
+            let (sink, log) = Recording::new();
+            let mut writer = match seekable {
+                true => plan.seekable(sink),
+                false => plan.sequential(sink),
+            }
+            .expect("opens");
+            let opened = log.borrow().calls.clone();
+            assert!(
+                opened
+                    .iter()
+                    .all(|c| matches!(c, Call::Seek(SeekFrom::Current(0)))),
+                "{what}: the opener writes {opened:?}"
+            );
+            writer
+                .write_image(SampleSlice::U16(&samples[0]))
+                .expect("image 0");
+            for (k, run) in samples[1].chunks(70).enumerate() {
+                writer
+                    .write_at(k * 70, SampleSlice::U16(run))
+                    .expect("image 1");
+            }
+            assert_eq!(log.borrow().calls, opened, "{what}: the samples write");
+            let (_, report) = writer.finish().expect("finishes");
+            let bytes = log.borrow().bytes.clone();
+            common::xml::assert_xisf_header_parses(&bytes, &planned, &what);
+            let calls: Vec<Call> = log.borrow().calls[opened.len()..]
+                .iter()
+                .filter(|c| **c != Call::Flush)
+                .cloned()
+                .collect();
+            assert_eq!(calls, [Call::Write(bytes.len())], "{what}: one write");
+            let header = header_of(&bytes);
+            assert_eq!(16 + header.len(), bytes.len(), "{what}: nothing after it");
+            let blocks = embedded(header);
+            assert_eq!(blocks.len(), 2, "{what}");
+            for (i, block) in blocks.iter().enumerate() {
+                let what = format!("{what}: image {i}");
+                assert_eq!(block.location.as_deref(), Some("embedded"), "{what}");
+                assert_eq!(block.encoding.as_deref(), Some(encoding), "{what}");
+                assert!(
+                    !block.coded_on_image && block.compression.is_none(),
+                    "{what}"
+                );
+                assert!(
+                    block.subblocks.is_none() && block.checksum.is_none(),
+                    "{what}"
+                );
+                assert_eq!(block.text, text(&le(&samples[i])), "{what}");
+                if encoding == "base64" {
+                    let padding = block.text.len() - block.text.trim_end_matches('=').len();
+                    assert_eq!(padding, [1, 2][i], "{what}: the padding");
+                }
+                assert_eq!(
+                    report.images()[i].stored_bytes(),
+                    Some([2480, 400][i]),
+                    "{what}"
+                );
+            }
+            assert!(!header.contains("attachment"), "{what}");
+            assert!(!header.contains("XISF:BlockAlignmentSize"), "{what}");
+            assert_eq!(report.bytes_written(), Some(bytes.len() as u64), "{what}");
+            units.push(bytes);
+        }
+        assert!(units[0] == units[1], "{location:?}: the sinks differ");
+    }
+}
+
+/// B-1527, B-1533, B-2734, B-1526: an embedded block passes the attachment pipeline unchanged
+/// before its text encoding. Compressed, shuffled and split, its `Data` child carries the
+/// `compression` and `subblocks` the attached block's `Image` would, the text decodes to the
+/// stored bytes an attached write of the same image stores, and the `Image` carries neither.
+/// A digest is the `checksum` of `Image`, never of `Data`, and covers the decoded bytes, not the
+/// text (B-1523).
+#[test]
+fn an_embedded_block_is_a_data_child_carrying_its_coding() {
+    // A slow ramp, which every codec shrinks.
+    let samples: Vec<u16> = (0..1200).map(|i| i / 8).collect();
+    let document = Document::from(u16_spec(40, 30, 1));
+    let split = Compression::new(Codec::Zlib)
+        .with_shuffle(true)
+        .with_subblocks(astroframe::Subblocks::Bytes(500));
+    let mut cases = vec![
+        (xisf().with_compression(split), true),
+        (xisf().with_compression(Compression::new(Codec::Lz4)), true),
+    ];
+    if cfg!(feature = "checksum") {
+        cases.push((xisf().with_checksum(Checksum::Sha256), false));
+        cases.push((
+            xisf().with_compression(split).with_checksum(Checksum::Sha1),
+            true,
+        ));
+    }
+    let mut split = 0;
+    for (options, compressed) in cases {
+        let attached = write(&options, &document, &[SampleSlice::U16(&samples)]);
+        let attached_header = header_of(&attached);
+        let tag = &attached_header[attached_header.find("<Image ").expect("an image")..];
+        let tag = &tag[..tag.find('>').expect("its end")];
+        let attribute = |name: &str| {
+            tag.split(&format!(" {name}=\""))
+                .nth(1)
+                .map(|v| v[..v.find('"').expect("a quote")].to_owned())
+        };
+        let (position, size) = locations(attached_header)[0];
+        let stored = &attached[position as usize..(position + size) as usize];
+        for (location, encoding, text) in EMBEDDINGS {
+            let options = options.clone().with_location(location);
+            let what = format!("{options:?}");
+            for bytes in [
+                write(&options, &document, &[SampleSlice::U16(&samples)]),
+                write_seekable(&options, &document, &[SampleSlice::U16(&samples)]),
+            ] {
+                let header = header_of(&bytes);
+                let block = &embedded(header)[0];
+                assert_eq!(block.location.as_deref(), Some("embedded"), "{what}");
+                assert_eq!(block.encoding.as_deref(), Some(encoding), "{what}");
+                assert!(!block.coded_on_image, "{what}: coding on Image");
+                assert!(!block.checksum_on_data, "{what}: a checksum on Data");
+                assert_eq!(block.compression, attribute("compression"), "{what}");
+                assert_eq!(block.subblocks, attribute("subblocks"), "{what}");
+                assert_eq!(block.compression.is_some(), compressed, "{what}");
+                split += usize::from(block.subblocks.is_some());
+                assert_eq!(
+                    block.text,
+                    text(stored),
+                    "{what}: the attached stored bytes"
+                );
+                assert_eq!(block.checksum, attribute("checksum"), "{what}");
+                if let Some(checksum) = &block.checksum {
+                    let name = checksum.split(':').next().expect("a name");
+                    let want = common::digest::checksum_attr(name, stored);
+                    assert_eq!(format!("checksum=\"{checksum}\""), want, "{what}");
+                    let over_text = common::digest::checksum_attr(name, block.text.as_bytes());
+                    assert_ne!(want, over_text, "{what}");
+                }
+            }
+        }
+    }
+    assert!(split > 0, "a split block is in the set");
+}
+
+/// B-757: both embedded encodings decode on reread, plain, compressed and shuffled, split, and
+/// digested where the build computes one, each image bit for bit.
+#[cfg(feature = "read")]
+#[test]
+fn both_embedded_encodings_decode_on_reread() {
+    let (document, samples) = two_images();
+    let mut cases = vec![
+        xisf(),
+        xisf().with_compression(
+            Compression::new(Codec::Lz4)
+                .with_shuffle(true)
+                .with_subblocks(astroframe::Subblocks::Bytes(333)),
+        ),
+    ];
+    if cfg!(feature = "checksum") {
+        cases.push(
+            xisf()
+                .with_compression(Compression::new(Codec::Zlib))
+                .with_checksum(Checksum::Sha3_256),
+        );
+    }
+    for options in cases {
+        for (location, _, _) in EMBEDDINGS {
+            let options = options.clone().with_location(location);
+            let images: Vec<SampleSlice<'_>> =
+                samples.iter().map(|s| SampleSlice::U16(s)).collect();
+            let bytes = write(&options, &document, &images);
+            let mut reader =
+                astroframe::Reader::sequential(Cursor::new(&bytes)).expect("the unit reads");
+            for (i, want) in samples.iter().enumerate() {
+                let what = format!("{options:?}: image {i}");
+                assert!(reader.next_image().expect("walks"), "{what}");
+                let back = reader.read_samples().expect("decodes");
+                common::roundtrip::assert_same_samples(
+                    &back,
+                    astroframe::Samples::U16(want.clone()),
+                    &what,
+                );
+            }
+            assert!(!reader.next_image().expect("walks"), "{options:?}");
+        }
+    }
+}
+
+/// B-2813: a sink that fails after accepting `n` bytes, for every `n` short of the whole
+/// embedded unit of the 5 × 3 image, on either sink, under each supply and each encoding. The
+/// unit is held, so every sample call is accepted and `finish`, the one write site, is `Io`;
+/// it consumes the writer, so no later call exists to make. What the sink holds is that many
+/// bytes of the unit (B-1921), and a sink with room for the whole unit holds it.
+#[test]
+fn a_failing_sink_under_an_embedded_unit_is_io_at_finish() {
+    let samples = ramp(15);
+    let mut cases = vec![xisf()];
+    if cfg!(feature = "checksum") {
+        cases.push(
+            xisf()
+                .with_checksum(Checksum::Sha256)
+                .with_compression(Compression::new(Codec::Zlib).with_shuffle(true)),
+        );
+    }
+    for options in cases {
+        for (location, _, _) in EMBEDDINGS {
+            let options = options.clone().with_location(location);
+            let whole = write(&options, &small(), &[SampleSlice::U16(&samples)]);
+            for n in 0..=whole.len() {
+                for (seekable, runs) in [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let what = format!("{options:?}, n = {n}, seekable {seekable}, runs {runs}");
+                    let plan = options.plan(&small());
+                    let (finished, held) = if seekable {
+                        let mut sink = FailingCursor::after(n);
+                        let mut writer = plan.seekable(&mut sink).expect("opens");
+                        feed_small(&mut writer, &samples, runs, &what);
+                        let finished = writer.finish().map(drop);
+                        (finished, sink.cursor.into_inner())
+                    } else {
+                        let mut sink = Failing::after(n);
+                        let mut writer = plan.sequential(&mut sink).expect("opens");
+                        feed_small(&mut writer, &samples, runs, &what);
+                        let finished = writer.finish().map(drop);
+                        (finished, sink.bytes)
+                    };
+                    match finished {
+                        Ok(()) => assert_eq!(n, whole.len(), "{what}: finished"),
+                        Err(error) => {
+                            assert!(n < whole.len(), "{what}: {error}");
+                            assert_eq!(kind(&error), "Io", "{what}: {error}");
+                        }
+                    }
+                    assert_eq!(held, whole[..n], "{what}: a prefix of the unit");
+                }
+            }
+        }
+    }
+}
+
+/// The 5 × 3 image's samples into `writer`, whole or one sample at a time, every one accepted:
+/// a held unit writes nothing before `finish`.
+fn feed_small<W: Write>(writer: &mut Writer<W>, samples: &[u16], runs: bool, what: &str) {
+    let accepted = if runs {
+        (0..samples.len())
+            .try_for_each(|i| writer.write_at(i, SampleSlice::U16(&samples[i..i + 1])))
+    } else {
+        writer.write_image(SampleSlice::U16(samples))
+    };
+    accepted.unwrap_or_else(|e| panic!("{what}: a held unit writes nothing before finish: {e}"));
 }
 
 /// § XISF structure, asserted on bytes, for compressed blocks. Each block's `compression`

@@ -2314,9 +2314,10 @@ impl Unit {
         let xisf = self.target == Format::Xisf;
         let embedded = xisf && self.location != BlockLocation::Attachment;
         // An embedded unit is held whatever the sink, and costs what the same configuration
-        // costs on a sequential sink. A compressed or digested unit is held on one.
+        // costs on a sequential sink, every stored block kept to `finish`, when the header
+        // that carries them as text is written. A compressed or digested unit is held on one.
         let sequential = embedded || sink == SinkKind::Sequential;
-        let keeps_blocks = xisf && sequential && (self.compressed || self.checksum);
+        let keeps_blocks = embedded || (xisf && sequential && (self.compressed || self.checksum));
         let mut holds_image = false;
         let mut working = 0u64;
         let mut kept = 0u64;
@@ -2363,7 +2364,7 @@ impl Unit {
             // at a time.
             bytes = bytes.saturating_add(self.largest_property);
         }
-        if keeps_blocks || embedded {
+        if keeps_blocks {
             Residency::Unit { bytes }
         } else if holds_image {
             Residency::Image { bytes }
@@ -7371,8 +7372,9 @@ mod tests {
         }
     }
 
-    /// An embedded unit is held on every sink and costs the `Sequential` column, with every
-    /// block also in the header as text: `4 ⌈S/3⌉` in Base64, `2 S` in Base16.
+    /// An embedded unit is held on every sink and costs the `Sequential` column of a held
+    /// unit, every stored block kept to `finish` and also in the header as text: `4 ⌈S/3⌉` in
+    /// Base64, `2 S` in Base16.
     #[cfg(feature = "xisf")]
     #[test]
     fn embedded_blocks_are_header_text_in_a_held_unit() {
@@ -7394,14 +7396,14 @@ mod tests {
             );
         };
         let base64_unit = plain.clone().with_location(BlockLocation::EmbeddedBase64);
-        held(&base64_unit, &document, base64, 0);
+        held(&base64_unit, &document, base64, 126);
         let base16_unit = plain.clone().with_location(BlockLocation::EmbeddedBase16);
-        held(&base16_unit, &document, base16, 0);
+        held(&base16_unit, &document, base16, 126);
         let summed = base64_unit.clone().with_checksum(Checksum::Sha256);
         held(&summed, &document, base64, 126);
         // Base64 rounds up to whole groups of three bytes: 14 bytes are 20 characters.
         let odd = Document::from(spec(7, 1, 1));
-        held(&base64_unit, &odd, 20, 0);
+        held(&base64_unit, &odd, 20, 14);
     }
 
     /// FITS stores channels as planes; one channel has one order.

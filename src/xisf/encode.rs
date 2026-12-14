@@ -249,8 +249,9 @@ pub(crate) struct Stored {
 
 /// What a held pixel block's bytes decided once it was stored: its stored size, whether it is
 /// stored with its `compression` attribute, and each subblock's stored and uncompressed
-/// length. An unshuffled block that did not shrink is stored plain, without one; a shuffled
-/// block keeps it whatever its subblocks became.
+/// length; and, for an embedded block, the stored bytes its text encodes. An unshuffled block
+/// that did not shrink is stored plain, without one; a shuffled block keeps it whatever its
+/// subblocks became.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Decided<'a> {
     pub(crate) size: u64,
@@ -259,6 +260,9 @@ pub(crate) struct Decided<'a> {
     pub(crate) digest: Option<&'a str>,
     /// The `c,u` pair of each subblock, in order; one pair for a block of one subblock.
     pub(crate) subblocks: &'a [(u64, u64)],
+    /// The stored subblocks, in order: what an embedded block's text encodes. Empty for an
+    /// attached block, and for a header rendered to be measured without its text.
+    pub(crate) segments: &'a [Vec<u8>],
 }
 
 /// The generated properties a unit's stored blocks decide.
@@ -413,9 +417,10 @@ impl Header {
     /// The header, appended to `out`: `XISF:CreationTime` as `time`, and the attached blocks at
     /// `positions`, in the file order of [`attachments`](Self::attachments). `decided` is
     /// empty for a header written at open, whose blocks are uncompressed, and otherwise holds
-    /// what each pixel block's bytes decided, in order: its stored size, its `compression` and
-    /// its digest. A header written at open states no digest, and the openers admit no unit
-    /// whose blocks carry one on that path.
+    /// what each pixel block's bytes decided, in order: its stored size, its `compression`, its
+    /// digest and, embedded, the stored bytes its text encodes. A header written at open states
+    /// no digest, and the openers admit no unit whose blocks carry one on that path, nor one
+    /// whose blocks are embedded.
     pub(crate) fn render(
         &self,
         time: SystemTime,
@@ -432,8 +437,8 @@ impl Header {
             positions,
             property: 0,
             pixel: properties,
-            first_pixel: properties,
             decided,
+            image: 0,
             block: None,
         };
         walk(self, &time_point(time), &mut render);
@@ -485,12 +490,15 @@ trait Emit {
     fn data(&mut self, text: &str);
     /// ` location="attachment:position:size"`, for a pixel block or a property block.
     fn attachment(&mut self, size: u64, pixels: bool);
+    /// An `Image` element begins: the pixel block the calls up to the next one name with
+    /// `pixels` is its own.
+    fn image(&mut self);
     /// `compression` and `subblocks`, whose stored lengths a block's bytes decide.
-    fn coding(&mut self, stored: &Stored);
+    fn coding(&mut self, stored: &Stored, pixels: bool);
     /// `checksum`, whose digest a block's bytes decide.
-    fn checksum(&mut self, stored: &Stored);
+    fn checksum(&mut self, stored: &Stored, pixels: bool);
     /// An inline or embedded block's text.
-    fn text(&mut self, encoding: Encoding, bytes: u64);
+    fn text(&mut self, encoding: Encoding, bytes: u64, pixels: bool);
     /// The document keywords under one image; `measured` is what they count to.
     fn shared_keywords(&mut self, list: &[KeywordItem], measured: &Length);
 }
@@ -616,12 +624,12 @@ fn property_element<E: Emit>(e: &mut E, item: &PropertyItem) {
                 Location::Attachment => e.markup("/>"),
                 Location::Inline(encoding) => {
                     e.markup(">");
-                    e.text(encoding, stored.bytes);
+                    e.text(encoding, stored.bytes, false);
                     end(e, element::PROPERTY);
                 }
                 Location::Embedded(encoding) => {
                     e.markup(">");
-                    data_element(e, stored, encoding);
+                    data_element(e, stored, encoding, false);
                     end(e, element::PROPERTY);
                 }
             }
@@ -641,23 +649,25 @@ fn block_tail<E: Emit>(e: &mut E, stored: &Stored, pixels: bool) {
         }
     }
     if !matches!(stored.location, Location::Embedded(_)) {
-        e.coding(stored);
+        e.coding(stored, pixels);
     }
-    e.checksum(stored);
+    e.checksum(stored, pixels);
 }
 
 /// An embedded block's `Data` child: its encoding, its compression attributes, its text.
-fn data_element<E: Emit>(e: &mut E, stored: &Stored, encoding: Encoding) {
+/// `pixels`: the block is its image's pixel block.
+fn data_element<E: Emit>(e: &mut E, stored: &Stored, encoding: Encoding, pixels: bool) {
     open(e, element::DATA);
     e.attribute("encoding", encoding.name());
-    e.coding(stored);
+    e.coding(stored, pixels);
     e.markup(">");
-    e.text(encoding, stored.bytes);
+    e.text(encoding, stored.bytes, pixels);
     end(e, element::DATA);
 }
 
 fn image_element<E: Emit>(e: &mut E, image: &ImageItem, shared: &[KeywordItem], measured: &Length) {
     let a = &image.attributes;
+    e.image();
     open(e, element::IMAGE);
     let (w, h, c) = a.geometry;
     e.number("geometry", format_args!("{w}:{h}:{c}"));
@@ -727,7 +737,7 @@ fn image_element<E: Emit>(e: &mut E, image: &ImageItem, shared: &[KeywordItem], 
         e.markup("/>");
     }
     if let Location::Embedded(encoding) = image.block.location {
-        data_element(e, &image.block, encoding);
+        data_element(e, &image.block, encoding, true);
     }
     end(e, element::IMAGE);
 }
@@ -867,7 +877,9 @@ impl Emit for Length {
         self.attribute_len("location", prefix + 1 + digits(size));
     }
 
-    fn coding(&mut self, stored: &Stored) {
+    fn image(&mut self) {}
+
+    fn coding(&mut self, stored: &Stored, _pixels: bool) {
         let Some((codec, shuffled, item)) = stored.codec else {
             return;
         };
@@ -899,13 +911,13 @@ impl Emit for Length {
         }
     }
 
-    fn checksum(&mut self, stored: &Stored) {
+    fn checksum(&mut self, stored: &Stored, _pixels: bool) {
         if let Some((name, hex)) = stored.checksum {
             self.attribute_len("checksum", name.len() as u64 + 1 + hex);
         }
     }
 
-    fn text(&mut self, encoding: Encoding, bytes: u64) {
+    fn text(&mut self, encoding: Encoding, bytes: u64, _pixels: bool) {
         match encoding.text(bytes) {
             Some(len) => self.add_text(len),
             None => self.overflowed = true,
@@ -930,11 +942,11 @@ struct Render<'a> {
     /// follow every property block.
     property: usize,
     pixel: usize,
-    /// The first pixel block's index into `positions`.
-    first_pixel: usize,
     /// What each pixel block's bytes decided, in order; empty for a header written at open.
     decided: &'a [Decided<'a>],
-    /// What the pixel block whose start tag is being written decided.
+    /// The next `Image` element's index into `decided`.
+    image: usize,
+    /// What the pixel block of the `Image` element being written decided.
     block: Option<Decided<'a>>,
 }
 
@@ -979,11 +991,8 @@ impl Emit for Render<'_> {
         let position = self.positions.get(at).copied().unwrap_or(0);
         *next += 1;
         // A held pixel block is as long as it was stored.
-        self.block = match pixels {
-            true => self.decided.get(at - self.first_pixel).copied(),
-            false => None,
-        };
-        let size = self.block.map_or(size, |d| d.size);
+        let block = self.block.filter(|_| pixels);
+        let size = block.map_or(size, |d| d.size);
         let text = format!("{}{position}:{size}", wire::location::ATTACHMENT);
         self.attribute("location", &text);
     }
@@ -992,9 +1001,14 @@ impl Emit for Render<'_> {
     /// uncompressed size and, shuffled, the item size (§10.6); then, for a block of more than
     /// one subblock, `subblocks`, each pair as it was stored. A header written at open holds
     /// uncompressed blocks only.
-    fn coding(&mut self, stored: &Stored) {
+    fn image(&mut self) {
+        self.block = self.decided.get(self.image).copied();
+        self.image += 1;
+    }
+
+    fn coding(&mut self, stored: &Stored, pixels: bool) {
         let (Some((name, shuffled, item)), Some(decided @ Decided { coded: true, .. })) =
-            (stored.codec, self.block)
+            (stored.codec, self.block.filter(|_| pixels))
         else {
             return;
         };
@@ -1010,25 +1024,87 @@ impl Emit for Render<'_> {
     }
 
     /// `checksum`, `name:digest`, for a held pixel block whose bytes were digested.
-    fn checksum(&mut self, stored: &Stored) {
+    fn checksum(&mut self, stored: &Stored, pixels: bool) {
         if let (
             Some((name, _)),
             Some(Decided {
                 digest: Some(hex), ..
             }),
-        ) = (stored.checksum, self.block)
+        ) = (stored.checksum, self.block.filter(|_| pixels))
         {
             self.attribute("checksum", &format!("{name}:{hex}"));
         }
     }
 
-    fn text(&mut self, _encoding: Encoding, _bytes: u64) {}
+    /// An embedded pixel block's text, encoded from its stored subblocks. A block whose
+    /// segments are not given renders none, as a header measured without its text does.
+    fn text(&mut self, encoding: Encoding, _bytes: u64, pixels: bool) {
+        if let Some(block) = self.block.filter(|_| pixels) {
+            encoded(encoding, block.segments, self.out);
+        }
+    }
 
     fn shared_keywords(&mut self, list: &[KeywordItem], _measured: &Length) {
         for keyword in list {
             keyword_element(self, keyword);
         }
     }
+}
+
+/// `segments`, concatenated, as `encoding`'s text appended to `out` (§10.3): Base64 in the
+/// standard alphabet with padding and no line break, each group of three bytes whole whatever
+/// segment boundary it straddles, or lowercase Base16.
+fn encoded(encoding: Encoding, segments: &[Vec<u8>], out: &mut Vec<u8>) {
+    match encoding {
+        Encoding::Base16 => {
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
+            for byte in segments.iter().flatten() {
+                out.push(DIGITS[usize::from(byte >> 4)]);
+                out.push(DIGITS[usize::from(byte & 0xf)]);
+            }
+        }
+        Encoding::Base64 => {
+            let mut group = [0u8; 3];
+            let mut held = 0;
+            for segment in segments {
+                let mut rest = segment.as_slice();
+                if held > 0 {
+                    let take = (3 - held).min(rest.len());
+                    group[held..held + take].copy_from_slice(&rest[..take]);
+                    held += take;
+                    rest = &rest[take..];
+                    if held < 3 {
+                        continue;
+                    }
+                    base64(&group, out);
+                }
+                let whole = rest.len() - rest.len() % 3;
+                base64(&rest[..whole], out);
+                let tail = &rest[whole..];
+                group[..tail.len()].copy_from_slice(tail);
+                held = tail.len();
+            }
+            base64(&group[..held], out);
+        }
+    }
+}
+
+/// `bytes` as padded Base64, appended to `out`. The text's length is computed before it is
+/// written, so the encoder always has room; were it not to, nothing is appended, and the
+/// header's length check finds the shortfall.
+fn base64(bytes: &[u8], out: &mut Vec<u8>) {
+    use base64::Engine as _;
+    let Some(length) = base64::encoded_len(bytes.len(), true) else {
+        return;
+    };
+    let at = out.len();
+    let Some(end) = at.checked_add(length) else {
+        return;
+    };
+    out.resize(end, 0);
+    let engine = &base64::engine::general_purpose::STANDARD;
+    let written = engine.encode_slice(bytes, &mut out[at..]).unwrap_or(0);
+    out.truncate(at + written);
 }
 
 /// A `subblocks` value (§10.6): `c,u` for each subblock, joined by colons, in plain decimal.
