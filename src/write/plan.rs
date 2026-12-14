@@ -2151,6 +2151,9 @@ fn resolve_subblocks(subblocks: Subblocks, shuffled: bool, bytes: u64) -> Subblo
 /// The run buffer, `R`: what the writer converts runs into on their way to the sink.
 pub(super) const RUN_BUFFER: u64 = 256 << 10;
 
+/// The signature, the header's length and the reserved bytes before an XISF header (§9.2).
+const XISF_PREAMBLE: u64 = 16;
+
 /// The conversion scratch, `K`: what a sample converter's output is written into, once per
 /// writer.
 pub(super) const CONVERSION_SCRATCH: u64 = 256 << 10;
@@ -2165,6 +2168,8 @@ struct Unit {
     compressed: bool,
     checksum: bool,
     location: BlockLocation,
+    /// `WriteOptions::block_alignment`.
+    alignment: u16,
     /// `H`: on XISF the header's upper bound, `F + 20n`, which holds the text of every inline
     /// and embedded block; on FITS the largest header, which the writer lays out whole. Before
     /// the walk sets it, or when the walk stops at step 1, the XISF block text alone.
@@ -2240,6 +2245,7 @@ impl Unit {
             compressed: coding.is_some(),
             checksum: digest.is_some(),
             location: place.location,
+            alignment: place.block_alignment,
             header: 0,
             attached_properties: 0,
             largest_property: 0,
@@ -2332,6 +2338,16 @@ impl Unit {
             working = working.max(split_buffers(coding, self.largest_property));
         }
         let mut bytes = working.saturating_add(self.header);
+        if xisf {
+            // An XISF header is allocated with the preamble before it.
+            bytes = bytes.saturating_add(XISF_PREAMBLE);
+        }
+        if xisf && !sequential && (self.compressed || self.checksum) {
+            // The reservation the opener writes in the header's place is one allocation, and
+            // holds the zero bytes to the first block too, fewer than the alignment. Every other
+            // gap goes out from no buffer of its size.
+            bytes = bytes.saturating_add(u64::from(self.alignment).saturating_sub(1));
+        }
         if self.converted {
             bytes = bytes.saturating_add(CONVERSION_SCRATCH);
         }
@@ -7097,12 +7113,12 @@ mod tests {
     }
 
     /// `H` of an XISF plan: the header's upper bound, `F + 20n`, which § Streaming and memory
-    /// counts whole.
+    /// counts whole, and the preamble it is allocated with.
     #[cfg(feature = "xisf")]
     fn h(options: &WriteOptions, document: &Document) -> u64 {
         let plan = super::plan(options, document);
         assert!(plan.unit.header > 0);
-        plan.unit.header
+        plan.unit.header + XISF_PREAMBLE
     }
 
     #[cfg(any(feature = "fits", feature = "xisf"))]
@@ -7165,6 +7181,41 @@ mod tests {
                     bytes: R + 126 + hs
                 }
             );
+        }
+    }
+
+    /// The header reservation of a unit whose header is written last on a seekable sink holds
+    /// the zero bytes to the first block, and those are counted at their longest, one fewer
+    /// than the alignment; no other configuration allocates a gap. Aligned at 65,535 a plan
+    /// costs what it costs unaligned, its header's own growth aside, and 65,534 bytes more
+    /// exactly when it reserves.
+    #[cfg(feature = "xisf")]
+    #[test]
+    fn an_aligned_reservation_counts_its_gap() {
+        let document = two_images();
+        let plain = WriteOptions::new(Format::Xisf);
+        let lz4 = plain.clone().with_compression(Compression::new(Codec::Lz4));
+        let summed = plain.clone().with_checksum(Checksum::Sha1);
+        for (what, options, reserves) in [
+            ("plain", plain, false),
+            ("lz4", lz4, true),
+            ("checksum", summed, true),
+        ] {
+            let aligned = options.clone().with_block_alignment(u16::MAX);
+            let grown = h(&aligned, &document) - h(&options, &document);
+            for sink in SINKS {
+                for supply in SUPPLIES {
+                    let gap = match reserves && sink == SinkKind::Seekable {
+                        true => u64::from(u16::MAX) - 1,
+                        false => 0,
+                    };
+                    assert_eq!(
+                        residency(&aligned, &document, sink, supply).bytes(),
+                        residency(&options, &document, sink, supply).bytes() + grown + gap,
+                        "{what} {sink:?} {supply:?}"
+                    );
+                }
+            }
         }
     }
 

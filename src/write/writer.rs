@@ -800,10 +800,15 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             return self.check_end(0);
         }
         if let Some(header) = &self.plan.xisf {
-            let length = self.hdus.first().map_or(0, |unit| unit.end);
+            let (length, fill) = self
+                .hdus
+                .first()
+                .map_or((0, 0), |unit| (unit.header, unit.fill));
             let mut bytes = plain_buffer(length, "the XISF header")?;
             xisf_header(header, &self.hdus, &[], &mut bytes).map_err(|o| self.failed(o))?;
             self.out.write(&bytes).map_err(|f| self.fault(f))?;
+            self.out.zeros(fill).map_err(|f| self.fault(f))?;
+            self.out.flush().map_err(|f| self.fault(f))?;
             // One header states every block, so no image's samples wait for one.
             self.headers = self.hdus.len();
             return self.check_end(0);
@@ -1137,10 +1142,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             self.out.write(&held).map_err(|f| self.fault(f))?;
         }
         let fill = self.hdus.get(h).map_or(0, |hdu| hdu.fill);
-        match self.out.buffered(fill as usize) {
-            Ok(into) => into.fill(0),
-            Err(f) => return Err(self.fault(f)),
-        }
+        self.out.zeros(fill).map_err(|f| self.fault(f))?;
         self.out.flush().map_err(|f| self.fault(f))?;
         self.check_end(h)?;
         if let (Some(data), Some(seek)) = (self.out.sum.take(), self.out.seek) {
@@ -1312,22 +1314,20 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         };
         let alignment = self.plan.settings.block_alignment;
         let hdus = unit_layout(&mut header, &self.unit, alignment).map_err(|o| self.failed(o))?;
-        let length = hdus.first().map_or(0, |unit| unit.end);
+        let (length, fill) = hdus.first().map_or((0, 0), |unit| (unit.header, unit.fill));
         let mut bytes = plain_buffer(length, "the XISF header")?;
         xisf_header(&header, &hdus, &self.unit, &mut bytes).map_err(|o| self.failed(o))?;
         self.hdus = hdus;
         self.out.write(&bytes).map_err(|f| self.fault(f))?;
         drop(bytes);
+        self.out.zeros(fill).map_err(|f| self.fault(f))?;
         self.check_end(0)?;
         for i in 0..self.unit.len() {
             for segment in std::mem::take(&mut self.unit[i].segments) {
                 self.out.write(&segment).map_err(|f| self.fault(f))?;
             }
             let fill = self.hdus.get(i + 1).map_or(0, |hdu| hdu.fill);
-            match self.out.buffered(fill as usize) {
-                Ok(into) => into.fill(0),
-                Err(f) => return Err(self.fault(f)),
-            }
+            self.out.zeros(fill).map_err(|f| self.fault(f))?;
             self.out.flush().map_err(|f| self.fault(f))?;
             self.check_end(i + 1)?;
         }
@@ -1778,6 +1778,25 @@ impl<W: Write> Out<W> {
         Ok(&mut self.buffer[at..])
     }
 
+    /// `n` zero bytes after what the run buffer holds: the fill to the 2880-byte boundary, or
+    /// the gap the alignment puts after an XISF header or block. They go through the run buffer
+    /// when the writer has one, and are otherwise handed to the sink from [`ZEROS`]: a writer
+    /// with no run buffer allocates no gap, whose size `residency` does not count.
+    fn zeros(&mut self, n: u64) -> std::result::Result<(), Fault> {
+        let mut left = n;
+        while left > 0 {
+            let capacity = self.buffer.capacity();
+            let room = if capacity == 0 { ZEROS.len() } else { capacity };
+            let length = usize::try_from(left).map_or(room, |left| left.min(room));
+            match capacity {
+                0 => self.write(&ZEROS[..length])?,
+                _ => self.buffered(length)?.fill(0),
+            }
+            left -= length as u64;
+        }
+        Ok(())
+    }
+
     /// Hands the run buffer to the sink, and empties it.
     fn flush(&mut self) -> std::result::Result<(), Fault> {
         if self.buffer.is_empty() {
@@ -1873,6 +1892,11 @@ enum Sums {
     /// The HDU's data unit sums to this: the final cards.
     Summed(u32),
 }
+
+/// The zero bytes a writer with no run buffer hands the sink for a fill or a gap, a piece at a
+/// time: at least the longest gap an alignment of at most 65,535 bytes leaves, so that any gap
+/// goes out in one write.
+static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
 
 /// One header record.
 const RECORD: usize = 80;
@@ -2162,8 +2186,9 @@ fn xisf_layout(
 }
 
 /// An XISF unit's first bytes into `out`, which has room for them: the signature, the header's
-/// length, the reserved bytes, the header with every position `hdus` places and, for a held
-/// unit, what each of its `held` blocks decided, and the zero bytes before the first block.
+/// length, the reserved bytes, and the header with every position `hdus` places and, for a held
+/// unit, what each of its `held` blocks decided. The zero bytes before the first block are not
+/// part of `out`: the caller writes them from no buffer of their size.
 /// `XISF:CreationTime` is the time stated, or the clock read now. A header of another length
 /// than the layout fixed is the check, before any byte is written.
 #[cfg(feature = "xisf")]
@@ -2187,7 +2212,6 @@ fn xisf_header(
     if rendered != laid_out {
         return Err(Observed::HeaderLength { rendered, laid_out });
     }
-    out.resize(out.len() + unit.fill as usize, 0);
     Ok(())
 }
 

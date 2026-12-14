@@ -517,6 +517,17 @@ asserted against the property-blocks design's § Problem figures. Its sizes, "6.
 or in mebibytes. A failure prints a frame's path, a property's index and an error's class, and
 never an identifier, a value or an error message, which can quote the header.
 
+### The zero bytes of an XISF gap are written from no buffer of their size, except the reservation
+
+`residency` names no term for the zero bytes the alignment puts after the header and between
+blocks, up to 65,534 each. The writer therefore allocates none: a fill or gap goes through the
+run buffer when the writer has one, and is otherwise handed to the sink from a static block of
+zeros. The one allocation that holds a gap is the zero-filled header reservation of a unit whose
+header is written last on a seekable sink, which the hardening rules require to be one fallible
+allocation and which reaches the first block. `residency` counts it there, at its longest, one
+byte fewer than the alignment. The 16-byte preamble is allocated with every XISF header, so it
+is counted with `H` on every XISF unit.
+
 ## Dependency policy: one reviewed exception
 
 § Dependencies of the design assumes the runtime graph is clean of the banned numeric helpers.

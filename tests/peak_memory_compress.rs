@@ -37,7 +37,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
     Codec, Compression, Conversion, Document, Format, ImageSpec, SampleConverter, SampleFormat,
-    SampleSlice, SinkKind, Subblocks, Supply, WriteOptions,
+    SampleSlice, SinkKind, Subblocks, Supply, WriteOptions, WriteReport, Writer,
 };
 
 #[global_allocator]
@@ -96,6 +96,7 @@ fn the_writer_holds_what_a_compressed_block_needs() {
     #[cfg(feature = "checksum")]
     a_digest_is_computed_as_the_block_is_stored(&noise);
     a_seekable_sink_holds_no_stored_block(&noise);
+    an_aligned_unit_allocates_within_its_residency(&noise);
 }
 
 /// A seekable sink that keeps nothing: it counts the bytes it is handed and where it stands.
@@ -221,6 +222,87 @@ fn a_seekable_sink_holds_no_stored_block(noise: &[u16]) {
             "{what}: a peak of {peak} bytes, above the {stated} the seekable residency states"
         );
     }
+}
+
+/// The zero bytes the alignment puts before and between blocks are sized by the caller, and a
+/// writer buffer of their size is one `residency` reports. Aligned at 65,535, the longest gaps
+/// there are, three small images allocate within what `residency` states on either sink,
+/// plain, compressed and, with the `checksum` feature, digested, in every header layout mode;
+/// and what the alignment adds to the bytes allocated, against the same write unaligned, is
+/// what it adds to the residency. The gaps go out from no buffer of their size, and the one
+/// allocation that holds one, the header reservation, is counted. The images are small so that
+/// the gaps are most of the unit.
+fn an_aligned_unit_allocates_within_its_residency(noise: &[u16]) {
+    // What `residency` names no buffer for: the layout, the positions, the digests' text and
+    // the report, a few KiB for three images and far under a gap of 64 KiB.
+    const LAYOUT: u64 = 4 << 10;
+    let side = 16;
+    let samples = &noise[..side * side];
+    let small = || ImageSpec::new(side as u32, side as u32, 1, SampleFormat::U16).expect("sizes");
+    let mut document = Document::from(small());
+    document.push(small());
+    document.push(small());
+    let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let plain = WriteOptions::new(Format::Xisf).with_creation_time(time);
+    let lz4 = Compression::new(Codec::Lz4).with_subblocks(Subblocks::Whole);
+    let mut cases = vec![("plain", plain.clone()), ("lz4, whole", options(lz4))];
+    if cfg!(feature = "checksum") {
+        cases.push(("digest", plain.with_checksum(astroframe::Checksum::Sha256)));
+    }
+    // The residency, the peak, the bytes allocated and the unit's length, at `alignment`.
+    let measure = |options: &WriteOptions, sink: SinkKind, alignment: u16| {
+        let plan = options
+            .clone()
+            .with_block_alignment(alignment)
+            .plan(&document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let stated = plan.residency(sink, Supply::Whole).bytes();
+        alloc::reset();
+        // Neither sink keeps what it is handed, which is the caller's memory.
+        let report = if sink == SinkKind::Seekable {
+            three(plan.seekable(Discard::default()).expect("opens"), samples)
+        } else {
+            three(plan.sequential(std::io::sink()).expect("opens"), samples)
+        };
+        let (peak, total) = (alloc::peak() as u64, alloc::total() as u64);
+        (
+            stated,
+            peak,
+            total,
+            report.bytes_written().expect("a length"),
+        )
+    };
+    for (what, options) in cases {
+        for sink in [SinkKind::Seekable, SinkKind::Sequential] {
+            let (stated, peak, total, end) = measure(&options, sink, u16::MAX);
+            assert!(
+                end > 2 * u64::from(u16::MAX),
+                "{what}, {sink:?}: the unit of {end} bytes is not aligned"
+            );
+            assert!(
+                peak <= stated + LAYOUT,
+                "{what}, {sink:?}: a peak of {peak} bytes, above the {stated} the residency \
+                 states and {LAYOUT} of layout"
+            );
+            let (unaligned, _, before, _) = measure(&options, sink, 0);
+            let (added, stated_added) = (total.saturating_sub(before), stated - unaligned);
+            assert!(
+                added <= stated_added + LAYOUT,
+                "{what}, {sink:?}: the alignment adds {added} bytes to what is allocated and \
+                 {stated_added} to the residency: a gap is held in a buffer of its size"
+            );
+        }
+    }
+}
+
+/// `samples` written as each of three images, and the report.
+fn three<W: std::io::Write>(mut writer: Writer<W>, samples: &[u16]) -> WriteReport {
+    for _ in 0..3 {
+        writer
+            .write_image(SampleSlice::U16(samples))
+            .expect("writes");
+    }
+    writer.finish().expect("finishes").1
 }
 
 /// Whole, shuffled, no converter: the writer allocates the shuffled block and one output

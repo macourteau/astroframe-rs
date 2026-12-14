@@ -266,7 +266,10 @@ release that ships the writer, and the version stays 0.4.1 until then.
   blocks making up the difference, and `XISF:BlockAlignmentSize` states the value. The
   alignment is part of the layout's fixed point: a reservation is sized at the widest
   positions rounded to the alignment, its first block begins where the reservation ends, and
-  each later block at the end of the one before rounded up. No decoded output moves: the reader
+  each later block at the end of the one before rounded up. The zero bytes of a gap are written
+  from no buffer of their size; the header reservation, the one allocation that holds a gap, is
+  counted by `WritePlan::residency` at its longest, as is the 16-byte preamble of every XISF
+  header. No decoded output moves: the reader
   is unchanged, and the suite under `--all-features` and under `read,fits,xisf,checksum`
   passes as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
