@@ -2106,17 +2106,25 @@ fn fits_data_unit(samples: u64) -> u64 {
 
 /// The compression in force for a block of `bytes` bytes of `stored` samples: shuffling dropped
 /// for one-byte samples, the codec's default level for `None`, and the subblock size resolved.
-/// The one place `Subblocks::Auto` and the default level are resolved.
+/// The one place `Subblocks::Auto` is resolved, and with [`level`] the default level.
 fn resolve(compression: Compression, stored: SampleFormat, bytes: u64) -> Compression {
     let shuffle = compression.shuffle && stored.bytes() > 1;
     Compression {
         codec: compression.codec,
         shuffle,
-        level: match compression.codec {
-            Codec::Zlib | Codec::Zstd => compression.level.or(Some(1)),
-            Codec::Lz4 => compression.level,
-        },
+        level: level(compression),
         subblocks: resolve_subblocks(compression.subblocks, shuffle, bytes),
+    }
+}
+
+/// The level in force under `compression`: the one stated, or the codec's default for `None`,
+/// 1 for zlib and zstd; LZ4 has none. The only holder of the default: the header's
+/// `XISF:CompressionLevel`, the zstd window and the encoder state take the level from here, so
+/// that none states a level the blocks were not coded at.
+fn level(compression: Compression) -> Option<i32> {
+    match compression.codec {
+        Codec::Zlib | Codec::Zstd => compression.level.or(Some(1)),
+        Codec::Lz4 => compression.level,
     }
 }
 
@@ -2425,15 +2433,15 @@ pub(super) fn output_buffer(codec: Codec, n: u64) -> u64 {
 /// target* grades each entry: estimates from each encoder's documented state, rounded up, not
 /// measurements of this writer.
 fn encoder_state(compression: Compression) -> u64 {
-    match (compression.codec, compression.level.unwrap_or(1)) {
+    match (compression.codec, level(compression)) {
         // miniz_oxide: a 32 KiB window, two 32 Ki-entry hash chains and the code buffer.
         (Codec::Zlib, _) => 512 << 10,
         // lz4_flex: a 4096-entry hash table.
         (Codec::Lz4, _) => 64 << 10,
         // libzstd: the window and the match-finder tables of the level's strategy.
-        (Codec::Zstd, ..=2) => 16 << 20,
-        (Codec::Zstd, 3..=8) => 64 << 20,
-        (Codec::Zstd, 9..=16) => 192 << 20,
+        (Codec::Zstd, Some(..=2)) => 16 << 20,
+        (Codec::Zstd, Some(3..=8)) => 64 << 20,
+        (Codec::Zstd, Some(9..=16)) => 192 << 20,
         (Codec::Zstd, _) => 256 << 20,
     }
 }
@@ -3901,16 +3909,13 @@ mod xisf_items {
                 ),
             ));
         }
-        if let Some(Compression {
-            codec: Codec::Zstd,
-            level,
-            ..
-        }) = unit.coding
+        if let Some(c) = unit.coding.filter(|c| c.codec == Codec::Zstd)
+            && let Some(level) = super::level(c)
         {
             findings.extend(over(
                 "zstd_window_bytes",
                 limits.zstd_window_bytes,
-                zstd_window(level.unwrap_or(1)),
+                zstd_window(level),
             ));
         }
         let lists = std::iter::once((None, &document_properties)).chain(
@@ -4597,11 +4602,13 @@ mod xisf_items {
                 false => name.to_owned(),
             };
             out.push(text(COMPRESSION_CODECS, "String", Cow::Owned(codecs)));
-            let level = c.level.unwrap_or(1);
-            let scaled = match c.codec {
-                Codec::Zlib => Some(1 + 11 * level),
-                Codec::Zstd => Some((1.0 + 99.0 * f64::from(level - 1) / 21.0).round() as i32),
-                Codec::Lz4 => None,
+            // The level the blocks are coded at, as the plan resolves it.
+            let scaled = match (c.codec, super::level(c)) {
+                (Codec::Zlib, Some(level)) => Some(1 + 11 * level),
+                (Codec::Zstd, Some(level)) => {
+                    Some((1.0 + 99.0 * f64::from(level - 1) / 21.0).round() as i32)
+                }
+                (Codec::Lz4, _) | (_, None) => None,
             };
             if let Some(scaled) = scaled {
                 out.push(text(

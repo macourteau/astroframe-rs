@@ -3220,6 +3220,67 @@ mod compressed {
         assert!(property(&header(&lz4), "XISF:CompressionCodecs").is_some());
     }
 
+    /// A level of `None` is resolved once, by the plan, and every use of the level takes the
+    /// plan's resolution: the plan of a codec's default level and the plan stating the level its
+    /// report resolved find the same notes, the zstd window note included, state the same
+    /// residency on every sink and supply, and write the same bytes, `XISF:CompressionLevel`
+    /// included. A default resolved a second time, by the header, the window or the encoder
+    /// state, parts them the day it differs from the plan's.
+    #[test]
+    fn a_default_level_is_used_as_the_plan_resolved_it() {
+        use astroframe::{SinkKind, Supply};
+        let document = Document::from(image(SampleFormat::U16, 5, 3, 1));
+        let samples = ramp(15);
+        // A cap under every window, so that the window note states the window in force.
+        let options = |c: Compression| {
+            stated(Strict)
+                .with_compression(c)
+                .with_limits(limits(|l| l.zstd_window_bytes = 1))
+        };
+        for codec in [Codec::Zstd, Codec::Zlib] {
+            let default = options(Compression::new(codec)).plan(&document);
+            let resolved = default.report().images()[0]
+                .compression()
+                .and_then(|c| c.level)
+                .expect("a level resolved");
+            let stated = options(Compression::new(codec).with_level(resolved)).plan(&document);
+            let notes = |plan: &WritePlan| {
+                let findings = plan.report().findings().iter();
+                findings.map(|f| f.detail().to_owned()).collect::<Vec<_>>()
+            };
+            assert_eq!(notes(&default), notes(&stated), "{codec:?}");
+            if codec == Codec::Zstd {
+                assert!(
+                    notes(&default)
+                        .iter()
+                        .any(|n| n.contains("zstd_window_bytes")),
+                    "{}",
+                    default.report()
+                );
+            }
+            for sink in [SinkKind::Seekable, SinkKind::Sequential] {
+                for supply in [Supply::Whole, Supply::Runs] {
+                    assert_eq!(
+                        default.residency(sink, supply),
+                        stated.residency(sink, supply),
+                        "{codec:?} {sink:?} {supply:?}"
+                    );
+                }
+            }
+            // A zstd plan is refused in a build without `libzstd`.
+            if default.is_refused() {
+                continue;
+            }
+            let one = |c: Compression| write(Some(c), &document, &[SampleSlice::U16(&samples)]).0;
+            let bytes = one(Compression::new(codec));
+            assert!(
+                bytes == one(Compression::new(codec).with_level(resolved)),
+                "{codec:?}: {}",
+                header(&bytes)
+            );
+        }
+    }
+
     /// Without compression a block has no `compression` attribute, and nothing is reported on
     /// the setting.
     #[test]
