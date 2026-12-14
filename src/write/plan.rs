@@ -2176,6 +2176,12 @@ const XISF_PREAMBLE: u64 = 16;
 /// writer.
 pub(super) const CONVERSION_SCRATCH: u64 = 256 << 10;
 
+/// The writer's own state beside the buffers § Streaming and memory names: its positions, the
+/// text of the values it generates, a digest's state, and the card or element being rendered.
+/// *Peak write memory meets the stated target* measured under 2 KiB of it for a unit of one
+/// image, the most under an XISF digest on a seekable sink.
+const WRITER_STATE: u64 = 4 << 10;
+
 /// What the writer's buffers are sized from, kept from planning for
 /// [`WritePlan::residency`].
 #[derive(Debug)]
@@ -2364,7 +2370,9 @@ impl Unit {
             let coder = output_buffer(coding.codec, n).saturating_add(encoder_state(coding));
             working = working.max(coder);
         }
-        let mut bytes = working.saturating_add(self.header);
+        let mut bytes = working
+            .saturating_add(self.header)
+            .saturating_add(WRITER_STATE);
         if xisf {
             // An XISF header is allocated with the preamble before it.
             bytes = bytes.saturating_add(XISF_PREAMBLE);
@@ -2469,20 +2477,38 @@ pub(super) fn output_buffer(codec: Codec, n: u64) -> u64 {
 
 /// `E`: what the encoder allocates beyond its output buffer, for the codec and level in force.
 ///
-/// Provisional, as § Streaming and memory allows until *Peak write memory meets the stated
-/// target* grades each entry: estimates from each encoder's documented state, rounded up, not
-/// measurements of this writer.
+/// Each entry is `E_bare`, the peak of one bare encoder call into a supplied output buffer on
+/// an incompressible subblock of 8 MiB, no smaller than the largest zstd window, rounded up by
+/// an eighth to a multiple of 64 KiB. *Peak write memory meets the stated target* measures
+/// `E_bare` and holds every entry between it and twice it.
 fn encoder_state(compression: Compression) -> u64 {
+    const KIB: u64 = 1 << 10;
     match (compression.codec, level(compression)) {
-        // miniz_oxide: a 32 KiB window, two 32 Ki-entry hash chains and the code buffer.
-        (Codec::Zlib, _) => 512 << 10,
-        // lz4_flex: a 4096-entry hash table.
-        (Codec::Lz4, _) => 64 << 10,
-        // libzstd: the window and the match-finder tables of the level's strategy.
-        (Codec::Zstd, Some(..=2)) => 16 << 20,
-        (Codec::Zstd, Some(3..=8)) => 64 << 20,
-        (Codec::Zstd, Some(9..=16)) => 192 << 20,
-        (Codec::Zstd, _) => 256 << 20,
+        // miniz_oxide's compressor, the same at every level: 319,326 bytes.
+        (Codec::Zlib, _) => 384 * KIB,
+        // lz4_flex: the table of 32-bit entries, 16 KiB, and the one of 16-bit entries a
+        // subblock shorter than 64 KiB uses, 8 KiB, which one unit can hold both of.
+        (Codec::Lz4, _) => 24 * KIB,
+        // libzstd's context and workspace: the window and the match finder's tables, whose
+        // sizes follow the strategy of the level rather than the level's order.
+        (Codec::Zstd, level) => match level.unwrap_or(1) {
+            ..=1 => 704 * KIB,
+            2 => 896 * KIB,
+            3 => 1472 * KIB,
+            4 => 2880 * KIB,
+            5 | 6 => 3456 * KIB,
+            7 | 8 => 6336 * KIB,
+            9 => 12096 * KIB,
+            10 | 11 => 23616 * KIB,
+            12 => 46656 * KIB,
+            13 => 37440 * KIB,
+            14 => 55872 * KIB,
+            15 => 74304 * KIB,
+            16 => 37632 * KIB,
+            17 => 56064 * KIB,
+            18 => 56768 * KIB,
+            _ => 93632 * KIB,
+        },
     }
 }
 
@@ -7117,9 +7143,10 @@ mod tests {
 
     #[cfg(any(feature = "fits", feature = "xisf"))]
     const R: u64 = RUN_BUFFER;
-    /// A FITS header of these documents: under 36 records, one block, held while it is laid out.
+    /// A FITS header of these documents, under 36 records, one block held while it is laid out,
+    /// and the writer's state beside it.
     #[cfg(feature = "fits")]
-    const H: u64 = FITS_BLOCK;
+    const H: u64 = FITS_BLOCK + WRITER_STATE;
     #[cfg(any(feature = "fits", feature = "xisf"))]
     const SINKS: [SinkKind; 2] = [SinkKind::Seekable, SinkKind::Sequential];
     #[cfg(any(feature = "fits", feature = "xisf"))]
@@ -7147,12 +7174,12 @@ mod tests {
     }
 
     /// `H` of an XISF plan: the header's upper bound, `F + 20n`, which § Streaming and memory
-    /// counts whole, and the preamble it is allocated with.
+    /// counts whole, the preamble it is allocated with, and the writer's state beside it.
     #[cfg(feature = "xisf")]
     fn h(options: &WriteOptions, document: &Document) -> u64 {
         let plan = super::plan(options, document);
         assert!(plan.unit.header > 0);
-        plan.unit.header + XISF_PREAMBLE
+        plan.unit.header + XISF_PREAMBLE + WRITER_STATE
     }
 
     #[cfg(any(feature = "fits", feature = "xisf"))]
