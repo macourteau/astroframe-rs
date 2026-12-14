@@ -1,0 +1,190 @@
+//! What the writer holds for a compressed XISF image, measured by a counting allocator, where
+//! the bytes it writes cannot tell: an 8 MiB `UInt16` image, a block many times the run
+//! buffer, compressed whole on a sequential sink (§ Streaming and memory → What the writer
+//! holds).
+//!
+//! - Every encoder is called slice to slice, so an unsplit block exists whole beside an output
+//!   buffer of the codec's bound, `B(n)`, allocated once for the block and released when its
+//!   image completes.
+//! - Shuffled and supplied whole with no converter, the block is scattered into its shuffled
+//!   form straight from the caller's samples: no image-sized copy comes first. Supplied in
+//!   runs, or converted, it is accumulated first, and the accumulated image is released before
+//!   the output buffer is allocated.
+//! - Unshuffled, the block's input is released before its compressed form is copied into a
+//!   segment of its exact length.
+//! - The peak is what `residency` states for the sequential sink.
+//!
+//! One test, since the counter is the process's and the harness runs tests on parallel threads.
+
+#![cfg(all(feature = "write", feature = "xisf"))]
+
+#[path = "common/alloc.rs"]
+mod alloc;
+
+use std::time::{Duration, UNIX_EPOCH};
+
+use astroframe::{
+    Codec, Compression, Conversion, Document, Format, ImageSpec, SampleConverter, SampleFormat,
+    SampleSlice, SinkKind, Subblocks, Supply, WriteOptions,
+};
+
+#[global_allocator]
+static ALLOCATOR: alloc::Counting = alloc::Counting;
+
+/// A 2048 × 2048 `UInt16` image: an 8 MiB block, thirty-two run buffers.
+const SIDE: u32 = 2048;
+
+/// `S`: the block's bytes.
+const S: u64 = SIDE as u64 * SIDE as u64 * 2;
+
+/// What the measured region may hold beyond the buffers named: the plan, its report, the run
+/// buffer and the encoder's own state, none of them sample-sized.
+const SLACK: u64 = 1 << 20;
+
+/// `B(S)` for LZ4, the codec's bound: 1.1 S + 20.
+const LZ4_BOUND: u64 = S + S.div_ceil(10) + 20;
+
+fn options(compression: Compression) -> WriteOptions {
+    let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    WriteOptions::new(Format::Xisf)
+        .with_creation_time(time)
+        .with_compression(compression)
+}
+
+fn document() -> Document {
+    Document::from(ImageSpec::new(SIDE, SIDE, 1, SampleFormat::U16).expect("sizes"))
+}
+
+/// Samples no encoder shrinks, so that no stored form is copied out of the output buffer.
+fn noise() -> Vec<u16> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    (0..S / 2)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u16
+        })
+        .collect()
+}
+
+/// Samples zlib shrinks to about half: a random low byte over a zero high one.
+fn half() -> Vec<u16> {
+    noise().into_iter().map(|v| v & 0xff).collect()
+}
+
+#[test]
+fn the_writer_holds_what_a_compressed_block_needs() {
+    let noise = noise();
+    a_whole_shuffled_image_is_scattered_without_a_copy(&noise);
+    runs_and_conversions_are_accumulated_then_released(&noise);
+    an_unsplit_input_goes_before_its_stored_form_is_copied();
+}
+
+/// Whole, shuffled, no converter: the writer allocates the shuffled block and one output
+/// buffer, `S + B(S)` and no image-sized copy before them, and holds both at once, the block
+/// whole beside the buffer. The peak is within the sequential residency.
+fn a_whole_shuffled_image_is_scattered_without_a_copy(noise: &[u16]) {
+    let options = options(Compression::new(Codec::Lz4).with_shuffle(true));
+    let plan = options.plan(&document());
+    let stated = plan.residency(SinkKind::Sequential, Supply::Whole).bytes();
+    let mut writer = plan.sequential(std::io::sink()).expect("opens");
+    alloc::reset();
+    writer.write_image(SampleSlice::U16(noise)).expect("writes");
+    let (total, peak) = (alloc::total() as u64, alloc::peak() as u64);
+    writer.finish().expect("finishes");
+    assert!(
+        total <= S + LZ4_BOUND + SLACK,
+        "a whole shuffled image allocated {total} bytes: more than the shuffled block and one \
+         output buffer, {}",
+        S + LZ4_BOUND
+    );
+    assert!(
+        peak >= S + LZ4_BOUND,
+        "the block and the output buffer were not held at once: a peak of {peak} bytes"
+    );
+    assert!(
+        peak <= stated + SLACK,
+        "a peak of {peak} bytes, above the {stated} the sequential residency states"
+    );
+}
+
+/// In runs, or through a converter, a shuffled image is accumulated first: the accumulated
+/// image and the shuffled block are both allocated, `2S + B(S)` in all, and the accumulated one
+/// is gone before the output buffer is allocated, so the peak stays at the larger of `2S` and
+/// `S + B(S)`, never all three.
+fn runs_and_conversions_are_accumulated_then_released(noise: &[u16]) {
+    let shuffled = Compression::new(Codec::Lz4).with_shuffle(true);
+    let converted = options(shuffled).with_sample_converter(SampleConverter::new("xor", |_, _| {
+        Conversion::map(|v: u16| v ^ 1)
+    }));
+    let at_most = (2 * S).max(S + LZ4_BOUND) + SLACK;
+    for (what, options, runs) in [
+        ("runs", options(shuffled), true),
+        ("a converter", converted, false),
+    ] {
+        let plan = options.plan(&document());
+        assert!(!plan.is_refused(), "{what}: {}", plan.report());
+        let mut writer = plan.sequential(std::io::sink()).expect("opens");
+        alloc::reset();
+        if runs {
+            for (k, run) in noise.chunks(100_003).enumerate() {
+                writer
+                    .write_at(k * 100_003, SampleSlice::U16(run))
+                    .expect("writes");
+            }
+        } else {
+            writer.write_image(SampleSlice::U16(noise)).expect("writes");
+        }
+        let (total, peak) = (alloc::total() as u64, alloc::peak() as u64);
+        writer.finish().expect("finishes");
+        assert!(
+            total >= 2 * S + LZ4_BOUND,
+            "{what}: {total} bytes allocated, short of an accumulated image, a shuffled block \
+             and an output buffer"
+        );
+        assert!(
+            peak <= at_most,
+            "{what}: a peak of {peak} bytes, above {at_most}: the accumulated image outlived \
+             the shuffle"
+        );
+    }
+}
+
+/// Unshuffled under zlib, unsplit, where `B(S)` is `S`: the input is released before the compressed
+/// form is copied into its segment, so the peak is the input and the buffer, `2S`, not those
+/// and the segment. The buffer goes with its image: once the first of two images is complete
+/// the writer holds that image's segment and nothing sample-sized besides.
+fn an_unsplit_input_goes_before_its_stored_form_is_copied() {
+    let half = half();
+    let mut document = document();
+    document.push(ImageSpec::new(SIDE, SIDE, 1, SampleFormat::U16).expect("sizes"));
+    // `Whole`: `Auto` cuts an unshuffled block at 4 MiB.
+    let whole = Compression::new(Codec::Zlib).with_subblocks(Subblocks::Whole);
+    let plan = options(whole).plan(&document);
+    let mut writer = plan.sequential(std::io::sink()).expect("opens");
+    alloc::reset();
+    writer
+        .write_image(SampleSlice::U16(&half))
+        .expect("image 0");
+    let (peak, live) = (alloc::peak() as u64, alloc::live() as u64);
+    writer
+        .write_image(SampleSlice::U16(&half))
+        .expect("image 1");
+    let (_, report) = writer.finish().expect("finishes");
+    let stored = report.images()[0].stored_bytes().expect("a stored size");
+    assert!(
+        stored > 2 * SLACK && stored < S,
+        "the fixture shrinks to about half: {stored} bytes"
+    );
+    assert!(
+        peak <= 2 * S + SLACK,
+        "a peak of {peak} bytes: the input, {S} bytes, outlived the copy of its {stored} \
+         stored bytes"
+    );
+    assert!(
+        live <= stored + SLACK,
+        "{live} bytes held after image 0, above its {stored}-byte segment: the output buffer \
+         outlived its image"
+    );
+}
