@@ -1031,6 +1031,12 @@ mod convert_tool {
             &"--checksum",
             &"sha-256",
         ]);
+        // A digest the build lacks is the plan's to refuse, as a codec is.
+        if !cfg!(feature = "checksum") {
+            assert_eq!(ran.code, Some(1), "{ran}");
+            assert!(ran.err.contains("(build)"), "{ran}");
+            return;
+        }
         assert_eq!(ran.code, Some(0), "{ran}");
         let text = xml(&dir.join("a.xisf"));
         assert!(text.contains(r#"compression="zlib+sh:"#), "{text}");
