@@ -303,7 +303,9 @@ fn an_aligned_unit_allocates_within_its_residency(noise: &[u16]) {
 /// holds the stored block and the header that carries it as text, `H` about 1.34 `S` in Base64
 /// and 2 `S` in Base16, and no second copy of either. The peak, measured to the end of
 /// `finish`, is within what `residency` states, and that is within 2.6 `S` for Base64 (§ Peak
-/// write memory). The header is written in one piece, so each sink is handed the whole unit.
+/// write memory). Split by LZ4 into subblocks of 64 KiB, its segments are stored through one
+/// subblock buffer and one output buffer, as an attached held block's are, and the peak is
+/// within the residency too.
 fn an_embedded_unit_holds_its_block_and_its_text(noise: &[u16]) {
     /// What `residency` names no buffer for: the header measured without its text, the
     /// positions and the report, a few KiB for one image.
@@ -319,11 +321,20 @@ fn an_embedded_unit_holds_its_block_and_its_text(noise: &[u16]) {
         (astroframe::BlockLocation::EmbeddedBase64, s.div_ceil(3) * 4),
         (astroframe::BlockLocation::EmbeddedBase16, 2 * s),
     ] {
-        for sink in [SinkKind::Seekable, SinkKind::Sequential] {
-            let what = format!("{location:?}, {sink:?}");
-            let options = WriteOptions::new(Format::Xisf)
+        for (sink, split) in [
+            (SinkKind::Seekable, false),
+            (SinkKind::Sequential, false),
+            (SinkKind::Seekable, true),
+            (SinkKind::Sequential, true),
+        ] {
+            let what = format!("{location:?}, {sink:?}, split {split}");
+            let mut options = WriteOptions::new(Format::Xisf)
                 .with_creation_time(time)
                 .with_location(location);
+            if split {
+                let lz4 = Compression::new(Codec::Lz4).with_subblocks(Subblocks::Bytes(64 << 10));
+                options = options.with_compression(lz4);
+            }
             let plan = options.plan(&document);
             assert!(!plan.is_refused(), "{what}: {}", plan.report());
             let residency = plan.residency(sink, Supply::Whole);
@@ -362,7 +373,7 @@ fn an_embedded_unit_holds_its_block_and_its_text(noise: &[u16]) {
                 peak <= stated + LAYOUT,
                 "{what}: a peak of {peak} bytes, above the {stated} the residency states"
             );
-            if location == astroframe::BlockLocation::EmbeddedBase64 {
+            if location == astroframe::BlockLocation::EmbeddedBase64 && !split {
                 assert!(
                     10 * stated <= 26 * s,
                     "{what}: a residency of {stated} bytes, above 2.6 S of {s}"
