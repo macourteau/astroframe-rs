@@ -2895,15 +2895,21 @@ mod xisf {
                 samples(SampleFormat::U8, 8, Samples::Random, 2),
             ];
             let lenient = options().with_conformance(Conformance::Lenient);
+            // A digest is a build feature; the codec mode holds its unit without one.
+            let digest =
+                cfg!(feature = "checksum").then(|| lenient.clone().with_checksum(Checksum::Sha1));
             let modes = [
-                lenient.clone(),
-                lenient.clone().with_checksum(Checksum::Sha1),
-                lenient
-                    .clone()
-                    .with_compression(Compression::new(Codec::Lz4))
-                    .with_block_alignment(64),
+                Some(lenient.clone()),
+                digest,
+                Some(
+                    lenient
+                        .clone()
+                        .with_compression(Compression::new(Codec::Lz4))
+                        .with_block_alignment(64),
+                ),
             ];
             for (m, options) in modes.iter().enumerate() {
+                let Some(options) = options else { continue };
                 for sink in BOTH.iter().copied() {
                     let what = format!("mode {m}, {sink:?}");
                     let plan = options.plan(&document);

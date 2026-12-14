@@ -64,6 +64,7 @@ enum Figure {
     Quoted,
     /// The XML header's length, which the plan measures at its bound: just over is under the
     /// length the written unit declares, and at the cap is at the bound the note quotes.
+    #[cfg(feature = "xisf")]
     Declared,
 }
 
@@ -112,6 +113,7 @@ impl Row {
         self
     }
 
+    #[cfg(feature = "xisf")]
     fn bounded(mut self, options: WriteOptions) -> Row {
         self.bounded = Some(options);
         self
@@ -199,6 +201,7 @@ impl Row {
                 let n = quoted();
                 (n - 1, n)
             }
+            #[cfg(feature = "xisf")]
             Figure::Declared => {
                 let bytes = self.written(&self.options, &format!("{cap} at the defaults"));
                 let declared = u32::from_le_bytes(bytes[8..12].try_into().expect("a length"));

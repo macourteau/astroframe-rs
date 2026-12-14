@@ -2643,6 +2643,7 @@ fn property_blocks(header: &XisfHeader, _places: Vec<Hdu>) -> Vec<StoredProperty
 
 /// The position of every attached block, in file order: the property blocks, then the HDUs
 /// after the header.
+#[cfg(feature = "xisf")]
 fn positions(properties: &[StoredProperty], hdus: &[Hdu]) -> Vec<u64> {
     let blocks = hdus.get(1..).unwrap_or_default();
     properties
