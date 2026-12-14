@@ -1118,17 +1118,25 @@ fn write_on_a_seekable_sink_holds_the_sequential_unit() {
 
 // ------------------------------------------------------------------ embedded blocks
 
+/// An embedded location, the `encoding` it is written with, and the text of a block in it.
+type Embedding = (BlockLocation, &'static str, fn(&[u8]) -> String);
+
 /// The two embedded locations, the `encoding` each is written with, and the text of a block
 /// as §10.3 spells it: Base64 in the standard alphabet with padding and no line break, by the
 /// `base64` crate, and Base16 in lowercase.
-const EMBEDDINGS: [(BlockLocation, &str, fn(&[u8]) -> String); 2] = [
-    (
-        BlockLocation::EmbeddedBase64,
-        "base64",
-        common::xisf::base64,
-    ),
-    (BlockLocation::EmbeddedBase16, "hex", common::xisf::hex),
+const EMBEDDINGS: [Embedding; 2] = [
+    (BlockLocation::EmbeddedBase64, "base64", base64_text),
+    (BlockLocation::EmbeddedBase16, "hex", hex_text),
 ];
+
+fn base64_text(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn hex_text(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// An embedded pixel block as its `Image` element states it (§10.3).
 #[derive(Debug)]

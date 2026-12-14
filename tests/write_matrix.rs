@@ -1142,11 +1142,7 @@ mod xisf {
                 }
                 assert!(image.attribute("compression").is_none(), "{text}");
                 assert!(image.attribute("subblocks").is_none(), "{text}");
-                let data = image
-                    .children()
-                    .filter(|n| n.is_element())
-                    .last()
-                    .expect("a child");
+                let data = image.children().rfind(|n| n.is_element()).expect("a child");
                 assert!(data.has_tag_name("Data"), "Data is the last child: {text}");
                 assert!(data.attribute("checksum").is_none(), "{text}");
                 let encoded: String = data.children().filter_map(|n| n.text()).collect();
@@ -1160,7 +1156,7 @@ mod xisf {
                     Some("hex") => {
                         let lowercase = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
                         assert!(
-                            encoded.len() % 2 == 0 && encoded.bytes().all(lowercase),
+                            encoded.len().is_multiple_of(2) && encoded.bytes().all(lowercase),
                             "lowercase Base16: {encoded}"
                         );
                         (0..encoded.len())
