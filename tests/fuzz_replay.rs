@@ -1534,8 +1534,9 @@ fn write_lane(target: &str, name: &str, data: &[u8], tally: &mut Tally) {
         }
         "write_structured" => {
             let report = write::write_structured(data);
-            if name.ends_with("xisf-header-past-a-small-cap")
-                || name.ends_with("xisf-attribute-cap-below-the-schema-location")
+            if cfg!(feature = "xisf")
+                && (name.ends_with("xisf-header-past-a-small-cap")
+                    || name.ends_with("xisf-attribute-cap-below-the-schema-location"))
             {
                 assert!(
                     report
@@ -1562,7 +1563,10 @@ fn write_lane(target: &str, name: &str, data: &[u8], tally: &mut Tally) {
                     .any(|e| matches!(e, Effect::NotWritten | Effect::Altered))
             };
             let seed = name.rsplit('/').next().unwrap_or(name);
+            // Each outcome names both targets' reports, and a build without one refuses it.
+            let both = cfg!(all(feature = "fits", feature = "xisf"));
             let expected = match seed {
+                _ if !both => None,
                 "xisf-hierarch-string" | "xisf-hierarch-literal" => {
                     Some(written(xisf) && !lost(&effects(xisf)))
                 }
@@ -1594,7 +1598,7 @@ fn copy_lenient_lane(name: &str, data: &[u8], tally: &mut Tally) {
     use copy_lenient::{Copied, check};
     let outcome = check(data, &options(data));
     tally.copy_seeds += 1;
-    if name.ends_with("fits-copy-primary-image-layout") {
+    if cfg!(feature = "fits") && name.ends_with("fits-copy-primary-image-layout") {
         let tail: Vec<u8> = data[..data.len() - 1].iter().rev().copied().collect();
         let drawn = input::copy_options(&mut input::Input::new(&tail), astroframe::Format::Fits);
         assert_eq!(
@@ -1607,7 +1611,7 @@ fn copy_lenient_lane(name: &str, data: &[u8], tally: &mut Tally) {
             "{name}: {outcome:?}"
         );
     }
-    if name.ends_with("xisf-copy-zstd-draw") {
+    if cfg!(feature = "xisf") && name.ends_with("xisf-copy-zstd-draw") {
         let tail: Vec<u8> = data[..data.len() - 1].iter().rev().copied().collect();
         let mut drawn = input::Input::new(&tail);
         let (_, _, compressed, codec) = (drawn.byte(), drawn.byte(), drawn.flag(), drawn.byte());
@@ -1622,7 +1626,7 @@ fn copy_lenient_lane(name: &str, data: &[u8], tally: &mut Tally) {
         tally.zstd_draw += 1;
     }
     // An image attribute holding U+0001 refuses the copy, and that is its one refusal.
-    if name.ends_with("xisf-copy-non-char-attribute") {
+    if cfg!(feature = "xisf") && name.ends_with("xisf-copy-non-char-attribute") {
         assert_eq!(outcome, Copied::Refused(1), "{name}");
         tally.non_char += 1;
     }
@@ -1697,11 +1701,20 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
     committed_corpus_and_crash_artifacts(&mut tally);
     if cfg!(feature = "write") {
         assert!(tally.written > 0, "no write seed was written");
+    }
+    if cfg!(all(feature = "write", feature = "fits", feature = "xisf")) {
         assert_eq!(
             tally.lenient.len(),
             4,
             "criterion 57's four seeds were not all graded: {:?}",
             tally.lenient
+        );
+        // Each copy seed is a whole file from its first byte, written to both targets.
+        assert!(
+            tally.transcoded >= tally.copy_seeds,
+            "transcode wrote {} plans from {} copy seeds",
+            tally.transcoded,
+            tally.copy_seeds
         );
     }
     if cfg!(all(
@@ -1726,13 +1739,6 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
         );
         assert_eq!(tally.zstd_draw, 1, "the zstd-draw copy seed was not graded");
         assert!(tally.past_limits > 0, "the small-cap seed was not graded");
-        // Each copy seed is a whole file from its first byte, written to both targets.
-        assert!(
-            tally.transcoded >= tally.copy_seeds,
-            "transcode wrote {} plans from {} copy seeds",
-            tally.transcoded,
-            tally.copy_seeds
-        );
     }
 }
 
