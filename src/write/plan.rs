@@ -2322,7 +2322,7 @@ impl Unit {
         let mut working = 0u64;
         let mut kept = 0u64;
         for held in &self.images {
-            let (bytes, image) = held.working(runs, keeps_blocks);
+            let (bytes, image) = held.working(runs, supply == Supply::Whole, keeps_blocks);
             holds_image |= image;
             working = working.max(bytes);
             kept = kept.saturating_add(held.bytes);
@@ -2377,8 +2377,10 @@ impl Unit {
 impl Held {
     /// What the writer holds while this image is written, beside the header and the blocks a
     /// held unit keeps, and whether that includes the image whole. `kept`: the unit keeps its
-    /// stored blocks, which account for an unsplit block's input once it is released.
-    fn working(&self, runs: bool, kept: bool) -> (u64, bool) {
+    /// stored blocks, which account for an unsplit block's input once it is released. `whole`:
+    /// the image is supplied whole, so that a converter's pieces reach the writer a channel at a
+    /// time whatever the feed order.
+    fn working(&self, runs: bool, whole: bool, kept: bool) -> (u64, bool) {
         let s = self.bytes;
         let (mut bytes, mut holds_image) = match self.compression {
             None => (RUN_BUFFER, false),
@@ -2399,7 +2401,7 @@ impl Held {
         let several = self.channels > 1;
         let reordered = match self.feed {
             FeedOrder::Planar => self.interleaved,
-            FeedOrder::RowInterleaved => !self.interleaved,
+            FeedOrder::RowInterleaved => !self.interleaved || whole,
         };
         if several && runs && reordered {
             // Runs in an order the storage does not have are accumulated.
@@ -7453,6 +7455,30 @@ mod tests {
                     bytes: R + 4 * 3 * 2 + h(&xisf, &row_feed)
                 },
                 "Normal storage fed rows holds one row of every channel"
+            );
+        }
+    }
+
+    /// A converter's pieces arrive a channel at a time, so a converted image in `Normal` storage
+    /// supplied whole is accumulated though its rows arrive in the storage's order under runs,
+    /// where a row of every channel is all that is held.
+    #[cfg(feature = "xisf")]
+    #[test]
+    fn xisf_a_converted_normal_image_supplied_whole_is_accumulated_whatever_its_feed() {
+        let s = 96;
+        let set = SampleConverter::new("set", |_, _| crate::Conversion::map(|v: u16| v | 1));
+        let xisf = WriteOptions::new(Format::Xisf).with_sample_converter(set);
+        let mut normal = spec(4, 4, 3).with_feed_order(FeedOrder::RowInterleaved);
+        normal.pixel_storage = Some(PixelStorage::Normal);
+        let document = Document::from(normal);
+        let base = R + CONVERSION_SCRATCH + h(&xisf, &document);
+        for sink in SINKS {
+            assert_eq!(
+                residency(&xisf, &document, sink, Supply::Whole),
+                Residency::Image {
+                    bytes: base + 4 * 3 * 2 + s
+                },
+                "{sink:?}, supplied whole"
             );
         }
     }

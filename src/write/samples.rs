@@ -7,6 +7,12 @@
 //! The shuffle is written from the prose of XISF §10.6.3, and is the one shuffle path: each
 //! subblock of the shuffled block is gathered on its own, from the caller's samples when the
 //! image is supplied whole and from the accumulated block otherwise.
+//!
+//! `Normal` pixel storage interleaves the channels: the block is the samples pixel by pixel, a
+//! pixel's channels one after another, where the caller's buffer holds each channel whole.
+//! [`Interleave`] names that reordering. It moves bytes and changes no sample, so it is applied
+//! to the stored bytes of a sample, after [`store`] has made them, and a cut of the block may
+//! fall between the channels of one pixel.
 
 use crate::metadata::ByteOrder;
 use crate::samples::SampleSlice;
@@ -53,6 +59,117 @@ pub(super) fn store(run: SampleSlice<'_>, flip: bool, order: ByteOrder, out: &mu
     }
 }
 
+/// The geometry of an image stored in `Normal` pixel storage: the stored sample `j` is channel
+/// `j % channels` of pixel `j / channels`, which the caller's channel-planar buffer holds at
+/// `(j % channels) * plane + j / channels`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Interleave {
+    pub channels: usize,
+    /// The samples of one channel.
+    pub plane: usize,
+    /// The samples of one row of one channel.
+    pub width: usize,
+}
+
+/// [`store`] for `run`, whose sample `i` lands at byte `i * stride * width` of `out` rather
+/// than at `i * width`: the stored bytes of one channel's samples among the others'. `None`,
+/// with the bytes stored so far left in `out`, when a sample would lie past its end.
+pub(super) fn store_strided(
+    run: SampleSlice<'_>,
+    stride: usize,
+    flip: bool,
+    order: ByteOrder,
+    out: &mut [u8],
+) -> Option<()> {
+    let width = run.format().bytes() as usize;
+    let mut stage = [0u8; STAGE];
+    let per_stage = STAGE / width;
+    let mut at = 0;
+    while at < run.len() {
+        let to = run.len().min(at + per_stage);
+        let stage = &mut stage[..(to - at) * width];
+        store(part(run, at, to), flip, order, stage);
+        for (k, bytes) in stage.chunks_exact(width).enumerate() {
+            let begin = (at + k).checked_mul(stride)?.checked_mul(width)?;
+            out.get_mut(begin..begin.checked_add(width)?)?
+                .copy_from_slice(bytes);
+        }
+        at = to;
+    }
+    Some(())
+}
+
+/// Stored samples `first` to `first + out.len() / width` of the interleaved block of `run`,
+/// the whole image in channel-planar order: [`store`], in the order `layout` gives, with
+/// no stored-order copy of the image. `None`, with `out` partly written, when the samples asked
+/// for do not lie inside the block.
+pub(super) fn store_items(
+    run: SampleSlice<'_>,
+    layout: Option<Interleave>,
+    flip: bool,
+    order: ByteOrder,
+    first: usize,
+    out: &mut [u8],
+) -> Option<()> {
+    let width = run.format().bytes() as usize;
+    let items = out.len() / width;
+    let Some(layout) = layout else {
+        let to = first.checked_add(items).filter(|&to| to <= run.len())?;
+        store(part(run, first, to), flip, order, out);
+        return Some(());
+    };
+    let Interleave {
+        channels, plane, ..
+    } = layout;
+    let end = first.checked_add(items)?;
+    if channels == 0 || end > plane.checked_mul(channels)? || run.len() != plane * channels {
+        return None;
+    }
+    for channel in 0..channels {
+        // The first stored sample at or after `first` that is this channel's, and how many of
+        // the channel's samples the range holds.
+        let begin = first + (channel + channels - first % channels) % channels;
+        if begin >= end {
+            continue;
+        }
+        let count = (end - 1 - begin) / channels + 1;
+        let from = channel * plane + begin / channels;
+        let samples = part(run, from, from + count);
+        store_strided(
+            samples,
+            channels,
+            flip,
+            order,
+            out.get_mut((begin - first) * width..)?,
+        )?;
+    }
+    Some(())
+}
+
+/// Stored samples `first` to `first + out.len() / width` of the interleaved form of one row of
+/// `channels` channels of `row_width` samples, held one channel after another as `row`, in
+/// stored bytes of `width` bytes a sample, into `out`.
+pub(super) fn interleave_row(
+    row: &[u8],
+    channels: usize,
+    row_width: usize,
+    width: usize,
+    first: usize,
+    out: &mut [u8],
+) -> Option<()> {
+    let items = channels.checked_mul(row_width)?;
+    if row.len() != items.checked_mul(width)? || first.checked_add(out.len() / width)? > items {
+        return None;
+    }
+    for (k, bytes) in out.chunks_exact_mut(width).enumerate() {
+        let j = first.checked_add(k)?;
+        let (pixel, channel) = (j / channels, j % channels);
+        let at = (channel * row_width + pixel) * width;
+        bytes.copy_from_slice(row.get(at..at + width)?);
+    }
+    Some(())
+}
+
 /// Samples `from` to `to` of `run`; the caller has checked both against its length.
 pub(super) fn part(run: SampleSlice<'_>, from: usize, to: usize) -> SampleSlice<'_> {
     let range = from..to;
@@ -94,11 +211,12 @@ pub(super) fn shuffled(stored: &[u8], width: usize, from: usize, out: &mut [u8])
     Some(())
 }
 
-/// [`shuffled`] for a block whose stored bytes are those [`store`] makes of `run`, the whole
-/// image's samples: the caller's buffer is strided, a few thousand samples at a time through a
-/// buffer on the stack, and no stored-order copy of the block is made.
+/// [`shuffled`] for a block whose stored bytes are those [`store_items`] makes of `run`, the
+/// whole image's samples: the caller's buffer is strided, a few thousand samples at a time
+/// through a buffer on the stack, and no stored-order copy of the block is made.
 pub(super) fn shuffled_samples(
     run: SampleSlice<'_>,
+    layout: Option<Interleave>,
     flip: bool,
     order: ByteOrder,
     from: usize,
@@ -113,7 +231,7 @@ pub(super) fn shuffled_samples(
         let (k, i) = ((from + done) / items, (from + done) % items);
         let run_length = (items - i).min(out.len() - done).min(per_stage);
         let stage = &mut stage[..run_length * width];
-        store(part(run, i, i + run_length), flip, order, stage);
+        store_items(run, layout, flip, order, i, stage)?;
         pick(stage, width, k, &mut out[done..done + run_length]);
         done += run_length;
     }
@@ -122,7 +240,7 @@ pub(super) fn shuffled_samples(
 
 /// The bytes of the stack buffer [`shuffled_samples`] stores samples through: a multiple of
 /// every sample width.
-const STAGE: usize = 4096;
+pub(super) const STAGE: usize = 4096;
 
 /// The item count `N` of a block of `bytes` bytes of `width`-byte items, when bytes `from` to
 /// `from + length` of it exist.
@@ -237,12 +355,135 @@ mod tests {
                     .enumerate()
                 {
                     shuffled(&input, 4, j * size, piece).expect("fits");
-                    shuffled_samples(run, flip, order, j * size, from_samples).expect("fits");
+                    shuffled_samples(run, None, flip, order, j * size, from_samples).expect("fits");
                 }
                 assert_eq!(pieces, whole, "size {size}");
                 assert_eq!(gathered, whole, "size {size}, from the samples");
             }
         }
+    }
+
+    /// The test's own reading of `Normal` storage: pixel by pixel, each pixel's channels.
+    fn weave<T: Copy>(planar: &[T], channels: usize) -> Vec<T> {
+        let plane = planar.len() / channels;
+        (0..planar.len())
+            .map(|j| planar[(j % channels) * plane + j / channels])
+            .collect()
+    }
+
+    /// Every window of the interleaved block, one that starts or ends between the channels of a
+    /// pixel among them, is stored as the same bytes of the block woven by hand, at every
+    /// channel count and width, and a window outside the block is refused.
+    #[test]
+    fn a_window_of_the_interleaved_block_is_the_block_cut_there() {
+        for channels in [1usize, 2, 3, 4] {
+            let planar: Vec<u32> = (0..channels as u32 * 6)
+                .map(|i| i.wrapping_mul(0x0101_0101) ^ 0x8000_0001)
+                .collect();
+            let layout = Some(Interleave {
+                channels,
+                plane: 6,
+                width: 3,
+            });
+            for order in [ByteOrder::Little, ByteOrder::Big] {
+                let want = stored(SampleSlice::U32(&weave(&planar, channels)), true, order);
+                let n = planar.len();
+                for first in 0..=n {
+                    for to in first..=n {
+                        let mut out = vec![0; (to - first) * 4];
+                        store_items(
+                            SampleSlice::U32(&planar),
+                            layout,
+                            true,
+                            order,
+                            first,
+                            &mut out,
+                        )
+                        .expect("inside");
+                        assert_eq!(out, want[first * 4..to * 4], "{channels}: {first}..{to}");
+                    }
+                }
+                let mut out = vec![0; 8];
+                let past = store_items(
+                    SampleSlice::U32(&planar),
+                    layout,
+                    true,
+                    order,
+                    n - 1,
+                    &mut out,
+                );
+                assert_eq!(past, None, "{channels}");
+            }
+        }
+    }
+
+    /// A channel's samples stored at a stride leave the bytes between them alone, and one past
+    /// the end of the buffer is refused.
+    #[test]
+    fn a_strided_store_touches_only_its_own_samples() {
+        let mut out = [0xaa; 14];
+        store_strided(
+            SampleSlice::U16(&[0x0102, 0x0304, 0x0506]),
+            3,
+            false,
+            ByteOrder::Big,
+            &mut out,
+        )
+        .expect("fits");
+        assert_eq!(
+            out,
+            [
+                1, 2, 0xaa, 0xaa, 0xaa, 0xaa, 3, 4, 0xaa, 0xaa, 0xaa, 0xaa, 5, 6
+            ]
+        );
+        let mut short = [0; 13];
+        let run = SampleSlice::U16(&[1, 2, 3]);
+        assert_eq!(
+            store_strided(run, 3, false, ByteOrder::Big, &mut short),
+            None
+        );
+    }
+
+    /// The shuffle of an interleaved block gathered from the caller's samples is the shuffle of
+    /// the block woven by hand, at cuts through a pixel's channels.
+    #[test]
+    fn the_shuffle_of_an_interleaved_block_is_gathered_from_the_planar_samples() {
+        let planar: Vec<u16> = (0..3 * 2500u32).map(|i| (i * 7919) as u16).collect();
+        let layout = Some(Interleave {
+            channels: 3,
+            plane: 2500,
+            width: 50,
+        });
+        for (flip, order) in [(false, ByteOrder::Little), (true, ByteOrder::Big)] {
+            let block = stored(SampleSlice::U16(&weave(&planar, 3)), flip, order);
+            let whole = subsets(&block, 2);
+            for size in [1, 5, 4096, 4097, block.len()] {
+                let mut gathered = vec![0; block.len()];
+                for (j, piece) in gathered.chunks_mut(size).enumerate() {
+                    let run = SampleSlice::U16(&planar);
+                    shuffled_samples(run, layout, flip, order, j * size, piece).expect("fits");
+                }
+                assert_eq!(gathered, whole, "size {size}");
+            }
+        }
+    }
+
+    /// A row held channel by channel is woven pixel by pixel, from any item.
+    #[test]
+    fn a_held_row_is_woven_pixel_by_pixel() {
+        // Two bytes a sample, three channels of four samples: channel 0 is 10.., 1 is 20.., 2 is 30..
+        let row: Vec<u8> = (0..3u8)
+            .flat_map(|c| (0..4u8).flat_map(move |p| [10 * (c + 1) + p, 0]))
+            .collect();
+        let mut all = vec![0; 24];
+        interleave_row(&row, 3, 4, 2, 0, &mut all).expect("whole");
+        let firsts: Vec<u8> = all.chunks(2).map(|b| b[0]).collect();
+        assert_eq!(firsts, [10, 20, 30, 11, 21, 31, 12, 22, 32, 13, 23, 33]);
+        let mut part = vec![0; 8];
+        interleave_row(&row, 3, 4, 2, 5, &mut part).expect("from the middle of a pixel");
+        assert_eq!(part, all[10..18]);
+        assert_eq!(interleave_row(&row, 3, 4, 2, 10, &mut part), None);
+        assert_eq!(interleave_row(&row[2..], 3, 4, 2, 0, &mut part), None);
     }
 
     #[test]
@@ -254,7 +495,7 @@ mod tests {
         assert_eq!(shuffled(&[1; 2], 2, usize::MAX, &mut out[..1]), None);
         let run = SampleSlice::U16(&[1, 2]);
         assert_eq!(
-            shuffled_samples(run, false, ByteOrder::Little, 1, &mut out[..4]),
+            shuffled_samples(run, None, false, ByteOrder::Little, 1, &mut out[..4]),
             None
         );
         assert_eq!(out, [7; 8]);

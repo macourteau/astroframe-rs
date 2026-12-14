@@ -272,6 +272,20 @@ release that ships the writer, and the version stays 0.4.1 until then.
   header. No decoded output moves: the reader
   is unchanged, and the suite under `--all-features` and under `read,fits,xisf,checksum`
   passes as it did.
+- XISF big-endian blocks and `Normal` pixel storage, under `write` and `xisf`:
+  `WriteOptions::byte_order` of `Big` stores every pixel block most significant byte first, and
+  an image whose `pixel_storage` is `Normal` stores its channels interleaved, pixel by pixel,
+  in every location, header layout mode, codec, shuffle, subblock split and digest. `byteOrder`
+  is stated as `big` for samples wider than a byte and for no other, and `pixelStorage` as
+  `Normal` for an image that states it; a reread reports the storage stated. Interleaving
+  reorders bytes and changes no sample. An image supplied whole with no sample converter is
+  interleaved from the caller's planes, a few thousand samples at a time, and a shuffled one
+  is gathered from them; one fed a row of every channel at a time holds one row of every
+  channel; any other arrival is accumulated in an image-sized buffer reserved fallibly and
+  released when the image completes, which `WritePlan::residency` counts, a converted image
+  supplied whole among them. The openers refuse only an XISF unit with a block-valued property.
+  No decoded output moves: the reader is unchanged, and the suite under `--all-features` and
+  under `read,fits,xisf,checksum` passes as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
   edits the plan's copy of the document before any rule runs, and
   `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and

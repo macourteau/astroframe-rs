@@ -19,7 +19,10 @@ use super::plan::{
     WriteReport, XisfHeader, output_buffer,
 };
 use super::sample_convert::Function;
-use super::samples::{part, shuffled, shuffled_samples, store};
+use super::samples::{
+    Interleave, STAGE, interleave_row, part, shuffled, shuffled_samples, store, store_items,
+    store_strided,
+};
 use super::{
     BlockLocation, Checksum, Compression, Conformance, FitsLayout, FitsStringPadding, WriteOptions,
 };
@@ -125,9 +128,8 @@ impl WritePlan {
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, as [`require_lossless`](Self::require_lossless) gives it, before the sink is
     /// touched: no byte written and no other call made. Then [`Error::Unsupported`] for an XISF
-    /// target this version does not write, also before the sink is touched: one that states the
-    /// big-endian byte order for samples wider than a byte or the `Normal` pixel storage, or
-    /// holds a block-valued property. Then [`Error::Io`]
+    /// target this version does not write, also before the sink is touched: one that holds a
+    /// block-valued property. Then [`Error::Io`]
     /// when an allocation is refused, the bytes written at opening fail, or an internal check
     /// fails; the sink then holds an unspecified prefix.
     pub fn sequential<W: Write>(self, sink: W) -> Result<Writer<W>> {
@@ -203,8 +205,8 @@ impl WritePlan {
             Some(header) => match unwritten(header) {
                 None => Ok(()),
                 Some(what) => Err(Error::Unsupported(format!(
-                    "cannot write XISF {what}: this version of astroframe writes XISF pixel \
-                     blocks in the little-endian byte order and the Planar storage"
+                    "cannot write XISF {what}: this version of astroframe writes no block-valued \
+                     property"
                 ))),
             },
             None => Ok(()),
@@ -319,6 +321,9 @@ struct Coding {
     output: Vec<u8>,
     /// The block as stored so far.
     block: HeldBlock,
+    /// An image in `Normal` storage fed a row of every channel at a time: the row as stored,
+    /// one channel after another, woven into the block when its last channel arrives.
+    row: Vec<u8>,
     /// Where in the block the subblock being filled starts.
     start: u64,
     /// The block's bytes that have arrived.
@@ -773,6 +778,20 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             .map_or(1, |i| i.channels())
     }
 
+    /// How image `image`'s block is woven from its channels, when it is stored in `Normal`
+    /// pixel storage with more than one: the storage of an XISF unit alone.
+    fn interleave(&self, image: usize) -> Option<Interleave> {
+        let spec = self.plan.document.images().get(image)?;
+        let woven = self.plan.report.target() == Format::Xisf
+            && spec.pixel_storage == Some(PixelStorage::Normal)
+            && spec.channels() > 1;
+        woven.then(|| Interleave {
+            channels: spec.channels() as usize,
+            plane: spec.width() as usize * spec.height() as usize,
+            width: spec.width() as usize,
+        })
+    }
+
     // -------------------------------------------------------------- the bytes
 
     /// A failure after station 3 poisons the writer.
@@ -958,14 +977,31 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let image = self.image;
         // The HDUs before the first image's: a data-less primary, or an XISF unit's header.
         let dataless = self.hdus.len() - self.count();
-        // A data unit summed before its header is accumulated whole, whatever the supply: one
-        // rule per sink kind, with no hashing pass ahead of a streaming one for a whole image.
         let held = self.holds_data_unit(image + dataless);
-        let accumulate = accumulate || held;
         // A header goes out when its image's first samples arrive; the first went out at open.
         let header = self.done == 0 && self.headers == image + dataless && !held;
         let report = &self.plan.report.images()[image];
         let (flip, stored) = (report.unsigned_offset(), report.stored_format());
+        // An image in `Normal` storage is woven from its channels, which spans the block. Whole
+        // and unconverted, the caller's buffer is strided when the block is placed. Fed a row of
+        // every channel at a time, a row is held and woven as its last channel arrives, unless
+        // the block is shuffled, which spans it anyway. Any other arrival is accumulated, each
+        // sample stored where it lies in the block.
+        let interleave = self.interleave(image);
+        let shuffle = report.compression().is_some_and(|c| c.shuffle);
+        let strided = interleave.is_some() && self.gathers(image);
+        let rows = interleave.is_some()
+            && !strided
+            && !shuffle
+            && self.supply == Some(Supply::Runs)
+            && self.feed() == FeedOrder::RowInterleaved;
+        // A data unit summed before its header is accumulated whole, whatever the supply: one
+        // rule per sink kind, with no hashing pass ahead of a streaming one for a whole image.
+        let accumulate = held
+            || match interleave {
+                Some(_) => !(strided || rows),
+                None => accumulate,
+            };
         // A compressed block streams into its subblocks when its samples arrive in stored
         // order. A shuffled one spans the block: supplied whole it is gathered from the
         // caller's samples, and otherwise accumulated first, as is a block fed out of order.
@@ -999,6 +1035,22 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                 self.coding.output = encoder_output(cut.compression, n, image)?;
             }
         }
+        if rows && self.coding.row.is_empty() {
+            let Some(row) = interleave.and_then(|il| {
+                (il.channels as u64)
+                    .checked_mul(il.width as u64)?
+                    .checked_mul(u64::from(stored.bytes()))
+            }) else {
+                return Err(out_of_memory(u64::MAX, "a row of every channel"));
+            };
+            self.coding.row = zeroed(row, &format!("a row of every channel of image {image}"))?;
+        }
+        let reorder = match (interleave, into) {
+            (None, _) => Reorder::None,
+            (Some(il), Destination::Held) => Reorder::Scatter(il),
+            (Some(il), _) if strided => Reorder::Whole(il),
+            (Some(il), _) => Reorder::Rows(il),
+        };
         let place = Place {
             flip,
             width: stored.bytes() as usize,
@@ -1007,6 +1059,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                 Format::Xisf => self.plan.settings.byte_order,
             },
             into,
+            reorder,
         };
         // The function and the scratch are taken out of the writer for the run, so that the
         // header can be written between the taps and the placement of the first piece; both
@@ -1066,6 +1119,9 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                 per_piece
             }
         };
+        // A whole image is placed once its pieces have been shown, since the block is woven
+        // across its channels.
+        let whole = matches!(place.reorder, Reorder::Whole(_));
         let mut at = 0;
         while at < samples.len() {
             let position = offset + at;
@@ -1100,19 +1156,35 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                     self.write_header()?;
                     header = false;
                 }
-                let cut = cut(&self.plan, image);
-                place
-                    .samples(
-                        &mut self.out,
-                        &mut self.held,
-                        &mut self.coding,
-                        cut,
-                        position,
-                        written,
-                    )
-                    .map_err(|f| fault(&self.plan, &self.out, self.supply, self.observed, f))?;
+                if !whole {
+                    let cut = cut(&self.plan, image);
+                    place
+                        .samples(
+                            &mut self.out,
+                            &mut self.held,
+                            &mut self.coding,
+                            cut,
+                            position,
+                            written,
+                        )
+                        .map_err(|f| fault(&self.plan, &self.out, self.supply, self.observed, f))?;
+                }
             }
             at = to;
+        }
+        if whole {
+            // A woven block is XISF, whose header went out at open, so none is owed first.
+            let cut = cut(&self.plan, image);
+            place
+                .samples(
+                    &mut self.out,
+                    &mut self.held,
+                    &mut self.coding,
+                    cut,
+                    offset,
+                    samples,
+                )
+                .map_err(|f| fault(&self.plan, &self.out, self.supply, self.observed, f))?;
         }
         Ok(())
     }
@@ -1123,6 +1195,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     /// next XISF block. Under `fits_checksum` on a seekable sink the two checksum cards are then
     /// patched. The writer moves to the next image with this HDU whole in the sink.
     fn complete(&mut self, h: usize, whole: Option<SampleSlice<'_>>) -> Result<()> {
+        self.coding.row = Vec::new();
         if self.holds_unit() {
             self.hold(self.image, h, whole)?;
             self.image += 1;
@@ -1178,6 +1251,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let report = &self.plan.report.images()[image];
         let width = report.stored_format().bytes() as usize;
         let (flip, order) = (report.unsigned_offset(), self.plan.settings.byte_order);
+        let layout = self.interleave(image);
         let bytes = self.hdus.get(h).map_or(0, |hdu| hdu.samples);
         let shuffle = cut.compression.is_some_and(|c| c.shuffle);
         // A block that streamed has every byte in its subblocks already.
@@ -1205,7 +1279,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                     coding.input.resize(len, 0);
                     let gathered = match (whole, held.as_deref()) {
                         (Some(samples), _) => {
-                            shuffled_samples(samples, flip, order, from, &mut coding.input)
+                            shuffled_samples(samples, layout, flip, order, from, &mut coding.input)
                         }
                         (None, Some(block)) => shuffled(block, width, from, &mut coding.input),
                         (None, None) => None,
@@ -1446,6 +1520,20 @@ struct Place {
     /// The stored byte order: big-endian in FITS, the option's in XISF.
     order: ByteOrder,
     into: Destination,
+    reorder: Reorder,
+}
+
+/// How an image's channels reach its block.
+#[derive(Clone, Copy)]
+enum Reorder {
+    /// In the order the block has.
+    None,
+    /// Each piece of a channel is stored where it lies in the woven block, which is held.
+    Scatter(Interleave),
+    /// The whole image, in the caller's channel-planar buffer, is woven as it is placed.
+    Whole(Interleave),
+    /// A row of every channel is held as it arrives and woven when its last channel is whole.
+    Rows(Interleave),
 }
 
 /// The ways stored bytes leave a run.
@@ -1474,6 +1562,16 @@ impl Place {
         offset: usize,
         samples: SampleSlice<'_>,
     ) -> std::result::Result<(), Fault> {
+        match self.reorder {
+            Reorder::Scatter(layout) => return self.scatter(layout, held, offset, samples),
+            Reorder::Whole(layout) if self.into != Destination::Gathered => {
+                return self.weave(layout, out, coding, cut, samples);
+            }
+            Reorder::Rows(layout) => {
+                return self.row(layout, out, coding, cut, offset, samples);
+            }
+            Reorder::None | Reorder::Whole(_) => {}
+        }
         match self.into {
             Destination::Gathered => return Ok(()),
             Destination::Subblock => return self.subblocks(out, coding, cut, offset, samples),
@@ -1519,6 +1617,130 @@ impl Place {
             at = to;
         }
         Ok(())
+    }
+
+    /// `samples`, a piece of one channel at channel-planar `offset`, stored where they lie in
+    /// the woven block `held`.
+    fn scatter(
+        self,
+        layout: Interleave,
+        held: &mut [u8],
+        offset: usize,
+        samples: SampleSlice<'_>,
+    ) -> std::result::Result<(), Fault> {
+        let (channel, pixel) = (offset / layout.plane, offset % layout.plane);
+        let at = pixel
+            .checked_mul(layout.channels)
+            .and_then(|sample| sample.checked_add(channel))
+            .and_then(|sample| sample.checked_mul(self.width));
+        let outside = self.outside(offset, samples.len(), held.len() as u64);
+        let Some(into) = at.and_then(|at| held.get_mut(at..)) else {
+            return Err(outside);
+        };
+        store_strided(samples, layout.channels, self.flip, self.order, into).ok_or(outside)
+    }
+
+    /// The whole image `samples`, in the caller's channel-planar buffer: woven a few thousand
+    /// samples at a time through a buffer on the stack, and placed as the block's bytes.
+    fn weave<W: Write>(
+        self,
+        layout: Interleave,
+        out: &mut Out<W>,
+        coding: &mut Coding,
+        cut: Option<Cut<'_>>,
+        samples: SampleSlice<'_>,
+    ) -> std::result::Result<(), Fault> {
+        let mut stage = [0u8; STAGE];
+        let mut first = 0;
+        while first < samples.len() {
+            let items = (samples.len() - first).min(STAGE / self.width);
+            let bytes = &mut stage[..items * self.width];
+            let stored = store_items(samples, Some(layout), self.flip, self.order, first, bytes);
+            if stored.is_none() {
+                return Err(self.outside(first, samples.len() - first, 0));
+            }
+            self.emit(out, coding, cut, bytes)?;
+            first += items;
+        }
+        Ok(())
+    }
+
+    /// `samples`, a piece of one channel of one row at channel-planar `offset`, stored as
+    /// the coding's row holds it, one channel after another; once the row's last channel is
+    /// whole the row is woven and placed as the block's bytes.
+    fn row<W: Write>(
+        self,
+        layout: Interleave,
+        out: &mut Out<W>,
+        coding: &mut Coding,
+        cut: Option<Cut<'_>>,
+        offset: usize,
+        samples: SampleSlice<'_>,
+    ) -> std::result::Result<(), Fault> {
+        let (channel, column) = (offset / layout.plane, offset % layout.plane % layout.width);
+        let at = (channel * layout.width + column) * self.width;
+        let range = samples
+            .len()
+            .checked_mul(self.width)
+            .and_then(|bytes| Some(at..at.checked_add(bytes)?));
+        let outside = self.outside(offset, samples.len(), coding.row.len() as u64);
+        let Some(into) = range.and_then(|range| coding.row.get_mut(range)) else {
+            return Err(outside);
+        };
+        store(samples, self.flip, self.order, into);
+        if channel + 1 < layout.channels || column + samples.len() < layout.width {
+            return Ok(());
+        }
+        let mut stage = [0u8; STAGE];
+        let total = layout.channels * layout.width;
+        let mut first = 0;
+        while first < total {
+            let items = (total - first).min(STAGE / self.width);
+            let bytes = &mut stage[..items * self.width];
+            let woven = interleave_row(
+                &coding.row,
+                layout.channels,
+                layout.width,
+                self.width,
+                first,
+                bytes,
+            );
+            if woven.is_none() {
+                return Err(self.outside(offset, samples.len(), coding.row.len() as u64));
+            }
+            self.emit(out, coding, cut, bytes)?;
+            first += items;
+        }
+        Ok(())
+    }
+
+    /// Stored `bytes` that are the next of the block, through the run buffer to the sink, or
+    /// into the subblock being filled.
+    fn emit<W: Write>(
+        self,
+        out: &mut Out<W>,
+        coding: &mut Coding,
+        cut: Option<Cut<'_>>,
+        bytes: &[u8],
+    ) -> std::result::Result<(), Fault> {
+        match (self.into, cut) {
+            (Destination::Subblock, Some(cut)) => coding.feed(cut, bytes, out),
+            (Destination::Subblock, None) => Err(self.outside(0, bytes.len(), 0)),
+            _ => {
+                out.buffered(bytes.len())?.copy_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    /// The internal check of a run that does not lie inside the block it is stored in.
+    fn outside(self, offset: usize, samples: usize, held: u64) -> Fault {
+        Fault::Check(Observed::Held {
+            offset: offset as u64,
+            samples: samples as u64,
+            width: self.width as u64,
+            held,
+        })
     }
 
     /// The stored bytes of `samples`, at channel-planar `offset`, converted straight into the
@@ -2012,26 +2234,12 @@ fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
 }
 
 /// Why this version does not write the XISF unit `header` resolves, or `None` when it does: the
-/// unit holds pixel blocks alone, little-endian and planar. Attached one after another, either
-/// the header goes out at open, over uncompressed blocks, or it is written last, over blocks
-/// compressed, split as the plan recorded, or digested; embedded, the unit is held and its
-/// header written whole at `finish`.
+/// unit holds pixel blocks in either byte order and either storage, and no block-valued
+/// property. Attached one after another, either the header goes out at open, over uncompressed
+/// blocks, or it is written last, over blocks compressed, split as the plan recorded, or
+/// digested; embedded, the unit is held and its header written whole at `finish`.
 #[cfg(feature = "xisf")]
 fn unwritten(header: &XisfHeader) -> Option<&'static str> {
-    if header
-        .images
-        .iter()
-        .any(|image| image.attributes.big_endian)
-    {
-        return Some("in the big-endian byte order");
-    }
-    if header
-        .images
-        .iter()
-        .any(|image| image.attributes.pixel_storage.is_some())
-    {
-        return Some("in the Normal pixel storage");
-    }
     if header.property_blocks().next().is_some() {
         return Some("with a block-valued property");
     }
@@ -4318,6 +4526,36 @@ mod xisf_tests {
             assert!(!text.contains(SENTINEL), "{text}");
             assert!(!text.contains(&SAMPLE.to_string()), "{text}");
             assert!(!text.contains(&format!("{SAMPLE:x}")), "{text}");
+        }
+    }
+
+    /// The image-sized buffer an image in `Normal` storage is accumulated in, when its runs
+    /// arrive in planes, is reserved fallibly from a size narrowed to `usize`: a size the
+    /// allocator refuses is `Io` with `OutOfMemory` naming it, and poisons the writer, with no
+    /// panic.
+    #[test]
+    fn a_refused_normal_accumulation_is_out_of_memory() {
+        let mut spec = ImageSpec::new(5, 3, 3, SampleFormat::U16).expect("sizes");
+        spec.pixel_storage = Some(crate::header::PixelStorage::Normal);
+        let plan = options().plan(&Document::from(spec));
+        let mut writer = Writer::from_plan(plan, Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("the header goes out");
+        writer.hdus[1].samples = u64::MAX;
+        let error = writer
+            .write_at(0, SampleSlice::U16(&[1; 7]))
+            .expect_err("refused");
+        match &error {
+            Error::Io(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+            other => panic!("expected Io, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            "i/o error: 18446744073709551615 bytes for the accumulated samples of image 0 could \
+             not be allocated"
+        );
+        match writer.write_at(0, SampleSlice::U16(&[1; 7])) {
+            Err(Error::InvalidRequest(reason)) => assert_eq!(reason, POISONED),
+            other => panic!("expected InvalidRequest, got {other:?}"),
         }
     }
 }

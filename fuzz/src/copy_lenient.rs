@@ -10,10 +10,9 @@
 //! same tuple in the same order, and on an XISF copy every property no finding names, at its
 //! scope and in order, and every image attribute.
 //!
-//! An XISF document holding a block-valued property or `Normal` pixel storage is a
-//! configuration this version's XISF writer does not write, whose opener returns
-//! `Unsupported`; the oracle reports such an input as [`Copied::Unwritten`] instead of
-//! copying it.
+//! An XISF document holding a block-valued property is a configuration this version's XISF
+//! writer does not write, whose opener returns `Unsupported`; the oracle reports such an input
+//! as [`Copied::Unwritten`] instead of copying it.
 //!
 //! It names only the crate's public API, so `tests/copy_lenient_replay.rs` includes this file
 //! by path and replays the committed corpus through it on stable.
@@ -23,8 +22,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
     Cause, Conformance, DecodeOptions, Document, Effect, Finding, Format, Header, ImageSpec,
-    Keyword, PixelStorage, Property, PropertyValue, Samples, Scaling, Subject, ValueKind,
-    WriteOptions,
+    Keyword, Property, PropertyValue, Samples, Scaling, Subject, ValueKind, WriteOptions,
 };
 
 /// What [`check`] did with an input.
@@ -32,8 +30,7 @@ use astroframe::{
 pub enum Copied {
     /// No position the reader accepts: nothing to copy.
     Nothing,
-    /// An XISF document this version's XISF writer does not write: block-valued properties or
-    /// `Normal` pixel storage.
+    /// An XISF document this version's XISF writer does not write: block-valued properties.
     Unwritten,
     /// The copy was written and reread as the document.
     Positions(usize),
@@ -179,17 +176,17 @@ fn attributes(spec: &ImageSpec, bounds: bool) -> String {
     )
 }
 
-/// What this version's XISF writer does not write: a block-valued property at any scope, or
-/// `Normal` pixel storage.
+/// What this version's XISF writer does not write: a block-valued property at any scope.
 fn unwritten_xisf(document: &Document) -> bool {
     let block = |list: &[Property]| {
         list.iter()
             .any(|p| matches!(p.value(), PropertyValue::Block(_) | PropertyValue::Bytes(_)))
     };
     block(document.properties())
-        || document.images().iter().any(|spec| {
-            block(spec.properties()) || spec.pixel_storage == Some(PixelStorage::Normal)
-        })
+        || document
+            .images()
+            .iter()
+            .any(|spec| block(spec.properties()))
 }
 
 /// A keyword as the reread compares it.

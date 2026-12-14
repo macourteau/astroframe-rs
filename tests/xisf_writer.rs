@@ -867,13 +867,7 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
     block.images_mut()[0]
         .properties_mut()
         .push(Property::new("Observation:Object:Name", PropertyType::String, "").with_bytes(bytes));
-    let mut normal = u16_spec(5, 3, 3);
-    normal.pixel_storage = Some(PixelStorage::Normal);
-    let cases = [
-        (xisf().with_byte_order(ByteOrder::Big), small()),
-        (xisf(), Document::from(normal)),
-        (xisf(), block),
-    ];
+    let cases = [(xisf(), block)];
     for (options, document) in cases {
         let what = format!("{options:?}");
         let plan = options.plan(&document);
@@ -903,6 +897,187 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
         &small(),
         &[SampleSlice::U16(&ramp(15))],
     );
+}
+
+/// The bytes of image `i`'s attached block in `unit`.
+fn attached(unit: &Unit<'_>, i: usize) -> Vec<u8> {
+    let (position, size) = unit.blocks[i];
+    unit.bytes[position as usize..(position + size) as usize].to_vec()
+}
+
+/// Under `byteOrder="big"` the block is the samples, most significant byte first, and the
+/// attribute is written for samples wider than a byte and for no other: asserted against bytes
+/// written out here, on both sinks and both supplies.
+#[test]
+fn a_big_endian_block_is_the_samples_most_significant_byte_first() {
+    let cases: [(SampleFormat, SampleSlice<'_>, &[u8]); 5] = [
+        (
+            SampleFormat::U16,
+            SampleSlice::U16(&[0x0102, 0xfffe, 0x8000]),
+            &[1, 2, 0xff, 0xfe, 0x80, 0],
+        ),
+        (
+            SampleFormat::U32,
+            SampleSlice::U32(&[0x0102_0304, 1, 0x8000_0000]),
+            &[1, 2, 3, 4, 0, 0, 0, 1, 0x80, 0, 0, 0],
+        ),
+        (
+            SampleFormat::U64,
+            SampleSlice::U64(&[0x0102_0304_0506_0708, 1, 2]),
+            &[
+                1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2,
+            ],
+        ),
+        (
+            SampleFormat::F32,
+            SampleSlice::F32(&[1.0, -2.0, 0.0]),
+            &[0x3f, 0x80, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        (
+            SampleFormat::F64,
+            SampleSlice::F64(&[1.0, -2.0, 0.0]),
+            &[
+                0x3f, 0xf0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+    ];
+    for (format, samples, want) in cases {
+        let mut spec = ImageSpec::new(3, 1, 1, format).expect("sizes");
+        if matches!(format, SampleFormat::F32 | SampleFormat::F64) {
+            spec.bounds = astroframe::SampleRange::new(-2.0, 1.0);
+        }
+        let document = Document::from(spec);
+        let big = xisf().with_byte_order(ByteOrder::Big);
+        for runs in [false, true] {
+            for seekable in [false, true] {
+                let what = format!("{format:?}, runs {runs}, seekable {seekable}");
+                let plan = big.plan(&document);
+                assert!(!plan.is_refused(), "{what}: {}", plan.report());
+                let bytes = match seekable {
+                    true => {
+                        let mut writer = plan.seekable(Cursor::new(Vec::new())).expect("opens");
+                        feed_slice(&mut writer, samples, runs);
+                        writer.finish().expect("finishes").0.into_inner()
+                    }
+                    false => {
+                        let mut writer = plan.sequential(Vec::new()).expect("opens");
+                        feed_slice(&mut writer, samples, runs);
+                        writer.finish().expect("finishes").0
+                    }
+                };
+                let unit = unit(&bytes);
+                assert!(unit.header.contains(" byteOrder=\"big\""), "{what}");
+                assert_eq!(attached(&unit, 0), want, "{what}");
+            }
+        }
+        let bytes = write(&xisf(), &document, &[samples]);
+        assert!(
+            !unit(&bytes).header.contains("byteOrder"),
+            "{format:?}: little-endian"
+        );
+    }
+}
+
+/// `samples` into `writer` whole, or in runs of two.
+fn feed_slice<W: Write>(writer: &mut Writer<W>, samples: SampleSlice<'_>, runs: bool) {
+    if !runs {
+        writer.write_image(samples).expect("writes");
+        return;
+    }
+    let mut at = 0;
+    while at < samples.len() {
+        let to = samples.len().min(at + 2);
+        let piece = match samples {
+            SampleSlice::U16(v) => SampleSlice::U16(&v[at..to]),
+            SampleSlice::U32(v) => SampleSlice::U32(&v[at..to]),
+            SampleSlice::U64(v) => SampleSlice::U64(&v[at..to]),
+            SampleSlice::F32(v) => SampleSlice::F32(&v[at..to]),
+            SampleSlice::F64(v) => SampleSlice::F64(&v[at..to]),
+            other => panic!("{:?} is not in this test", other.format()),
+        };
+        writer.write_at(at, piece).expect("writes");
+        at = to;
+    }
+}
+
+/// `pixelStorage="Normal"` stores a pixel's channels one after another, which reorders bytes
+/// and changes no sample: a 2 × 2 image of three channels, each channel a decade, supplied whole,
+/// in runs that cross a channel and a pixel, and a row of every channel at a time, on both
+/// sinks and in both byte orders, is the block written out here.
+#[test]
+fn a_normal_block_is_the_samples_pixel_by_pixel() {
+    // R is 1 to 4, G 5 to 8, B 9 to 12, in raster order.
+    let planar: Vec<u16> = (1..=12).collect();
+    let pixels: [u16; 12] = [1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12];
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let want: Vec<u8> = pixels
+            .iter()
+            .flat_map(|v| match order {
+                ByteOrder::Big => v.to_be_bytes(),
+                _ => v.to_le_bytes(),
+            })
+            .collect();
+        for feed in [FeedOrder::Planar, FeedOrder::RowInterleaved] {
+            let mut spec = u16_spec(2, 2, 3).with_feed_order(feed);
+            spec.pixel_storage = Some(PixelStorage::Normal);
+            let document = Document::from(spec);
+            let options = xisf().with_byte_order(order);
+            for seekable in [false, true] {
+                for supply in ["whole", "runs of five", "rows"] {
+                    if supply == "rows" && feed == FeedOrder::Planar {
+                        continue;
+                    }
+                    let what = format!("{order:?}, {feed:?}, seekable {seekable}, {supply}");
+                    let plan = options.plan(&document);
+                    assert!(!plan.is_refused(), "{what}: {}", plan.report());
+                    let run = |writer: &mut dyn FnMut(usize, &[u16])| match supply {
+                        "whole" => writer(0, &planar),
+                        "runs of five" if feed == FeedOrder::Planar => {
+                            for (k, run) in planar.chunks(5).enumerate() {
+                                writer(k * 5, run);
+                            }
+                        }
+                        // The rows of the plan's feed order: row r of channel c at c * 4 + r * 2.
+                        _ => {
+                            for row in 0..2 {
+                                for channel in 0..3 {
+                                    let from = channel * 4 + row * 2;
+                                    writer(from, &planar[from..from + 2]);
+                                }
+                            }
+                        }
+                    };
+                    let bytes = match seekable {
+                        true => {
+                            let mut w = plan.seekable(Cursor::new(Vec::new())).expect("opens");
+                            run(&mut |at, run| {
+                                match at {
+                                    0 if run.len() == 12 => w.write_image(SampleSlice::U16(run)),
+                                    _ => w.write_at(at, SampleSlice::U16(run)),
+                                }
+                                .expect("writes")
+                            });
+                            w.finish().expect("finishes").0.into_inner()
+                        }
+                        false => {
+                            let mut w = plan.sequential(Vec::new()).expect("opens");
+                            run(&mut |at, run| {
+                                match at {
+                                    0 if run.len() == 12 => w.write_image(SampleSlice::U16(run)),
+                                    _ => w.write_at(at, SampleSlice::U16(run)),
+                                }
+                                .expect("writes")
+                            });
+                            w.finish().expect("finishes").0
+                        }
+                    };
+                    let unit = unit(&bytes);
+                    assert!(unit.header.contains(" pixelStorage=\"Normal\""), "{what}");
+                    assert_eq!(attached(&unit, 0), want, "{what}");
+                }
+            }
+        }
+    }
 }
 
 /// `Codec::Zstd`, in a build without `libzstd`: the plan is `Refused`, `Build`, on the

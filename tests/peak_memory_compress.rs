@@ -25,6 +25,11 @@
 //! - A digest is computed as each subblock is stored: a block asked to be checksummed and not
 //!   compressed is held once, whole, and hashed where it lies, and a compressed one allocates
 //!   what it does without a digest.
+//! - An image in `Normal` storage is woven from its channels. Supplied whole with no converter, the
+//!   transform strides the caller's planar buffer, whether the block is plain, or shuffled and
+//!   gathered; in planar runs it is accumulated and released when the image completes; fed a
+//!   row of every channel at a time, only that row is held. Each peak is what `residency`
+//!   states.
 //! - An embedded unit is held on either sink: its block once, as stored, and the header that
 //!   carries it as text, encoded from the stored block into the one buffer the header is
 //!   written from. The peak is what `residency` states, and for Base64 within 2.6 `S`.
@@ -39,8 +44,8 @@ mod alloc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
-    Codec, Compression, Conversion, Document, Format, ImageSpec, SampleConverter, SampleFormat,
-    SampleSlice, SinkKind, Subblocks, Supply, WriteOptions, WriteReport, Writer,
+    Codec, Compression, Conversion, Document, Format, ImageSpec, PixelStorage, SampleConverter,
+    SampleFormat, SampleSlice, SinkKind, Subblocks, Supply, WriteOptions, WriteReport, Writer,
 };
 
 #[global_allocator]
@@ -92,6 +97,7 @@ fn half() -> Vec<u16> {
 fn the_writer_holds_what_a_compressed_block_needs() {
     let noise = noise();
     a_whole_shuffled_image_is_gathered_without_a_copy(&noise);
+    a_normal_image_is_woven_within_its_residency(&noise);
     runs_and_conversions_are_accumulated_then_released(&noise);
     an_unsplit_input_goes_before_its_stored_form_is_copied();
     an_unsplit_output_buffer_goes_with_its_image();
@@ -418,6 +424,112 @@ fn a_whole_shuffled_image_is_gathered_without_a_copy(noise: &[u16]) {
     assert!(
         peak <= stated + SLACK,
         "a peak of {peak} bytes, above the {stated} the sequential residency states"
+    );
+}
+
+/// `S` bytes in four channels of 1024 × 1024, in `Normal` storage, fed a row of every channel at
+/// a time or not.
+fn normal(feed: astroframe::FeedOrder) -> Document {
+    let mut spec = ImageSpec::new(1024, 1024, 4, SampleFormat::U16)
+        .expect("sizes")
+        .with_feed_order(feed);
+    spec.pixel_storage = Some(PixelStorage::Normal);
+    Document::from(spec)
+}
+
+/// An image in `Normal` storage costs what `residency` says. Supplied whole with no converter
+/// the woven block is made from the caller's planes, a few thousand samples at a time, with
+/// nothing image-sized allocated, plain or shuffled and gathered (where the one shuffled block
+/// and its output buffer are all there is). In planar runs it is accumulated, the whole image
+/// held, and released when the image completes. Fed a row of every channel at a time, one row
+/// is held and nothing image-sized.
+fn a_normal_image_is_woven_within_its_residency(noise: &[u16]) {
+    use astroframe::FeedOrder;
+    let plain = WriteOptions::new(Format::Xisf)
+        .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    // Whole: strided from the caller's buffer.
+    let plan = plain.plan(&normal(FeedOrder::Planar));
+    let stated = plan.residency(SinkKind::Sequential, Supply::Whole);
+    assert!(matches!(stated, astroframe::Residency::Streaming { .. }));
+    let mut writer = plan.sequential(std::io::sink()).expect("opens");
+    alloc::reset();
+    writer.write_image(SampleSlice::U16(noise)).expect("writes");
+    let total = alloc::total() as u64;
+    writer.finish().expect("finishes");
+    assert!(
+        total < SLACK,
+        "a whole Normal image allocated {total} bytes: the caller's planes were copied"
+    );
+
+    // Shuffled and whole: gathered from the planes, with the block and one output buffer.
+    let shuffled = options(Compression::new(Codec::Lz4).with_shuffle(true));
+    let plan = shuffled.plan(&normal(FeedOrder::Planar));
+    let stated = plan.residency(SinkKind::Sequential, Supply::Whole).bytes();
+    let mut writer = plan.sequential(std::io::sink()).expect("opens");
+    alloc::reset();
+    writer.write_image(SampleSlice::U16(noise)).expect("writes");
+    let (total, peak) = (alloc::total() as u64, alloc::peak() as u64);
+    writer.finish().expect("finishes");
+    assert!(
+        total <= S + LZ4_BOUND + SLACK,
+        "a whole shuffled Normal image allocated {total} bytes: more than the block and one \
+         output buffer, {}",
+        S + LZ4_BOUND
+    );
+    assert!(
+        peak <= stated + SLACK,
+        "a peak of {peak} bytes, above the {stated} the sequential residency states"
+    );
+
+    // Planar runs: accumulated, then released with the image.
+    let plan = plain.plan(&normal(FeedOrder::Planar));
+    let stated = plan.residency(SinkKind::Seekable, Supply::Runs);
+    assert!(matches!(stated, astroframe::Residency::Image { .. }));
+    let mut writer = plan.sequential(std::io::sink()).expect("opens");
+    alloc::reset();
+    for (k, run) in noise.chunks(100_003).enumerate() {
+        writer
+            .write_at(k * 100_003, SampleSlice::U16(run))
+            .expect("writes");
+    }
+    let (total, peak, live) = (alloc::total() as u64, alloc::peak() as u64, alloc::live());
+    writer.finish().expect("finishes");
+    assert!(total >= S, "the image was not accumulated: {total} bytes");
+    assert!(
+        peak <= stated.bytes() + SLACK,
+        "a peak of {peak} bytes, above the {} the residency states",
+        stated.bytes()
+    );
+    assert!(
+        live < SLACK as isize,
+        "{live} bytes are still held once the image is complete"
+    );
+
+    // Rows: one row of every channel, the image never.
+    let plan = plain.plan(&normal(FeedOrder::RowInterleaved));
+    let stated = plan.residency(SinkKind::Seekable, Supply::Runs);
+    assert!(matches!(stated, astroframe::Residency::Streaming { .. }));
+    let mut writer = plan.sequential(std::io::sink()).expect("opens");
+    let plane = 1024 * 1024;
+    alloc::reset();
+    for row in 0..1024 {
+        for channel in 0..4 {
+            let from = channel * plane + row * 1024;
+            writer
+                .write_at(from, SampleSlice::U16(&noise[from..from + 1024]))
+                .expect("writes");
+        }
+    }
+    let peak = alloc::peak() as u64;
+    writer.finish().expect("finishes");
+    assert!(
+        peak <= stated.bytes(),
+        "a peak of {peak} bytes, above the {} the residency states",
+        stated.bytes()
+    );
+    assert!(
+        peak >= 1024 * 4 * 2,
+        "{peak} bytes: no row of every channel was held"
     );
 }
 

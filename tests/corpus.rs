@@ -1171,8 +1171,8 @@ mod write {
     use super::common::roundtrip::{Native, diff_fits, diff_xisf};
     use super::{PIXEL_BUDGET, class, corpus, frames_under, queue, workers};
     use astroframe::{
-        Conformance, Document, Format, PixelStorage, PropertyValue, Reader, SampleSlice, Samples,
-        Subject, WriteOptions, WritePlan,
+        Conformance, Document, Format, PropertyValue, Reader, SampleSlice, Samples, Subject,
+        WriteOptions, WritePlan,
     };
     use std::collections::BTreeMap;
     use std::io::Cursor;
@@ -1317,14 +1317,14 @@ mod write {
     }
 
     /// What this version's opener refuses on an XISF target that the plan does not: a property
-    /// block and the `Normal` storage, which the B-S4 steps write.
-    fn awaits_b_s4(document: &Document) -> bool {
+    /// block, which a later step writes.
+    fn awaits_property_blocks(document: &Document) -> bool {
         let block = |p: &astroframe::Property| matches!(p.value(), PropertyValue::Bytes(_));
         document.properties().iter().any(block)
-            || document.images().iter().any(|image| {
-                image.pixel_storage == Some(PixelStorage::Normal)
-                    || image.properties().iter().any(block)
-            })
+            || document
+                .images()
+                .iter()
+                .any(|image| image.properties().iter().any(block))
     }
 
     fn subject_kind(subject: Subject<'_>) -> &'static str {
@@ -1404,7 +1404,8 @@ mod write {
                     }
                 }
                 (false, Err(astroframe::Error::Unsupported(_)))
-                    if options.format == Format::Xisf && awaits_b_s4(plan.document()) => {}
+                    if options.format == Format::Xisf
+                        && awaits_property_blocks(plan.document()) => {}
                 (false, Err(e)) => fail(
                     tally,
                     format!("not refused, and the write is {}", class(&e)),

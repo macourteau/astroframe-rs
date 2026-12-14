@@ -685,8 +685,9 @@ mod xisf {
     use std::time::{Duration, UNIX_EPOCH};
 
     use astroframe::{
-        BlockLocation, Checksum, Codec, Compression, Document, Effect, Finding, Format, ImageSpec,
-        Limits, SampleFormat, SampleRange, SinkKind, Subblocks, Subject, WriteOptions, WritePlan,
+        BlockLocation, ByteOrder, Checksum, Codec, Compression, Document, Effect, FeedOrder,
+        Finding, Format, ImageSpec, Limits, PixelStorage, SampleFormat, SampleRange, SinkKind,
+        Subblocks, Subject, WriteOptions, WritePlan,
     };
 
     use super::common::agree::assert_query_and_write_agree_on;
@@ -853,13 +854,46 @@ mod xisf {
     /// The little-endian bytes of `stored` samples: a block as it is stored before any
     /// shuffle.
     fn le(stored: &Native) -> Vec<u8> {
+        bytes_of(stored, false)
+    }
+
+    /// The bytes of `stored` samples, each in the byte order asked: the test's own reading of
+    /// §10.4.
+    fn bytes_of(stored: &Native, big: bool) -> Vec<u8> {
+        macro_rules! bytes {
+            ($v:expr) => {
+                $v.iter()
+                    .flat_map(|x| match big {
+                        true => x.to_be_bytes(),
+                        false => x.to_le_bytes(),
+                    })
+                    .collect()
+            };
+        }
         match stored {
             Native::U8(v) => v.clone(),
-            Native::U16(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-            Native::U32(v) | Native::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-            Native::U64(v) | Native::F64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Native::U16(v) => bytes!(v),
+            Native::U32(v) | Native::F32(v) => bytes!(v),
+            Native::U64(v) | Native::F64(v) => bytes!(v),
             other => panic!("{other:?} is not a stored XISF type"),
         }
+    }
+
+    /// The block `spec` stores `stored` as, before any shuffle: under `Normal` storage each
+    /// pixel's channels one after another, where the samples hold each channel whole, then each
+    /// sample in the byte order asked (§10.4).
+    fn block_bytes(stored: &Native, order: ByteOrder, spec: &ImageSpec) -> Vec<u8> {
+        let channels = spec.channels() as usize;
+        let mut block = stored.clone();
+        if spec.pixel_storage == Some(PixelStorage::Normal) && channels > 1 {
+            let plane = stored.len() / channels;
+            block = Native::empty(stored.format());
+            for j in 0..stored.len() {
+                let at = (j % channels) * plane + j / channels;
+                block.extend(&stored.range(at, at + 1));
+            }
+        }
+        bytes_of(&block, order == ByteOrder::Big)
     }
 
     /// The bytes `plan` writes on a sequential sink, each image supplied by `supply`, and the
@@ -923,6 +957,18 @@ mod xisf {
             !reader.next_image().expect("walks"),
             "{what}: an image more"
         );
+    }
+
+    /// This crate's reader reports, for each image of `bytes`, the storage `document` states:
+    /// `Planar` for an image that states none, as an absent attribute reads.
+    fn reread_storage(bytes: &[u8], document: &Document, what: &str) {
+        let mut reader = astroframe::Reader::sequential(Cursor::new(bytes)).expect("reads");
+        for (i, spec) in document.images().iter().enumerate() {
+            assert!(reader.next_image().expect("walks"), "{what}: image {i}");
+            let header = reader.current_header().expect("a header");
+            let want = spec.pixel_storage.unwrap_or(PixelStorage::Planar);
+            assert_eq!(header.pixel_storage(), Some(want), "{what}: image {i}");
+        }
     }
 
     /// The header text of a unit.
@@ -1088,6 +1134,9 @@ mod xisf {
     struct Stated {
         compression: Option<String>,
         checksum: Option<String>,
+        /// The `byteOrder` and `pixelStorage` of the `Image` element.
+        byte_order: Option<String>,
+        pixel_storage: Option<String>,
         subblocks: Option<Vec<(u64, u64)>>,
         /// Where an attached block begins; `None` for an embedded one.
         position: Option<u64>,
@@ -1126,6 +1175,8 @@ mod xisf {
             .map(|image| {
                 let location = image.attribute("location").expect("a location");
                 let checksum = image.attribute("checksum").map(str::to_owned);
+                let byte_order = image.attribute("byteOrder").map(str::to_owned);
+                let pixel_storage = image.attribute("pixelStorage").map(str::to_owned);
                 if location != "embedded" {
                     let mut parts = location.split(':').skip(1);
                     let mut next = || parts.next().expect("a part").parse::<u64>().expect("u64");
@@ -1133,6 +1184,8 @@ mod xisf {
                     return Stated {
                         compression: image.attribute("compression").map(str::to_owned),
                         checksum,
+                        byte_order,
+                        pixel_storage,
                         subblocks: image.attribute("subblocks").map(pairs),
                         position: Some(position),
                         embedded: false,
@@ -1169,6 +1222,8 @@ mod xisf {
                 Stated {
                     compression: data.attribute("compression").map(str::to_owned),
                     checksum,
+                    byte_order,
+                    pixel_storage,
                     subblocks: data.attribute("subblocks").map(pairs),
                     position: None,
                     embedded: true,
@@ -1295,6 +1350,7 @@ mod xisf {
         let (bytes, report) = write_to(plan, sink, supply, images);
         assert_xisf_header_parses(&bytes, &planned, what);
         reread(&bytes, images, what);
+        reread_storage(&bytes, document, what);
         let blocks = stated(&bytes);
         let embedded = options.location != BlockLocation::Attachment;
         assert_eq!(blocks.len(), images.len(), "{what}");
@@ -1307,7 +1363,20 @@ mod xisf {
                 "{what}"
             );
             let stored = &block.stored[..];
-            assert_pieces(codec, block, stored, &le(&reread_as(image)), &what);
+            let spec = &document.images()[i];
+            let raw = block_bytes(&reread_as(image), options.byte_order, spec);
+            assert_pieces(codec, block, stored, &raw, &what);
+            // `byteOrder` is stated for `big` over samples wider than a byte, and no other
+            // (§10.4); `pixelStorage` as the description states it.
+            let wide = image.format().bytes() > 1;
+            let big = options.byte_order == ByteOrder::Big && wide;
+            assert_eq!(block.byte_order.as_deref(), big.then_some("big"), "{what}");
+            let normal = spec.pixel_storage == Some(PixelStorage::Normal);
+            assert_eq!(
+                block.pixel_storage.as_deref(),
+                normal.then_some("Normal"),
+                "{what}"
+            );
             let want = options.checksum.map(|asked| {
                 let (_, name) = DIGESTS.iter().find(|(c, _)| *c == asked).expect("a digest");
                 super::common::digest::checksum_attr(name, stored)
@@ -1371,6 +1440,337 @@ mod xisf {
         }
         assert_eq!(units, 540);
         assert!(nothing_shrank > 0 && one_byte_shuffled > 0);
+    }
+
+    /// The core product of § Options → The test matrix: 5 codings × 6 checksums (none and the
+    /// five algorithms, where the build computes them) × 2 byte orders × 2 pixel storages × 3
+    /// locations × 6 XISF sample formats × 3 channel counts, 6,480 units, each a 5 × 3 image on a
+    /// seekable sink, supplied whole. Every unit rereads equal and reports the storage it states,
+    /// and every block is the samples this test lays out itself, in the byte order and the
+    /// storage of the unit, shuffled where its spelling says so; the query and the write agree
+    /// on both sink kinds.
+    #[test]
+    fn the_xisf_core_product() {
+        const SIX: [SampleFormat; 6] = [
+            SampleFormat::U8,
+            SampleFormat::U16,
+            SampleFormat::U32,
+            SampleFormat::U64,
+            SampleFormat::F32,
+            SampleFormat::F64,
+        ];
+        let digests: Vec<Option<(Checksum, &str)>> = if cfg!(feature = "checksum") {
+            std::iter::once(None)
+                .chain(DIGESTS.into_iter().map(Some))
+                .collect()
+        } else {
+            vec![None]
+        };
+        let mut units = 0;
+        for coding in CODINGS {
+            for digest in &digests {
+                for order in [ByteOrder::Little, ByteOrder::Big] {
+                    for storage in [PixelStorage::Planar, PixelStorage::Normal] {
+                        for location in LOCATIONS {
+                            for format in SIX {
+                                for channels in [1, 3, 4] {
+                                    let kind = SAMPLES[units % 2];
+                                    let what = format!(
+                                        "{coding:?}, {digest:?}, {order:?}, {storage:?}, \
+                                         {location:?}, {format:?}, {channels} channels, {kind:?}"
+                                    );
+                                    let mut spec = spec(format, 5, 3, channels);
+                                    spec.pixel_storage = Some(storage);
+                                    let document = Document::from(spec);
+                                    let count = 15 * channels as usize;
+                                    let images =
+                                        vec![samples(format, count, kind, 1 + units as u64)];
+                                    let mut options = coded(coding)
+                                        .with_byte_order(order)
+                                        .with_location(location);
+                                    if let Some((algorithm, _)) = digest {
+                                        options = options.with_checksum(*algorithm);
+                                    }
+                                    subblock_unit_on(
+                                        SinkKind::Seekable,
+                                        &options,
+                                        &document,
+                                        &images,
+                                        Supply::Whole,
+                                        true,
+                                        &what,
+                                    );
+                                    units += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let checksums = if cfg!(feature = "checksum") { 6 } else { 1 };
+        assert_eq!(units, 5 * checksums * 2 * 2 * 3 * 6 * 3);
+    }
+
+    // ------------------------------------------------------------------ sinks and supplies
+
+    /// The three supplies of the sink and supply set: the image whole, in runs of seven in
+    /// channel-planar order, and in rows, row 0 of each channel in turn, then row 1.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Arrival {
+        Whole,
+        PlanarRuns,
+        Rows,
+    }
+
+    const ARRIVALS: [Arrival; 3] = [Arrival::Whole, Arrival::PlanarRuns, Arrival::Rows];
+
+    /// What `residency` says of a configuration: its class on each sink for each arrival, as
+    /// § Streaming and memory → What the writer holds gives it, `S`treaming, `I`mage or `U`nit.
+    /// The columns are the sequential sink's three arrivals, then the seekable sink's.
+    struct Row {
+        name: &'static str,
+        options: fn() -> WriteOptions,
+        storage: PixelStorage,
+        /// Samples changed by a converter attached to the options.
+        converted: bool,
+        classes: &'static str,
+    }
+
+    fn rows() -> Vec<Row> {
+        let mut rows = vec![
+            Row {
+                name: "plain, planar storage",
+                options,
+                storage: PixelStorage::Planar,
+                converted: false,
+                classes: "SSI SSI",
+            },
+            Row {
+                name: "plain, Normal storage",
+                options,
+                storage: PixelStorage::Normal,
+                converted: false,
+                classes: "SIS SIS",
+            },
+            Row {
+                name: "plain, Normal storage, converted",
+                options: || options().with_sample_converter(xor()),
+                storage: PixelStorage::Normal,
+                converted: true,
+                classes: "IIS IIS",
+            },
+            Row {
+                name: "plain, planar storage, converted",
+                options: || options().with_sample_converter(xor()),
+                storage: PixelStorage::Planar,
+                converted: true,
+                classes: "SSI SSI",
+            },
+            Row {
+                name: "shuffled, Auto",
+                options: || coded(Some((Codec::Zlib, true))),
+                storage: PixelStorage::Planar,
+                converted: false,
+                classes: "UUU III",
+            },
+            Row {
+                name: "shuffled, Normal storage, Auto",
+                options: || coded(Some((Codec::Lz4, true))),
+                storage: PixelStorage::Normal,
+                converted: false,
+                classes: "UUU III",
+            },
+            Row {
+                name: "shuffled, Bytes(16)",
+                options: || {
+                    options().with_compression(
+                        Compression::new(Codec::Zlib)
+                            .with_shuffle(true)
+                            .with_subblocks(Subblocks::Bytes(16)),
+                    )
+                },
+                storage: PixelStorage::Planar,
+                converted: false,
+                classes: "UUU SII",
+            },
+            Row {
+                name: "unshuffled, Auto",
+                options: || coded(Some((Codec::Zlib, false))),
+                storage: PixelStorage::Planar,
+                converted: false,
+                classes: "UUU SSI",
+            },
+            Row {
+                name: "unshuffled, Normal storage, Bytes(16)",
+                options: || {
+                    options().with_compression(
+                        Compression::new(Codec::Lz4).with_subblocks(Subblocks::Bytes(16)),
+                    )
+                },
+                storage: PixelStorage::Normal,
+                converted: false,
+                classes: "UUU SIS",
+            },
+            Row {
+                name: "unshuffled, Whole",
+                options: || {
+                    options().with_compression(
+                        Compression::new(Codec::Zlib).with_subblocks(Subblocks::Whole),
+                    )
+                },
+                storage: PixelStorage::Planar,
+                converted: false,
+                classes: "UUU III",
+            },
+            Row {
+                name: "embedded Base64",
+                options: || options().with_location(BlockLocation::EmbeddedBase64),
+                storage: PixelStorage::Planar,
+                converted: false,
+                classes: "UUU UUU",
+            },
+            Row {
+                name: "embedded Base16, Normal storage",
+                options: || options().with_location(BlockLocation::EmbeddedBase16),
+                storage: PixelStorage::Normal,
+                converted: false,
+                classes: "UUU UUU",
+            },
+        ];
+        if cfg!(feature = "checksum") {
+            rows.push(Row {
+                name: "checksum only",
+                options: || options().with_checksum(Checksum::Sha1),
+                storage: PixelStorage::Planar,
+                converted: false,
+                classes: "UUU SSI",
+            });
+            rows.push(Row {
+                name: "checksum only, Normal storage",
+                options: || options().with_checksum(Checksum::Sha256),
+                storage: PixelStorage::Normal,
+                converted: false,
+                classes: "UUU SIS",
+            });
+        }
+        rows
+    }
+
+    /// A converter that changes every `UInt16` sample, so that the image is accumulated.
+    fn xor() -> astroframe::SampleConverter {
+        astroframe::SampleConverter::new("xor", |_, _| {
+            astroframe::Conversion::map(|v: u16| v ^ 0x0101)
+        })
+    }
+
+    /// `image`, a 5 × 3 image of three channels, written as `arrival` has it on a sink of
+    /// that kind: the bytes of the unit.
+    fn written_as(plan: WritePlan, sink: SinkKind, arrival: Arrival, image: &Native) -> Vec<u8> {
+        fn feed<W: std::io::Write>(
+            mut writer: astroframe::Writer<W>,
+            arrival: Arrival,
+            image: &Native,
+        ) -> W {
+            match arrival {
+                Arrival::Whole => writer
+                    .write_image(image.to_samples().as_slice())
+                    .expect("writes"),
+                Arrival::PlanarRuns => {
+                    for from in (0..image.len()).step_by(7) {
+                        let run = image.range(from, image.len().min(from + 7)).to_samples();
+                        writer.write_at(from, run.as_slice()).expect("writes");
+                    }
+                }
+                Arrival::Rows => {
+                    for row in 0..3 {
+                        for channel in 0..3 {
+                            let from = channel * 15 + row * 5;
+                            let run = image.range(from, from + 5).to_samples();
+                            writer.write_at(from, run.as_slice()).expect("writes");
+                        }
+                    }
+                }
+            }
+            writer.finish().expect("finishes").0
+        }
+        match sink {
+            SinkKind::Seekable => feed(
+                plan.seekable(Cursor::new(Vec::new())).expect("opens"),
+                arrival,
+                image,
+            )
+            .into_inner(),
+            _ => feed(plan.sequential(Vec::new()).expect("opens"), arrival, image),
+        }
+    }
+
+    /// The sink and supply set: 2 sinks × 3 supplies × the residency rows of § Streaming and
+    /// memory, each row a configuration of one header layout mode (the header written first
+    /// over plain blocks, held and written last on a sequential sink, patched into its
+    /// reservation on a seekable one), so that the sink axis crosses the mode. Every unit
+    /// rereads equal; the three supplies of one plan write the same bytes on a sink, and the
+    /// two sinks the same stored blocks; and `residency` states the class the table gives the
+    /// row for that sink and supply.
+    #[test]
+    fn the_xisf_sinks_and_supplies() {
+        let mut units = 0;
+        for row in rows() {
+            let mut stored_on: Vec<Vec<Vec<u8>>> = Vec::new();
+            for (s, sink) in [SinkKind::Sequential, SinkKind::Seekable]
+                .into_iter()
+                .enumerate()
+            {
+                let mut first: Option<Vec<u8>> = None;
+                for (a, arrival) in ARRIVALS.into_iter().enumerate() {
+                    let what = format!("{}, {sink:?}, {arrival:?}", row.name);
+                    let mut spec = spec(SampleFormat::U16, 5, 3, 3);
+                    spec.pixel_storage = Some(row.storage);
+                    if arrival == Arrival::Rows {
+                        spec = spec.with_feed_order(FeedOrder::RowInterleaved);
+                    }
+                    let document = Document::from(spec);
+                    let options = (row.options)();
+                    let plan = options.plan(&document);
+                    assert!(!plan.is_refused(), "{what}: {}", plan.report());
+                    let supply = match arrival {
+                        Arrival::Whole => astroframe::Supply::Whole,
+                        _ => astroframe::Supply::Runs,
+                    };
+                    let class = match plan.residency(sink, supply) {
+                        astroframe::Residency::Streaming { .. } => 'S',
+                        astroframe::Residency::Image { .. } => 'I',
+                        astroframe::Residency::Unit { .. } => 'U',
+                        other => panic!("{what}: {other:?}"),
+                    };
+                    let want = row.classes.replace(' ', "").as_bytes()[s * 3 + a] as char;
+                    assert_eq!(class, want, "{what}: the class of its residency");
+                    let supplied = samples(SampleFormat::U16, 45, Samples::Random, 11);
+                    let reread_from = match &supplied {
+                        Native::U16(v) if row.converted => {
+                            Native::U16(v.iter().map(|x| x ^ 0x0101).collect())
+                        }
+                        other => other.clone(),
+                    };
+                    let bytes = written_as(plan, sink, arrival, &supplied);
+                    reread(&bytes, &[reread_from], &what);
+                    reread_storage(&bytes, &document, &what);
+                    match &first {
+                        None => first = Some(bytes),
+                        Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
+                    }
+                    units += 1;
+                }
+                let bytes = first.expect("a unit");
+                stored_on.push(stated(&bytes).into_iter().map(|b| b.stored).collect());
+            }
+            assert!(
+                stored_on[0] == stored_on[1],
+                "{}: the sinks differ",
+                row.name
+            );
+        }
+        assert_eq!(units, rows().len() * 6);
     }
 
     /// The subblock set: 7 values × 4 compressed spellings × 2 (no digest, SHA-1, where the
