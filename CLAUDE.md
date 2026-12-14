@@ -151,6 +151,11 @@ cargo package --locked
 # the printed figures a skip and a measurement are indistinguishable — which is how this half
 # of the criterion went unmeasured while appearing to pass.
 cargo test --release --test peak_memory_resident -- --ignored --nocapture
+
+# The write side's resident-memory form of *Peak write memory meets the stated target*, under
+# the same terms: the 25 MP frame converted as the converter tool converts it, to FITS, to
+# plain XISF and to shuffled zstd XISF. The zstd half needs `libzstd` and says when it skips.
+cargo test --release --features libzstd --test peak_memory_resident_write -- --ignored --nocapture
 ```
 
 Off Linux, run it in a container rather than reading that skip as a pass. `git archive` rather
@@ -160,8 +165,8 @@ than a bind mount, so the tag is what gets measured and no target directory ride
 git archive --format=tar HEAD > /tmp/astroframe-src.tar
 docker run --rm -v /tmp/astroframe-src.tar:/src.tar:ro rust:1 bash -c '
   mkdir -p /work && tar xf /src.tar -C /work && cd /work
-  cargo test --release --locked \
-    --test peak_memory_resident -- --ignored --nocapture'
+  cargo test --release --locked --features libzstd \
+    --test peak_memory_resident --test peak_memory_resident_write -- --ignored --nocapture'
 ```
 
 The grep-shaped checks in `.github/workflows/ci.yml`'s `greps` job are plain shell — read them

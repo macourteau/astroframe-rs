@@ -89,6 +89,19 @@ cargo deny --all-features check licenses
 cargo package --locked
 ```
 
+For anything touching what the reader or the writer holds, also run the resident-memory forms
+of the two peak-memory criteria. They read `/proc`, so they run on Linux only, and off Linux they
+skip and still report `ok`: `--nocapture` prints the figures that tell a measurement from a
+skip. Off Linux, run them in a container (`CLAUDE.md` has the `docker` recipe). The allocation
+forms run on every push under `cargo test`.
+
+```sh
+cargo test --release --test peak_memory_resident -- --ignored --nocapture
+# The write side's form: the 25 MP frame converted as the converter tool converts it, to FITS,
+# to plain XISF and, with `libzstd`, to shuffled zstd XISF.
+cargo test --release --features libzstd --test peak_memory_resident_write -- --ignored --nocapture
+```
+
 ## Tests and fixtures
 
 Fixtures are built **byte by byte in the test source**, never checked in as opaque blobs. Two
