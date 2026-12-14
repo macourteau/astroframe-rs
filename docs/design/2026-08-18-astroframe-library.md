@@ -1261,8 +1261,10 @@ sits *above* baseline, so declining it leaves the decoder conforming rather than
 the rest of the Declined column (demosaicing, colour conversion, WCS, typed decoding
 of block values, and `Table` properties) is not a decoder ability §7.2 names. Writing is not a
 decoder ability either, and it is supported: [the write design](2026-12-12-astroframe-write.md)
-says what each target writes. The *Baseline XISF decoder
-conformance* criterion grades the claim rather than leaving it asserted.
+says what each target writes, and its § Format support matrix makes the matching claim for the
+encoder: §7.1 defines a *baseline encoder* by eight abilities, all eight are met, and
+`tests/conformance_write.rs` grades them. The *Baseline XISF decoder conformance* criterion
+grades the decoder's claim rather than leaving it asserted.
 
 One asymmetry between the two format columns is correct rather than an omission: **XISF
 1.0 has no signed integer sample formats** — Table 11 (§11.5.1) is closed and holds only
