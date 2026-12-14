@@ -3243,3 +3243,229 @@ mod compressed {
         assert_eq!(report.images()[0].compression(), None);
     }
 }
+
+/// The digests as a written unit states them: over the block as stored, on `Image`, under the
+/// primary names of Table 9 in lowercase Base16, and on every block or on none. Each digest is
+/// recomputed here by `tests/common/xisf.rs`, which calls the hash crates directly.
+#[cfg(feature = "checksum")]
+mod checksummed {
+    use super::written::{header, images, stated};
+    use super::*;
+    use astroframe::SampleSlice;
+
+    /// Each algorithm, its primary name, and the length of its Base16 digest.
+    const ALGORITHMS: [(Checksum, &str, usize); 5] = [
+        (Checksum::Sha1, "sha-1", 40),
+        (Checksum::Sha256, "sha-256", 64),
+        (Checksum::Sha512, "sha-512", 128),
+        (Checksum::Sha3_256, "sha3-256", 64),
+        (Checksum::Sha3_512, "sha3-512", 128),
+    ];
+
+    /// Bytes no encoder shrinks, from a xorshift stream.
+    fn random(n: usize) -> Vec<u16> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u16
+            })
+            .collect()
+    }
+
+    /// `document` written under `options` with `samples` for each image, its header parsed by
+    /// `roxmltree`.
+    fn write(options: &WriteOptions, document: &Document, samples: &[Vec<u16>]) -> Vec<u8> {
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{}", plan.report());
+        let planned = plan.document().clone();
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for image in samples {
+            writer.write_image(SampleSlice::U16(image)).expect("writes");
+        }
+        let bytes = writer.finish().expect("finishes").0;
+        common::xml::assert_xisf_header_parses(&bytes, &planned, "a checksum decision");
+        bytes
+    }
+
+    /// The start tag of each `Image`, and the bytes its `location` stores.
+    fn blocks<'a>(bytes: &'a [u8], text: &'a str) -> Vec<(&'a str, &'a [u8])> {
+        images(text)
+            .into_iter()
+            .map(|image| {
+                let tag = &image[..image.find('>').expect("a start tag")];
+                let location = tag
+                    .split("location=\"attachment:")
+                    .nth(1)
+                    .expect("attached");
+                let location = &location[..location.find('"').expect("a quote")];
+                let (position, size) = location.split_once(':').expect("position:size");
+                let (position, size): (usize, usize) = (
+                    position.parse().expect("decimal"),
+                    size.parse().expect("decimal"),
+                );
+                (tag, &bytes[position..position + size])
+            })
+            .collect()
+    }
+
+    fn two_images() -> (Document, Vec<Vec<u16>>) {
+        let mut document = Document::from(image(SampleFormat::U16, 40, 30, 1));
+        document.push(image(SampleFormat::U16, 20, 10, 3));
+        (document, vec![random(1200), vec![7; 600]])
+    }
+
+    /// The names are Table 9's primary spellings, the digest lowercase Base16 of the right
+    /// length, and `XISF:ChecksumAlgorithms` is the name, whatever the algorithm.
+    #[test]
+    fn the_names_are_the_primary_spellings_and_the_digest_is_lowercase_base16() {
+        let (document, samples) = two_images();
+        for (checksum, name, length) in ALGORITHMS {
+            let bytes = write(&stated(Strict).with_checksum(checksum), &document, &samples);
+            let text = header(&bytes);
+            for (i, (tag, _)) in blocks(&bytes, &text).iter().enumerate() {
+                let value = tag.split(" checksum=\"").nth(1).expect("a checksum");
+                let value = &value[..value.find('"').expect("a quote")];
+                let (algorithm, digest) = value.split_once(':').expect("name:digest");
+                assert_eq!(algorithm, name, "image {i}");
+                assert_eq!(digest.len(), length, "{name}: image {i}");
+                assert!(
+                    digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{name}: {digest}"
+                );
+            }
+            assert!(
+                text.contains(&format!(
+                    "<Property id=\"XISF:ChecksumAlgorithms\" type=\"String\">{name}</Property>"
+                )),
+                "{text}"
+            );
+        }
+    }
+
+    /// The digest covers the block exactly as stored: plain bytes, a compressed block, and a
+    /// split one whose subblocks are partly compressed and partly raw, concatenated in order,
+    /// never the samples before compression.
+    #[test]
+    fn the_checksum_covers_the_block_as_stored() {
+        let document = Document::from(image(SampleFormat::U16, 24, 16, 1));
+        // Two incompressible subblocks of 256 bytes stored raw, then one that compresses.
+        let mut samples = random(256);
+        samples.extend((0..128u16).map(|i| i / 4));
+        let split = Compression::new(Codec::Zlib).with_subblocks(Subblocks::Bytes(256));
+        let cases = [
+            ("plain", None),
+            ("zlib", Some(Compression::new(Codec::Zlib))),
+            (
+                "lz4, shuffled",
+                Some(Compression::new(Codec::Lz4).with_shuffle(true)),
+            ),
+            ("zlib, split", Some(split)),
+        ];
+        for (what, compression) in cases {
+            let mut options = stated(Strict).with_checksum(Checksum::Sha256);
+            if let Some(compression) = compression {
+                options = options.with_compression(compression);
+            }
+            let bytes = write(&options, &document, std::slice::from_ref(&samples));
+            let text = header(&bytes);
+            let block = &blocks(&bytes, &text)[0];
+            let want = common::digest::checksum_attr("sha-256", block.1);
+            assert!(block.0.contains(&format!(" {want}")), "{what}: {}", block.0);
+            if let Some(compression) = compression {
+                assert!(block.1.len() < 768, "{what}: the block shrank");
+                let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let over_samples = common::digest::checksum_attr("sha-256", &raw);
+                assert!(
+                    !block.0.contains(&format!(" {over_samples}")),
+                    "{what}: a digest of the samples, not the stored block ({compression:?})"
+                );
+            }
+        }
+        // The split case stores pairs of its raw and compressed subblocks.
+        let options = stated(Strict)
+            .with_checksum(Checksum::Sha256)
+            .with_compression(split);
+        let bytes = write(&options, &document, std::slice::from_ref(&samples));
+        let text = header(&bytes);
+        let pairs = stated_pairs(&text);
+        assert_eq!(pairs[..2], [(256, 256), (256, 256)], "{pairs:?}");
+        assert!(pairs.len() == 3 && pairs[2].0 < 256, "{pairs:?}");
+    }
+
+    /// The `subblocks` pairs of the first `Image`.
+    fn stated_pairs(text: &str) -> Vec<(u64, u64)> {
+        let tag = &images(text)[0];
+        let list = tag.split(" subblocks=\"").nth(1).expect("subblocks");
+        list[..list.find('"').expect("a quote")]
+            .split(':')
+            .map(|pair| {
+                let (c, u) = pair.split_once(',').expect("c,u");
+                (c.parse().expect("decimal"), u.parse().expect("decimal"))
+            })
+            .collect()
+    }
+
+    /// Every block carries one, on its `Image` element, in a unit of several images, plain or
+    /// compressed; no `Data` child holds a digest, and an unchecksummed unit has neither
+    /// attribute nor property.
+    #[test]
+    fn every_block_carries_a_digest_on_its_image_and_none_is_asked_for_by_default() {
+        let (document, samples) = two_images();
+        let zlib = Compression::new(Codec::Zlib).with_shuffle(true);
+        for compression in [None, Some(zlib)] {
+            let mut options = stated(Strict).with_checksum(Checksum::Sha1);
+            let mut plain = stated(Strict);
+            if let Some(compression) = compression {
+                options = options.with_compression(compression);
+                plain = plain.with_compression(compression);
+            }
+            let bytes = write(&options, &document, &samples);
+            let text = header(&bytes);
+            let held = blocks(&bytes, &text);
+            assert_eq!(held.len(), 2);
+            for (i, (tag, stored)) in held.iter().enumerate() {
+                let want = common::digest::checksum_attr("sha-1", stored);
+                assert!(
+                    tag.contains(&format!(" {want}")),
+                    "{compression:?}: image {i}: {tag}"
+                );
+            }
+            assert!(!text.contains("<Data"), "{text}");
+            let bytes = write(&plain, &document, &samples);
+            let text = header(&bytes);
+            assert!(!text.contains("checksum"), "{text}");
+            assert!(!text.contains("ChecksumAlgorithms"), "{text}");
+        }
+    }
+
+    /// A digest on a plain unit moves no other attribute of its images.
+    #[test]
+    fn a_digest_alone_adds_one_attribute_and_one_property() {
+        let (document, samples) = two_images();
+        let plain = header(&write(&stated(Strict), &document, &samples));
+        let digested = header(&write(
+            &stated(Strict).with_checksum(Checksum::Sha1),
+            &document,
+            &samples,
+        ));
+        assert_eq!(
+            digested.matches(" checksum=\"sha-1:").count(),
+            2,
+            "one attribute on each image"
+        );
+        assert_eq!(plain.matches("checksum").count(), 0);
+        assert!(
+            !digested.contains("subblocks"),
+            "a digest does not split a block"
+        );
+        assert_eq!(
+            digested.matches("<Property").count(),
+            plain.matches("<Property").count() + 1
+        );
+    }
+}

@@ -2,8 +2,8 @@
 //! unit's layout asserted on its bytes (§9.2, §10, §11) by a scanner written here from the
 //! specification, one whole file as a literal, the header-length fixed point across each power
 //! of ten, the two sink kinds, a failing sink at every write site, supply against the bytes,
-//! the held unit of compressed blocks with each block decompressed by its codec's crate, and
-//! the configurations this version does not write.
+//! the held unit of compressed or checksummed blocks, each block decompressed by its codec's
+//! crate and each digest recomputed here, and the configurations this version does not write.
 //!
 //! What each element states is graded in `tests/xisf_write_decisions.rs`, and the header's
 //! well-formedness by an independent parser in `tests/write_xml_independent.rs`.
@@ -16,9 +16,9 @@ use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use astroframe::{
-    BlockBytes, BlockDimensions, BlockLocation, ByteOrder, Codec, Compression, Document, FeedOrder,
-    Format, ImageSpec, Keyword, PixelStorage, Property, PropertyType, SampleFormat, SampleSlice,
-    WriteOptions, Writer,
+    BlockBytes, BlockDimensions, BlockLocation, ByteOrder, Checksum, Codec, Compression, Document,
+    FeedOrder, Format, ImageSpec, Keyword, PixelStorage, Property, PropertyType, SampleFormat,
+    SampleSlice, WriteOptions, Writer,
 };
 use common::kind;
 use common::sinks::{Call, Failing, Recording, Stalled};
@@ -462,8 +462,9 @@ fn a_sink_begins_where_its_writer_is_built() {
 
 /// The XISF configurations this version does not write are `Unsupported` from every opener
 /// before the sink is touched, and the same document without the setting writes. A compressed
-/// unit, split into subblocks or not, is written on a sequential sink and declined on a
-/// seekable one, which streams it through a header reservation this version does not make.
+/// or checksummed unit, split into subblocks or not, is written on a sequential sink and
+/// declined on a seekable one, which streams it through a header reservation this version does
+/// not make.
 #[test]
 fn a_configuration_this_version_does_not_write_is_unsupported() {
     let mut block = small();
@@ -506,6 +507,22 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
         Compression::new(Codec::Lz4).with_subblocks(astroframe::Subblocks::Bytes(8)),
     ] {
         let options = xisf().with_compression(compression);
+        let what = format!("{options:?}");
+        let (sink, log) = Recording::new();
+        let error = options.plan(&small()).seekable(sink).expect_err(&what);
+        assert_eq!(kind(&error), "Unsupported", "{what}: {error}");
+        assert!(error.decline_class().is_some(), "{what}");
+        assert!(log.borrow().calls.is_empty(), "{what}");
+        write(&options, &small(), &[SampleSlice::U16(&ramp(15))]);
+    }
+    // A sequential sink does not refuse a checksum; a seekable one does, with or without a codec.
+    #[cfg(feature = "checksum")]
+    for options in [
+        xisf().with_checksum(Checksum::Sha256),
+        xisf()
+            .with_checksum(Checksum::Sha1)
+            .with_compression(Compression::new(Codec::Lz4)),
+    ] {
         let what = format!("{options:?}");
         let (sink, log) = Recording::new();
         let error = options.plan(&small()).seekable(sink).expect_err(&what);
@@ -638,22 +655,106 @@ fn a_compressed_unit_is_held_and_written_at_finish() {
     assert_eq!(report.bytes_written(), Some(bytes.len() as u64));
 }
 
+/// An uncompressed unit whose blocks carry a digest is held as a compressed one is, whatever the
+/// algorithm: a checksum without compression is not written by streaming after a hashing pass.
+/// The opener and the sample calls write nothing, `finish` writes the header and then each
+/// block whole, and every `checksum` is the digest, recomputed here, of the bytes stored.
+#[cfg(feature = "checksum")]
+#[test]
+fn a_checksummed_unit_is_held_and_written_at_finish() {
+    let mut document = Document::from(u16_spec(40, 30, 1));
+    document.push(u16_spec(20, 10, 3));
+    let first = ramp(1200);
+    let second = ramp(600);
+    for (digest, name) in [
+        (Checksum::Sha1, "sha-1"),
+        (Checksum::Sha256, "sha-256"),
+        (Checksum::Sha512, "sha-512"),
+        (Checksum::Sha3_256, "sha3-256"),
+        (Checksum::Sha3_512, "sha3-512"),
+    ] {
+        let options = xisf().with_checksum(digest);
+        let (sink, log) = Recording::new();
+        let mut writer = options.plan(&document).sequential(sink).expect("opens");
+        assert!(log.borrow().calls.is_empty(), "{name}: the opener writes");
+        writer
+            .write_image(SampleSlice::U16(&first))
+            .expect("image 0");
+        for (k, run) in second.chunks(70).enumerate() {
+            writer
+                .write_at(k * 70, SampleSlice::U16(run))
+                .expect("image 1");
+        }
+        assert!(log.borrow().calls.is_empty(), "{name}: the samples write");
+        let (_, report) = writer.finish().expect("finishes");
+        let bytes = log.borrow().bytes.clone();
+        let unit = unit(&bytes);
+        unit.assert_laid_out(name);
+        let header = 16 + unit.header.len();
+        let writes: Vec<usize> = log
+            .borrow()
+            .calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Write(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        let sizes: Vec<usize> = unit.blocks.iter().map(|&(_, size)| size as usize).collect();
+        assert_eq!(
+            writes,
+            [vec![header], sizes.clone()].concat(),
+            "{name}: header, then each block"
+        );
+        assert_eq!(sizes, [2400, 1200], "{name}: the blocks are stored plain");
+        assert_eq!(report.bytes_written(), Some(bytes.len() as u64));
+        let tags: Vec<&str> = unit
+            .header
+            .match_indices("<Image ")
+            .map(|(at, _)| {
+                let rest = &unit.header[at..];
+                &rest[..rest.find('>').expect("a start tag")]
+            })
+            .collect();
+        assert_eq!(tags.len(), 2);
+        for (i, tag) in tags.iter().enumerate() {
+            let want = common::digest::checksum_attr(name, unit.block(i));
+            assert!(
+                tag.contains(&format!(" {want}")),
+                "{name}: image {i}: {tag}"
+            );
+            assert!(!tag.contains("compression"), "{name}: {tag}");
+        }
+        assert!(
+            unit.header.contains(&format!(
+                "<Property id=\"XISF:ChecksumAlgorithms\" type=\"String\">{name}</Property>"
+            )),
+            "{name}"
+        );
+    }
+}
+
 /// `WriteOptions::write` is the forward-only form on any sink: on a seekable one under
-/// compression it holds the unit as a sequential sink does, and writes its bytes.
+/// compression or a checksum it holds the unit as a sequential sink does, and writes its bytes.
 #[test]
 fn write_on_a_seekable_sink_holds_the_sequential_unit() {
-    let options = xisf().with_compression(Compression::new(Codec::Lz4).with_shuffle(true));
-    let samples = ramp(15);
-    let (sink, report) = options
-        .write(
-            Cursor::new(Vec::new()),
-            &small(),
-            SampleSlice::U16(&samples),
-        )
-        .expect("writes");
-    let sequential = write(&options, &small(), &[SampleSlice::U16(&samples)]);
-    assert_eq!(sink.into_inner(), sequential);
-    assert_eq!(report.bytes_written(), Some(sequential.len() as u64));
+    let mut cases = vec![xisf().with_compression(Compression::new(Codec::Lz4).with_shuffle(true))];
+    if cfg!(feature = "checksum") {
+        cases.push(xisf().with_checksum(Checksum::Sha512));
+    }
+    for options in cases {
+        let samples = ramp(15);
+        let (sink, report) = options
+            .write(
+                Cursor::new(Vec::new()),
+                &small(),
+                SampleSlice::U16(&samples),
+            )
+            .expect("writes");
+        let sequential = write(&options, &small(), &[SampleSlice::U16(&samples)]);
+        assert_eq!(sink.into_inner(), sequential, "{options:?}");
+        assert_eq!(report.bytes_written(), Some(sequential.len() as u64));
+    }
 }
 
 /// § XISF structure, asserted on bytes, for compressed blocks. Each block's `compression`
@@ -813,23 +914,96 @@ fn a_failing_sink_is_io_at_every_write_site() {
     assert_eq!(sink.bytes.len(), total);
 }
 
-/// A held unit meets a failing sink at `finish`, its one write site: for every `n` short of
-/// the whole unit, the samples are accepted and `finish` is `Io`.
+/// A held unit, one with a block compressed or checksummed, meets a failing sink at `finish`,
+/// its one write site: for every `n` short of the whole unit, the samples are accepted and
+/// `finish` is `Io`, and the writer holds nothing else to fail.
 #[test]
 fn a_failing_sink_under_a_held_unit_is_io_at_finish() {
-    let options = xisf().with_compression(Compression::new(Codec::Zlib).with_shuffle(true));
+    let mut cases = vec![xisf().with_compression(Compression::new(Codec::Zlib).with_shuffle(true))];
+    if cfg!(feature = "checksum") {
+        cases.push(xisf().with_checksum(Checksum::Sha256));
+        cases.push(
+            xisf()
+                .with_checksum(Checksum::Sha3_512)
+                .with_compression(Compression::new(Codec::Lz4)),
+        );
+    }
     let samples = ramp(15);
-    let total = write(&options, &small(), &[SampleSlice::U16(&samples)]).len();
-    for n in 0..total {
-        let mut writer = options
-            .plan(&small())
-            .sequential(Failing::after(n))
-            .expect("the opener writes nothing");
-        writer
-            .write_image(SampleSlice::U16(&samples))
-            .expect("the samples write nothing");
-        let error = writer.finish().expect_err("the sink fails");
-        assert_eq!(kind(&error), "Io", "n = {n}: {error}");
+    for options in cases {
+        let total = write(&options, &small(), &[SampleSlice::U16(&samples)]).len();
+        for n in 0..total {
+            let what = format!("{options:?}, n = {n}");
+            let mut writer = options
+                .plan(&small())
+                .sequential(Failing::after(n))
+                .expect("the opener writes nothing");
+            writer
+                .write_image(SampleSlice::U16(&samples))
+                .expect("the samples write nothing");
+            let error = writer.finish().expect_err("the sink fails");
+            assert_eq!(kind(&error), "Io", "{what}: {error}");
+        }
+        let (sink, _) = options
+            .write(Failing::after(total), &small(), SampleSlice::U16(&samples))
+            .expect("the whole write fits");
+        assert_eq!(sink.bytes.len(), total);
+    }
+}
+
+/// The reader verifies every algorithm the writer writes, under the `checksum` feature: a unit
+/// of each digest, plain and compressed, rereads equal; one flipped bit in the stored block, or
+/// in the digest the header states, is `ChecksumMismatch` at the pixel call, before anything is
+/// decoded.
+#[cfg(all(feature = "read", feature = "checksum"))]
+#[test]
+fn the_reader_verifies_every_algorithm_the_writer_writes() {
+    let samples = ramp(15);
+    for digest in [
+        Checksum::Sha1,
+        Checksum::Sha256,
+        Checksum::Sha512,
+        Checksum::Sha3_256,
+        Checksum::Sha3_512,
+    ] {
+        for compression in [None, Some(Compression::new(Codec::Zlib).with_shuffle(true))] {
+            let what = format!("{digest:?}, {compression:?}");
+            let mut options = xisf().with_checksum(digest);
+            if let Some(compression) = compression {
+                options = options.with_compression(compression);
+            }
+            let bytes = write(&options, &small(), &[SampleSlice::U16(&samples)]);
+            let read = |bytes: &[u8]| {
+                let mut reader =
+                    astroframe::Reader::sequential(Cursor::new(bytes.to_vec())).expect("reads");
+                assert!(reader.next_image().expect("walks"), "{what}");
+                reader.read_samples()
+            };
+            let back = read(&bytes).expect("the written unit verifies");
+            common::roundtrip::assert_same_samples(
+                &back,
+                astroframe::Samples::U16(samples.clone()),
+                &what,
+            );
+            let (position, size) = unit(&bytes).blocks[0];
+            let mut block = bytes.clone();
+            block[(position + size / 2) as usize] ^= 1;
+            let error = read(&block).expect_err("a flipped block bit");
+            assert_eq!(kind(&error), "ChecksumMismatch", "{what}: {error}");
+            let at = bytes
+                .windows(10)
+                .position(|w| w == b" checksum=")
+                .expect("a checksum attribute");
+            let digit = bytes[at..]
+                .iter()
+                .position(|&b| b == b':')
+                .expect("the digest")
+                + at
+                + 1;
+            let mut attribute = bytes.clone();
+            attribute[digit] = if attribute[digit] == b'0' { b'1' } else { b'0' };
+            let error = read(&attribute).expect_err("a flipped digest digit");
+            assert_eq!(kind(&error), "ChecksumMismatch", "{what}: {error}");
+        }
     }
 }
 

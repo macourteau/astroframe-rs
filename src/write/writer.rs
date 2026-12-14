@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use super::digest::Hasher;
 use super::observe::{NoObserver, SampleObserver, SampleRun};
 use super::plan::{
     CONVERSION_SCRATCH, FITS_BLOCK, FitsHeader, RUN_BUFFER, SinkKind, Supply, WritePlan,
@@ -110,19 +111,20 @@ impl WritePlan {
     ///
     /// For an XISF target with uncompressed blocks the opener writes the signature and the
     /// whole header, every block's position resolved, and each image's pixel block then
-    /// streams. Under [`WriteOptions::compression`] the unit is held: nothing is written until
-    /// [`finish`](Writer::finish), which writes the header and then the stored blocks, as
-    /// [`residency`](Self::residency) states for a sequential sink.
+    /// streams. Under [`WriteOptions::compression`] or [`WriteOptions::checksum`] the unit is
+    /// held, each block stored whole before the header can state its size and digest: nothing is
+    /// written until [`finish`](Writer::finish), which writes the header and then the stored
+    /// blocks, as [`residency`](Self::residency) states for a sequential sink.
     ///
     /// # Errors
     ///
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, as [`require_lossless`](Self::require_lossless) gives it, before the sink is
     /// touched: no byte written and no other call made. Then [`Error::Unsupported`] for an XISF
-    /// target this version does not write, also before the sink is touched: one that checksums
-    /// a block, places blocks other than as attachments or aligns them, states the big-endian
-    /// byte order for samples wider than a byte or the `Normal` pixel storage, or holds a
-    /// block-valued property. Then [`Error::Io`]
+    /// target this version does not write, also before the sink is touched: one that places
+    /// blocks other than as attachments or aligns them, states the big-endian byte order for
+    /// samples wider than a byte or the `Normal` pixel storage, or holds a block-valued
+    /// property. Then [`Error::Io`]
     /// when an allocation is refused, the bytes written at opening fail, or an internal check
     /// fails; the sink then holds an unspecified prefix.
     pub fn sequential<W: Write>(self, sink: W) -> Result<Writer<W>> {
@@ -148,8 +150,8 @@ impl WritePlan {
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, before the sink is touched: no byte written and no seek made. Then
     /// [`Error::Unsupported`] for an XISF target this version does not write, as
-    /// [`sequential`](Self::sequential) gives it, and for one that compresses a block, which
-    /// this version writes on a sequential sink alone. Then [`Error::Io`] when
+    /// [`sequential`](Self::sequential) gives it, and for one that compresses or checksums a
+    /// block, which this version writes on a sequential sink alone. Then [`Error::Io`] when
     /// `stream_position` fails; [`Error::InvalidRequest`] when the sink stands where the
     /// unit's length does not fit in a `u64` after it; and [`Error::Io`] when an allocation is
     /// refused, the bytes written at opening fail, or an internal check fails.
@@ -190,8 +192,8 @@ impl WritePlan {
                 None => Ok(()),
                 Some(what) => Err(Error::Unsupported(format!(
                     "cannot write XISF {what}: this version of astroframe writes XISF blocks \
-                     unchecksummed, attached unaligned, in the little-endian byte order and the \
-                     Planar storage, and compresses them on a sequential sink"
+                     attached unaligned, in the little-endian byte order and the Planar \
+                     storage, and compresses or checksums them on a sequential sink"
                 ))),
             },
             None => Ok(()),
@@ -285,6 +287,11 @@ struct HeldBlock {
     /// Each segment's length and the length of the subblock it stores: the `subblocks` pairs.
     #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
     subblocks: Vec<(u64, u64)>,
+    /// The digest in progress, fed each segment as it is stored.
+    hasher: Option<Hasher>,
+    /// The digest of the stored bytes as lowercase Base16, once the block is whole.
+    #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
+    digest: Option<String>,
 }
 
 /// The compressed block of the image being written: the subblock being filled, the encoder's
@@ -598,8 +605,8 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     /// the unit from where the sink stood when the writer was built. A FITS file, and an XISF
     /// unit whose header went out at open, is whole in the sink when the last image's last
     /// sample has been accepted, so `finish` writes nothing to it. A held XISF unit, one that
-    /// compresses its blocks, is written here: the header, every stored size and position in
-    /// it, then the blocks. Its report then states each block's
+    /// compresses or checksums its blocks, is written here: the header, every stored size,
+    /// digest and position in it, then the blocks. Its report then states each block's
     /// [`stored_bytes`](crate::ImageReport::stored_bytes), and a block that did not shrink adds
     /// a [`Note`](crate::Effect::Note) on its image. It never syncs a file: durability is the
     /// caller's, through the `File` it returns.
@@ -904,6 +911,8 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             Some(c) if c.shuffle || accumulate => Destination::Held,
             Some(_) => Destination::Subblock,
             None if accumulate => Destination::Held,
+            // A digested block is stored whole, as one subblock, and held.
+            None if self.holds_unit() => Destination::Subblock,
             None => Destination::Run,
         };
         if into == Destination::Held && self.held.is_empty() {
@@ -1101,7 +1110,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let width = report.stored_format().bytes() as usize;
         let (flip, order) = (report.unsigned_offset(), self.plan.settings.byte_order);
         let bytes = self.hdus.get(h).map_or(0, |hdu| hdu.samples);
-        let shuffle = cut.compression.shuffle;
+        let shuffle = cut.compression.is_some_and(|c| c.shuffle);
         // A block that streamed has every byte in its subblocks already.
         if coding.at == 0 {
             let n = cut.subblock(0);
@@ -1164,6 +1173,10 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         drop(held);
         drop(coding.output);
         let mut block = coding.block;
+        block.digest = cut
+            .digest
+            .and_then(|algorithm| block.hasher.take().or_else(|| Hasher::new(algorithm)))
+            .map(Hasher::finish);
         block.coded = block.shrank || shuffle;
         self.unit.push(block);
         Ok(())
@@ -1452,16 +1465,24 @@ impl Coding {
 #[derive(Clone, Copy)]
 struct Cut<'a> {
     header: &'a XisfHeader,
-    compression: Compression,
+    /// `None` for a block that is digested and not compressed: one subblock, stored as it is.
+    compression: Option<Compression>,
+    /// The algorithm every stored block is digested under.
+    digest: Option<Checksum>,
     image: usize,
 }
 
-/// How image `image`'s block is cut and compressed, when the plan compresses it.
+/// How image `image`'s block is cut, compressed and digested, when the plan does either.
 fn cut(plan: &WritePlan, image: usize) -> Option<Cut<'_>> {
-    let compression = plan.report.images().get(image)?.compression()?;
+    let compression = plan.report.images().get(image)?.compression();
+    let digest = plan.settings.checksum;
+    if compression.is_none() && digest.is_none() {
+        return None;
+    }
     Some(Cut {
         header: plan.xisf.as_ref()?,
         compression,
+        digest,
         image,
     })
 }
@@ -1507,7 +1528,9 @@ impl Cut<'_> {
         output: &mut [u8],
     ) -> std::result::Result<(), Observed> {
         let length = piece.bytes().len() as u64;
-        let compressed = encode(self.header, self.compression, piece.bytes(), output);
+        let compressed = self
+            .compression
+            .and_then(|compression| encode(self.header, compression, piece.bytes(), output));
         let segment = match compressed {
             Some(n) => {
                 drop(piece);
@@ -1523,6 +1546,13 @@ impl Cut<'_> {
                 stored,
                 input: planned,
             });
+        }
+        // The digest covers each subblock as it is stored, so the block is hashed once.
+        if block.subblocks.is_empty() {
+            block.hasher = self.digest.and_then(Hasher::new);
+        }
+        if let Some(hasher) = &mut block.hasher {
+            hasher.update(&segment);
         }
         block.size = block.size.saturating_add(stored);
         block.shrank |= compressed.is_some();
@@ -1540,20 +1570,27 @@ fn subblock_input(n: u64, image: usize) -> Result<Vec<u8>> {
 }
 
 /// `B(n)` for a block of `compression` whose longest subblock is `n` bytes: one fallible
-/// allocation, reused for each of image `image`'s subblocks.
-fn encoder_output(compression: Compression, n: u64, image: usize) -> Result<Vec<u8>> {
+/// allocation, reused for each of image `image`'s subblocks. Empty for a block that is digested
+/// and not compressed, which no encoder sees.
+fn encoder_output(compression: Option<Compression>, n: u64, image: usize) -> Result<Vec<u8>> {
+    let Some(compression) = compression else {
+        return Ok(Vec::new());
+    };
     let what = format!("the encoder output buffer of image {image}");
     let output = zeroed(output_buffer(compression.codec, n), &what)?;
     Ok(output)
 }
 
-/// Whether the unit is held to `finish`: an XISF unit whose blocks are compressed. The openers
-/// admit one on a sequential sink alone.
+/// Whether the unit is held to `finish`: an XISF unit whose blocks are compressed or digested,
+/// since the header states what the stored bytes decided. The openers admit one on a sequential
+/// sink alone.
 fn holds_unit(plan: &WritePlan) -> bool {
-    plan.report
-        .images()
-        .iter()
-        .any(|r| r.compression().is_some())
+    plan.settings.checksum.is_some()
+        || plan
+            .report
+            .images()
+            .iter()
+            .any(|r| r.compression().is_some())
 }
 
 impl<W: Write> Out<W> {
@@ -1758,8 +1795,8 @@ fn unwritten(header: &XisfHeader, settings: &Settings, seekable: bool) -> Option
     if seekable && blocks().any(|b| b.codec.is_some()) {
         return Some("with a compressed block on a seekable sink");
     }
-    if blocks().any(|b| b.checksum.is_some()) {
-        return Some("with a block checksum");
+    if seekable && blocks().any(|b| b.checksum.is_some()) {
+        return Some("with a block checksum on a seekable sink");
     }
     if blocks().any(|b| !matches!(b.location, Location::Attachment)) {
         return Some("with an embedded block");
@@ -1852,6 +1889,7 @@ fn decided(blocks: &[HeldBlock]) -> Vec<crate::xisf::encode::Decided<'_>> {
             size: b.size,
             coded: b.coded,
             subblocks: &b.subblocks,
+            digest: b.digest.as_deref(),
         })
         .collect()
 }

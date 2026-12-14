@@ -6,6 +6,7 @@
 //! what it is given, and the plan reports what it cannot carry out.
 
 mod convert;
+mod digest;
 mod observe;
 mod plan;
 mod sample_convert;

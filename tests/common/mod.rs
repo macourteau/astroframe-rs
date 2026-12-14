@@ -17,6 +17,9 @@
 #[cfg(feature = "read")]
 pub mod xisf;
 
+// An independent digest of a stored block, for the writer's tests.
+pub mod digest;
+
 // Sinks that record, fail or misbehave, for the writer's tests.
 #[cfg(feature = "write")]
 pub mod sinks;

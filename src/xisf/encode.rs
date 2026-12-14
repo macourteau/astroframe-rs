@@ -255,6 +255,8 @@ pub(crate) struct Stored {
 pub(crate) struct Decided<'a> {
     pub(crate) size: u64,
     pub(crate) coded: bool,
+    /// The block's digest as lowercase Base16, when its element carries a `checksum`.
+    pub(crate) digest: Option<&'a str>,
     /// The `c,u` pair of each subblock, in order; one pair for a block of one subblock.
     pub(crate) subblocks: &'a [(u64, u64)],
 }
@@ -411,8 +413,9 @@ impl Header {
     /// The header, appended to `out`: `XISF:CreationTime` as `time`, and the attached blocks at
     /// `positions`, in the file order of [`attachments`](Self::attachments). `decided` is
     /// empty for a header written at open, whose blocks are uncompressed, and otherwise holds
-    /// what each pixel block's bytes decided, in order: its stored size and its `compression`.
-    /// No block carries a checksum, and the openers admit no other.
+    /// what each pixel block's bytes decided, in order: its stored size, its `compression` and
+    /// its digest. A header written at open states no digest, and the openers admit no unit
+    /// whose blocks carry one on that path.
     pub(crate) fn render(
         &self,
         time: SystemTime,
@@ -1006,7 +1009,18 @@ impl Emit for Render<'_> {
         }
     }
 
-    fn checksum(&mut self, _stored: &Stored) {}
+    /// `checksum`, `name:digest`, for a held pixel block whose bytes were digested.
+    fn checksum(&mut self, stored: &Stored) {
+        if let (
+            Some((name, _)),
+            Some(Decided {
+                digest: Some(hex), ..
+            }),
+        ) = (stored.checksum, self.block)
+        {
+            self.attribute("checksum", &format!("{name}:{hex}"));
+        }
+    }
 
     fn text(&mut self, _encoding: Encoding, _bytes: u64) {}
 

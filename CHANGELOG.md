@@ -233,6 +233,18 @@ release that ships the writer, and the version stays 0.4.1 until then.
   buffer, with no run buffer; a shuffled block supplied whole is gathered from the caller's
   samples a subblock at a time. No decoded output moves: the reader is unchanged, and the
   suite under `--all-features` and under `read,fits,xisf,checksum` passes as it did.
+- XISF block checksums, under `write`, `xisf` and `checksum`: `Checksum::Sha1`, `Sha256`,
+  `Sha512`, `Sha3_256` and `Sha3_512` digest every pixel block over the bytes as stored, the
+  compressed and the raw subblocks concatenated in order, each subblock hashed as it is placed.
+  The `Image` element states `checksum` as `name:digest` under the primary names of Table 9
+  with the digest in lowercase Base16, and `XISF:ChecksumAlgorithms` states the name. A
+  digested unit is held to `finish` on a sequential sink, compressed or not, since the header
+  states each digest and a checksum without compression is not special-cased to stream after a
+  hashing pass. A digest on a seekable sink, and on a property block, is not written by this
+  version: an opener given the first returns `Unsupported`, and property blocks are not yet
+  written. Without the `checksum` feature a plan that asks for a digest is `Refused`, `Build`.
+  No decoded output moves: the reader is unchanged, and the suite under `--all-features` and
+  under `read,fits,xisf,checksum` passes as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
   edits the plan's copy of the document before any rule runs, and
   `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and

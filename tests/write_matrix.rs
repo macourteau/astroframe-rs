@@ -14,8 +14,10 @@
 //! criteria a sweep assumes, *Every level decodes to the input, and the level property states
 //! it* and *A swept option changes only what it owns*; and the subblock set, every
 //! `Subblocks` value on each compressed spelling, with the named split shapes no set reaches,
-//! the criterion *A stated subblock size is honoured exactly*. A compressed unit is written on
-//! a sequential sink, the one kind this version compresses on. They reread every unit, so they
+//! the criterion *A stated subblock size is honoured exactly*; and the checksum set, each
+//! digest on each coding, which checks every `checksum` attribute against a digest the test
+//! computes itself over the stored bytes. A compressed or checksummed unit is written on a
+//! sequential sink, the one kind this version holds a unit on. They reread every unit, so they
 //! need `read`.
 
 #![cfg(feature = "write")]
@@ -683,8 +685,8 @@ mod xisf {
     use std::time::{Duration, UNIX_EPOCH};
 
     use astroframe::{
-        Codec, Compression, Document, Effect, Finding, Format, ImageSpec, Limits, SampleFormat,
-        SampleRange, SinkKind, Subblocks, Subject, WriteOptions, WritePlan,
+        Checksum, Codec, Compression, Document, Effect, Finding, Format, ImageSpec, Limits,
+        SampleFormat, SampleRange, SinkKind, Subblocks, Subject, WriteOptions, WritePlan,
     };
 
     use super::common::agree::assert_query_and_write_agree_on;
@@ -692,6 +694,16 @@ mod xisf {
     use super::common::xml::assert_xisf_header_parses;
 
     // ------------------------------------------------------------------ the axes
+
+    /// Each digest by the primary spelling of Table 9, which §10.5 writes in a `checksum`
+    /// attribute: a table, not the writer's `Checksum::as_str`.
+    const DIGESTS: [(Checksum, &str); 5] = [
+        (Checksum::Sha1, "sha-1"),
+        (Checksum::Sha256, "sha-256"),
+        (Checksum::Sha512, "sha-512"),
+        (Checksum::Sha3_256, "sha3-256"),
+        (Checksum::Sha3_512, "sha3-512"),
+    ];
 
     /// No compression, then each codec this build writes, with and without shuffling.
     const CODINGS: [Option<(Codec, bool)>; 5] = [
@@ -1031,9 +1043,10 @@ mod xisf {
     }
 
     /// An attached `Image` block as its element states it: `compression`, the `subblocks`
-    /// pairs, and `(position, size)`.
+    /// pairs, `checksum`, and `(position, size)`.
     struct Stated {
         compression: Option<String>,
+        checksum: Option<String>,
         subblocks: Option<Vec<(u64, u64)>>,
         position: u64,
         size: u64,
@@ -1065,6 +1078,7 @@ mod xisf {
                 });
                 Stated {
                     compression: image.attribute("compression").map(str::to_owned),
+                    checksum: image.attribute("checksum").map(str::to_owned),
                     subblocks,
                     position,
                     size,
@@ -1101,7 +1115,7 @@ mod xisf {
     /// and each piece is the bytes its pair says, decoded alone where `c < u` and its own
     /// bytes where `c == u`, against the block in stored order, shuffled where the spelling
     /// says so by `tests/common`'s own shuffle.
-    fn assert_pieces(codec: Codec, block: &Stated, stored: &[u8], raw: &[u8], what: &str) {
+    fn assert_pieces(codec: Option<Codec>, block: &Stated, stored: &[u8], raw: &[u8], what: &str) {
         let Some(compression) = &block.compression else {
             assert!(
                 block.subblocks.is_none(),
@@ -1136,6 +1150,7 @@ mod xisf {
             if c == u {
                 assert_eq!(piece, want, "{what}: an equal pair holds the raw bytes");
             } else {
+                let codec = codec.expect("a block that shrank has a codec");
                 assert_eq!(decoded(codec, piece, u, &what), want, "{what}");
             }
             at += c as usize;
@@ -1143,9 +1158,11 @@ mod xisf {
         }
     }
 
-    /// One unit of the subblock set, written on a sequential sink by `supply`: it rereads
-    /// equal, every block is the pieces its element states, and the query and the write agree
-    /// on it when `agree`. The bytes, and each image's stated block.
+    /// One unit of the subblock and checksum sets, written on a sequential sink by `supply`: it
+    /// rereads equal, every block is the pieces its element states, a digest asked for is on
+    /// every block as `name:digest`, the lowercase Base16 of a digest of the stored bytes this
+    /// test computes itself, and in `XISF:ChecksumAlgorithms`, and the query and the write
+    /// agree on it when `agree`. The bytes, and each image's stated block.
     fn subblock_unit(
         options: &WriteOptions,
         document: &Document,
@@ -1154,7 +1171,7 @@ mod xisf {
         agree: bool,
         what: &str,
     ) -> (Vec<u8>, Vec<Stated>) {
-        let codec = options.compression.expect("compressed").codec;
+        let codec = options.compression.map(|c| c.codec);
         let plan = options.plan(document);
         assert!(!plan.is_refused(), "{what}: {}", plan.report());
         if agree {
@@ -1180,7 +1197,25 @@ mod xisf {
             );
             let stored = &bytes[block.position as usize..(block.position + block.size) as usize];
             assert_pieces(codec, block, stored, &le(&reread_as(image)), &what);
+            let want = options.checksum.map(|asked| {
+                let (_, name) = DIGESTS.iter().find(|(c, _)| *c == asked).expect("a digest");
+                super::common::digest::checksum_attr(name, stored)
+            });
+            let got = block.checksum.as_ref().map(|d| format!("checksum=\"{d}\""));
+            assert_eq!(got, want, "{what}: the checksum over the stored bytes");
         }
+        let algorithm = options.checksum.map(|asked| {
+            DIGESTS
+                .iter()
+                .find(|(c, _)| *c == asked)
+                .expect("a digest")
+                .1
+        });
+        assert_eq!(
+            generated(header(&bytes), "XISF:ChecksumAlgorithms"),
+            algorithm,
+            "{what}"
+        );
         (bytes, blocks)
     }
 
@@ -1224,17 +1259,23 @@ mod xisf {
         assert!(nothing_shrank > 0 && one_byte_shuffled > 0);
     }
 
-    /// The subblock set: 7 values × 4 compressed spellings × 2 formats × 2 supplies, 112 units,
+    /// The subblock set: 7 values × 4 compressed spellings × 2 formats × 2 supplies × 2 (no
+    /// digest, SHA-1, where the build has the `checksum` feature), 224 units, 112 without it,
     /// each a 12 × 11 image of one channel: `Float32`, 528 bytes, and `UInt16`, 264. The values
     /// are `Auto`, `Whole`, and `Bytes(n)` for `n` of 7, 256 and the block's length and one
     /// either side. Criterion *A stated subblock size is honoured exactly*: the `subblocks`
     /// attribute matches the stored pieces, its count and each pair's lengths those of the
-    /// bytes in the file; a block of one subblock states none; and under `Bytes(7)` the
+    /// bytes in the file, and a digest covers all of them, concatenated; a block of one subblock states none; and under `Bytes(7)` the
     /// `Float32` image has 76 subblocks, the last of three bytes, the boundaries inside its
     /// samples. Every supply of one plan writes the same bytes, and no subblock that did not
     /// shrink is merged with its neighbour.
     #[test]
     fn the_xisf_subblocks() {
+        let digests: &[Option<Checksum>] = if cfg!(feature = "checksum") {
+            &[None, Some(Checksum::Sha1)]
+        } else {
+            &[None]
+        };
         let mut units = 0;
         let mut seventy_six = 0;
         for (codec, shuffle) in CODINGS.into_iter().flatten() {
@@ -1250,12 +1291,19 @@ mod xisf {
                     Subblocks::Bytes(length),
                     Subblocks::Bytes(length + 1),
                 ];
-                for value in values {
-                    let case = format!("{codec:?}, shuffle {shuffle}, {format:?}, {value:?}");
+                for (value, digest) in values
+                    .into_iter()
+                    .flat_map(|v| digests.iter().map(move |d| (v, *d)))
+                {
+                    let case =
+                        format!("{codec:?}, shuffle {shuffle}, {format:?}, {value:?}, {digest:?}");
                     let compression = Compression::new(codec)
                         .with_shuffle(shuffle)
                         .with_subblocks(value);
-                    let options = options().with_compression(compression);
+                    let mut options = options().with_compression(compression);
+                    if let Some(digest) = digest {
+                        options = options.with_checksum(digest);
+                    }
                     // `Auto` cuts an unshuffled block at 4 MiB, past these images.
                     let n = match value {
                         Subblocks::Bytes(n) => n.min(length),
@@ -1298,7 +1346,7 @@ mod xisf {
                 }
             }
         }
-        assert_eq!(units, 112);
+        assert_eq!(units, 112 * digests.len());
         assert!(seventy_six > 0, "the 76-subblock case is in the set");
     }
 
@@ -1477,6 +1525,141 @@ mod xisf {
             );
             assert_eq!(without_compression(header(&bytes)), plain_header, "{what}");
             reread(&bytes, &images, &what);
+        }
+    }
+    /// The checksum set: 5 codings × 5 digests × 9 formats × 2 kinds of samples × 2 supplies,
+    /// 900 units, each a 5 × 3 image of three channels on a sequential sink. Every unit's
+    /// blocks carry `name:digest` over their stored bytes, compressed or raw, checked in
+    /// `subblock_unit` against a digest this test computes. Every supply of one plan writes the
+    /// same bytes, and so does every digest of one coding in every block.
+    #[cfg(feature = "checksum")]
+    #[test]
+    fn the_xisf_checksums() {
+        let mut units = 0;
+        for coding in CODINGS {
+            for format in FORMATS {
+                for kind in SAMPLES {
+                    let document = Document::from(spec(format, 5, 3, 3));
+                    let images = vec![samples(format, 45, kind, format.bytes().into())];
+                    let mut blocks: Option<Vec<u8>> = None;
+                    for (digest, name) in DIGESTS {
+                        let case = format!("{coding:?}, {format:?}, {kind:?}, {name}");
+                        let options = coded(coding).with_checksum(digest);
+                        let mut first: Option<Vec<u8>> = None;
+                        for supply in SUPPLIES {
+                            let what = format!("{case}, {supply:?} supply");
+                            let agree = supply == Supply::Whole;
+                            let (bytes, stated) =
+                                subblock_unit(&options, &document, &images, supply, agree, &what);
+                            match &first {
+                                None => first = Some(bytes.clone()),
+                                Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
+                            }
+                            let block = &stated[0];
+                            let start = block.position as usize;
+                            let stored = bytes[start..start + block.size as usize].to_vec();
+                            match &blocks {
+                                None => blocks = Some(stored),
+                                Some(b) => assert!(stored == *b, "{what}: the block moved"),
+                            }
+                            units += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(units, 900);
+    }
+
+    #[cfg(feature = "checksum")]
+    /// Whether `f` is a finding a digest owns: on the `checksum` setting, or the document
+    /// `Note` on the property it generates.
+    fn owned_by_checksum(f: &Finding) -> bool {
+        f.subject() == Subject::Setting("checksum")
+            || (f.subject() == Subject::Document
+                && f.effect() == Effect::Note
+                && f.detail().contains("XISF:ChecksumAlgorithms"))
+    }
+
+    #[cfg(feature = "checksum")]
+    /// The header with everything a digest owns removed: each `checksum` attribute, the property
+    /// it generates, and the values `blanked` blanks.
+    fn without_checksum(header: &str) -> String {
+        let mut out = blanked(header);
+        for (start, end) in [
+            (" checksum=\"", "\""),
+            ("<Property id=\"XISF:ChecksumAlgorithms\"", "</Property>"),
+        ] {
+            while let Some(at) = out.find(start) {
+                let to = at + start.len() + out[at + start.len()..].find(end).expect("an end");
+                out.replace_range(at..to + end.len(), "");
+            }
+        }
+        out
+    }
+
+    /// A swept option changes only what it owns: against the same document with no digest, and
+    /// against each other digest, a digest moves only the findings on its setting and its
+    /// generated property, and in the header only the `checksum` attributes, that property and
+    /// the sizes and positions that follow from the header's length; not one byte of any
+    /// block, whatever the coding.
+    #[cfg(feature = "checksum")]
+    #[test]
+    fn a_checksum_algorithm_changes_only_what_it_owns() {
+        let mut document = Document::from(spec(SampleFormat::U8, 5, 3, 1));
+        document.push(spec(SampleFormat::F64, 4, 2, 3));
+        let images = vec![
+            samples(SampleFormat::U8, 15, Samples::Ramp, 1),
+            samples(SampleFormat::F64, 24, Samples::Random, 2),
+        ];
+        let stored = |bytes: &[u8]| -> Vec<Vec<u8>> {
+            stated(header(bytes))
+                .iter()
+                .map(|b| bytes[b.position as usize..(b.position + b.size) as usize].to_vec())
+                .collect()
+        };
+        for coding in CODINGS {
+            let what = format!("{coding:?}");
+            let plain_plan = coded(coding).plan(&document);
+            let plain_findings: Vec<Finding> = plain_plan.report().findings().to_vec();
+            let (plain, plain_report) = write(plain_plan, Supply::Whole, &images);
+            let plain_header = without_checksum(header(&plain));
+            let mut previous: Option<(&str, Vec<u8>)> = None;
+            for (digest, name) in DIGESTS {
+                let what = format!("{what}, {name}");
+                let plan = coded(coding).with_checksum(digest).plan(&document);
+                let kept: Vec<Finding> = plan
+                    .report()
+                    .findings()
+                    .iter()
+                    .filter(|f| !owned_by_checksum(f))
+                    .cloned()
+                    .collect();
+                assert!(kept == plain_findings, "{what}: {}", plan.report());
+                assert!(
+                    plan.report().findings().iter().any(owned_by_checksum),
+                    "{what}: the digest's property is noted"
+                );
+                let (bytes, report) = write(plan, Supply::Whole, &images);
+                let kept: Vec<&Finding> = report
+                    .findings()
+                    .iter()
+                    .filter(|f| !owned_by_checksum(f))
+                    .collect();
+                assert!(
+                    kept.iter().copied().eq(plain_report.findings()),
+                    "{what}: finish moved a finding"
+                );
+                assert_eq!(without_checksum(header(&bytes)), plain_header, "{what}");
+                assert_eq!(stored(&bytes), stored(&plain), "{what}: a block moved");
+                reread(&bytes, &images, &what);
+                if let Some((before, other)) = &previous {
+                    let (a, b) = (header(other), header(&bytes));
+                    assert_ne!(a, b, "{what}: the header is that of {before}");
+                    assert_eq!(stored(other), stored(&bytes), "{what}: against {before}");
+                }
+                previous = Some((name, bytes));
+            }
         }
     }
 }

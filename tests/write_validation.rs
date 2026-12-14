@@ -652,6 +652,57 @@ mod xisf_target {
         );
     }
 
+    /// A digest in a build without the `checksum` feature: every opener, and both one-call
+    /// forms, return `Unsupported` with a recording sink untouched and no file created, and the
+    /// same document without the digest writes.
+    #[cfg(not(feature = "checksum"))]
+    #[test]
+    fn step_2b_every_opener_refuses_a_digest_and_the_same_document_writes() {
+        use astroframe::SampleSlice;
+        use common::sinks::Recording;
+        let options = xisf().with_checksum(Checksum::Sha256);
+        let samples = [0u16; 12];
+        let (sink, log) = Recording::new();
+        let error = options
+            .plan(&one_image())
+            .sequential(sink)
+            .expect_err("refused");
+        assert_eq!(kind(&error), "Unsupported", "{error}");
+        let (sink, log_seekable) = Recording::new();
+        let error = options
+            .plan(&one_image())
+            .seekable(sink)
+            .expect_err("refused");
+        assert_eq!(kind(&error), "Unsupported", "{error}");
+        let (sink, log_write) = Recording::new();
+        let error = options
+            .write(sink, &one_image(), SampleSlice::U16(&samples))
+            .expect_err("refused");
+        assert_eq!(kind(&error), "Unsupported", "{error}");
+        for log in [log, log_seekable, log_write] {
+            assert!(log.borrow().calls.is_empty(), "the sink was called");
+        }
+        let path = std::env::temp_dir().join(format!(
+            "astroframe-step-2b-digest-{}.xisf",
+            std::process::id()
+        ));
+        let error = options
+            .plan(&one_image())
+            .create(&path)
+            .expect_err("refused");
+        assert_eq!(kind(&error), "Unsupported", "{error}");
+        let error = options
+            .write_file(&path, &one_image(), SampleSlice::U16(&samples))
+            .expect_err("refused");
+        assert_eq!(kind(&error), "Unsupported", "{error}");
+        assert!(!path.exists(), "a file was created");
+        let plain = xisf();
+        let (sink, _) = plain
+            .write(Vec::new(), &one_image(), SampleSlice::U16(&samples))
+            .expect("the same document writes without the digest");
+        assert!(sink.starts_with(b"XISF0100"));
+    }
+
     /// Step 2c, levels: zlib 1 to 9, zstd 1 to 19, no level for LZ4.
     #[test]
     fn step_2c_a_level_outside_the_codecs_range() {

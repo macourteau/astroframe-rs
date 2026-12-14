@@ -18,6 +18,9 @@
 //!   supplied whole is gathered from the caller's samples a subblock at a time, with no
 //!   image-sized buffer.
 //! - The peak is what `residency` states for the sequential sink.
+//! - A digest is computed as each subblock is stored: a block asked to be checksummed and not
+//!   compressed is held once, whole, and hashed where it lies, and a compressed one allocates
+//!   what it does without a digest.
 //!
 //! One test, since the counter is the process's and the harness runs tests on parallel threads.
 
@@ -85,6 +88,8 @@ fn the_writer_holds_what_a_compressed_block_needs() {
     runs_and_conversions_are_accumulated_then_released(&noise);
     an_unsplit_input_goes_before_its_stored_form_is_copied();
     a_split_block_holds_one_subblock_and_one_output_buffer(&noise);
+    #[cfg(feature = "checksum")]
+    a_digest_is_computed_as_the_block_is_stored(&noise);
 }
 
 /// Whole, shuffled, no converter: the writer allocates the shuffled block and one output
@@ -265,6 +270,67 @@ fn a_split_block_holds_one_subblock_and_one_output_buffer(noise: &[u16]) {
         assert!(
             peak <= stated + SLACK,
             "{what}: a peak of {peak} bytes, above the {stated} the sequential residency states"
+        );
+    }
+}
+
+/// A digest over the stored block is computed as each subblock is placed, so the block is
+/// hashed once and never held for the purpose. Plain, the block is held once, whole, for the
+/// header that states its digest: what is allocated is the block, not a second copy of it, in
+/// whole images and in runs, and the peak is within the sequential residency. Compressed, split
+/// or not, a digest moves neither the bytes allocated nor the peak by anything
+/// sample-sized.
+#[cfg(feature = "checksum")]
+fn a_digest_is_computed_as_the_block_is_stored(noise: &[u16]) {
+    let digested = |options: WriteOptions| options.with_checksum(astroframe::Checksum::Sha3_512);
+    let plain = digested(WriteOptions::new(Format::Xisf));
+    for runs in [false, true] {
+        let what = format!("plain, runs {runs}");
+        let plan = plain.plan(&document());
+        let supply = if runs { Supply::Runs } else { Supply::Whole };
+        let stated = plan.residency(SinkKind::Sequential, supply).bytes();
+        let mut writer = plan.sequential(std::io::sink()).expect("opens");
+        alloc::reset();
+        if runs {
+            for (k, run) in noise.chunks(100_003).enumerate() {
+                writer
+                    .write_at(k * 100_003, SampleSlice::U16(run))
+                    .expect("writes");
+            }
+        } else {
+            writer.write_image(SampleSlice::U16(noise)).expect("writes");
+        }
+        let (total, peak) = (alloc::total() as u64, alloc::peak() as u64);
+        writer.finish().expect("finishes");
+        assert!(
+            total <= S + SLACK,
+            "{what}: {total} bytes allocated, above the one {S}-byte block a held unit stores"
+        );
+        assert!(
+            peak <= stated + SLACK,
+            "{what}: a peak of {peak} bytes, above the {stated} the sequential residency states"
+        );
+    }
+    // Everything else a digest adds is its state, a few hundred bytes.
+    let split = Compression::new(Codec::Lz4).with_subblocks(Subblocks::Bytes(64 << 10));
+    let whole = Compression::new(Codec::Lz4).with_shuffle(true);
+    for (what, compression) in [("lz4, split", split), ("lz4, shuffled", whole)] {
+        let measure = |options: &WriteOptions| {
+            let mut writer = options
+                .plan(&document())
+                .sequential(std::io::sink())
+                .expect("opens");
+            alloc::reset();
+            writer.write_image(SampleSlice::U16(noise)).expect("writes");
+            let figures = (alloc::total() as u64, alloc::peak() as u64);
+            writer.finish().expect("finishes");
+            figures
+        };
+        let without = measure(&options(compression));
+        let with = measure(&digested(options(compression)));
+        assert!(
+            with.0 <= without.0 + SLACK / 8 && with.1 <= without.1 + SLACK / 8,
+            "{what}: a digest moved the allocation from {without:?} to {with:?}"
         );
     }
 }

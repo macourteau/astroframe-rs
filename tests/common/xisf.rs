@@ -14,6 +14,11 @@
 
 #![allow(dead_code)] // each integration test binary uses a different subset
 
+// The digest check calls the hash crates directly and needs no reader, so it lives beside
+// the fixtures without a reader; a suite that does not use it has this import unused.
+#[allow(unused_imports)]
+pub use super::digest::checksum_attr;
+
 /// The 8-byte signature, the little-endian header length, and the four reserved bytes.
 pub const PREAMBLE: usize = 16;
 
@@ -483,21 +488,6 @@ pub fn hex(input: &[u8]) -> String {
         let _ = write!(s, "{b:02x}");
         s
     })
-}
-
-/// A `checksum` attribute value over the **stored** bytes — compressed ones when the block is
-/// compressed (§10.6.2).
-pub fn checksum_attr(algorithm: &str, stored: &[u8]) -> String {
-    use sha1::Digest as _;
-    let digest = match algorithm {
-        "sha-1" | "sha1" => sha1::Sha1::digest(stored).to_vec(),
-        "sha-256" | "sha256" => sha2::Sha256::digest(stored).to_vec(),
-        "sha-512" | "sha512" => sha2::Sha512::digest(stored).to_vec(),
-        "sha3-256" => sha3::Sha3_256::digest(stored).to_vec(),
-        "sha3-512" => sha3::Sha3_512::digest(stored).to_vec(),
-        other => panic!("unknown checksum algorithm {other}"),
-    };
-    format!(r#"checksum="{algorithm}:{}""#, hex(&digest))
 }
 
 // ------------------------------------------------------------------ decoding a fixture
