@@ -294,7 +294,7 @@ mod tests {
         use std::io::Read;
         let input: Vec<u8> = (0..4096u32).flat_map(|i| (i % 7).to_le_bytes()).collect();
         let mut encoder = Encoder::new(Some(1)).expect("a context");
-        let bound = input.len() + (input.len() >> 8) + ((128 << 10) - input.len() >> 11);
+        let bound = zstd::zstd_safe::compress_bound(input.len());
         for level in 1..=19 {
             let mut out = vec![0; bound];
             let n = encoder
