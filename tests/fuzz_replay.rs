@@ -1367,8 +1367,9 @@ fn write_seeds() -> Vec<(&'static str, String, Vec<u8>)> {
         let seed = seed.bytes(&[format, w, h, c, 0, 0]).bytes(&[0; 11]).byte(1);
         keyword(seed, 0, "OBJECT", "M31", Some("a comment")).byte(0)
     };
-    let structured = |target: u8, options: Seed, fail: Option<u16>| {
-        let seed = options.byte(0).byte(2);
+    // `limits`: the small-limits bit and, when it is set, the draw of each cap.
+    let structured = |target: u8, options: Seed, limits: &[u8], fail: Option<u16>| {
+        let seed = options.bytes(limits).byte(2);
         let seed = image(
             image(Seed(vec![target]).bytes(&seed.0), 1, 3, 2, 0),
             7,
@@ -1387,22 +1388,34 @@ fn write_seeds() -> Vec<(&'static str, String, Vec<u8>)> {
     seeds.push((
         "write_structured",
         "fits-two-images".into(),
-        structured(0, defaults(), None),
+        structured(0, defaults(), &[0], None),
     ));
     seeds.push((
         "write_structured",
         "xisf-two-images".into(),
-        structured(1, defaults(), None),
+        structured(1, defaults(), &[0], None),
     ));
     seeds.push((
         "write_structured",
         "fits-failing-sink".into(),
-        structured(0, defaults(), Some(3000)),
+        structured(0, defaults(), &[0], Some(3000)),
     ));
     seeds.push((
         "write_structured",
         "xisf-failing-sink".into(),
-        structured(1, defaults(), Some(500)),
+        structured(1, defaults(), &[0], Some(500)),
+    ));
+    // A header cap of 100 bytes, which the header passes, under `Lenient`, which writes the
+    // float image with no bounds: the plan reports the cap, `ReaderLimits`, and the reread under
+    // the plan's limits is skipped. Without the finding the oracle rereads under that cap and
+    // the reader refuses the file.
+    let mut header_cap = vec![1, 1];
+    header_cap.extend_from_slice(&100u16.to_le_bytes());
+    header_cap.extend_from_slice(&[0; 19]);
+    seeds.push((
+        "write_structured",
+        "xisf-header-past-a-small-cap".into(),
+        structured(1, option(0, 1), &header_cap, None),
     ));
     // A pair whose BZERO is negative zero: unscaled by `==`, and a reread that reports a
     // positive zero has lost the sign the caller stated. The fuzzer's first finding.
@@ -1421,7 +1434,7 @@ fn write_seeds() -> Vec<(&'static str, String, Vec<u8>)> {
     seeds.push((
         "write_structured",
         "xisf-lenient-big-endian".into(),
-        structured(1, option(0, 1).bytes(&[]), None),
+        structured(1, option(0, 1).bytes(&[]), &[0], None),
     ));
     seeds
 }
@@ -1441,6 +1454,7 @@ struct Tally {
     with_blocks: usize,
     non_char: usize,
     zstd_draw: usize,
+    past_limits: usize,
     lenient: std::collections::BTreeSet<String>,
     written: usize,
 }
@@ -1466,7 +1480,20 @@ fn write_lane(target: &str, name: &str, data: &[u8], tally: &mut Tally) {
     let written = |report: &WriteReport| -> bool { !report.is_refused() };
     match target {
         "transcode" => tally.written += write::transcode(data),
-        "write_structured" => tally.written += usize::from(written(&write::write_structured(data))),
+        "write_structured" => {
+            let report = write::write_structured(data);
+            if name.ends_with("xisf-header-past-a-small-cap") {
+                assert!(
+                    report
+                        .findings()
+                        .iter()
+                        .any(|f| f.cause() == Some(astroframe::Cause::ReaderLimits)),
+                    "{name}: no ReaderLimits finding\n{report}"
+                );
+                tally.past_limits += 1;
+            }
+            tally.written += usize::from(written(&report));
+        }
         "write_fits_cards" => tally.written += usize::from(written(&write::write_fits_cards(data))),
         "write_xisf_text" => tally.written += usize::from(written(&write::write_xisf_text(data))),
         "write_xisf_block" => tally.written += usize::from(written(&write::write_xisf_block(data))),
@@ -1631,6 +1658,7 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
             "the fixtures of text outside Char were not both graded"
         );
         assert_eq!(tally.zstd_draw, 1, "the zstd-draw copy seed was not graded");
+        assert!(tally.past_limits > 0, "the small-cap seed was not graded");
     }
 }
 
