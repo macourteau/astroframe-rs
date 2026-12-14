@@ -1589,7 +1589,7 @@ counted. A run holds less by whatever its data shrank.
 | `Normal` storage fed `RowInterleaved` | one row of every channel | unchanged |
 | A sample converter applies to any image | `K`, once per writer. `S` is that of the converted image. A converted image under a transform that spans its block is accumulated under either supply, so `Supply::Whole` costs what `Supply::Runs` costs | as the `Runs` column |
 
-**The rows for an unsplit block are derived, not measured.** Every encoder is called slice to slice.
+**The rows for an unsplit block follow from how the encoders are called.** Every encoder is called slice to slice.
 A block compressed in one call therefore exists whole beside an output buffer sized for the worst
 case, whatever the data shrinks to. The first shuffled row is the commonest XISF configuration.
 Under it, a 49 MB frame makes the writer hold about twice that. *An unsplit shuffled block's
@@ -1602,8 +1602,8 @@ peak of one bare encoder call into a supplied output buffer, under the counting 
 input and that buffer excluded. The call runs on a subblock no smaller than the level's window, so
 that the entry is the encoder's ceiling. *Peak write memory meets the stated target* asserts the
 table against that call for each admitted level, so an extra buffer in the writer cannot hide
-inside `E`. No release is tagged with an entry that criterion has not graded. Until it has, the
-values `residency` uses are provisional. A release that changes a `bytes` figure breaks nothing,
+inside `E`. No release is tagged with an entry that criterion has not graded; § Local corpus
+validation records the graded table. A release that changes a `bytes` figure breaks nothing,
 because the figure is no part of § Operations → Versioning of written output.
 
 **A held block is a list of segments, never one growing buffer.** Its final size is unknown when its
@@ -3136,7 +3136,7 @@ own failure mode. Each draws every option, conformance included, and each built-
 | No file causes `InvalidRequest` | In `transcode` and `copy_lenient` the document comes from the header constructors alone, so that class from an opener is a failure of the target |
 | `Io` comes from the sink or the allocator | A target whose sink did not fail and whose allocations were granted fails on any `Io`, which is how a fuzzer finds a failed internal check |
 | FITS header bytes are asserted on the bytes | Every header is a whole number of 2880-byte blocks, every record passes the Appendix A classifier of § Independent validation, and under `Strict` every byte is 0x20 to 0x7E. A reread cannot see a stray byte in a comment the reader replaces |
-| Allocation is bounded for each half separately | The read half keeps `ALLOC_MULTIPLE × input_length + header_cap`, plus the property-block allowance the property-blocks design gives its own target, since `transcode` and `copy_lenient` fetch every block. The counter is reset. The write half is bounded by `WRITE_MULTIPLE × predicted_output + header_cap`, where the predicted output is the sample bytes at the written format plus the metadata as the plan's document places it. Input length is the wrong base: output is legitimately a product of image count and document keyword count, and a bound on input length would fail correct code or be loosened until it asserted nothing. `WRITE_MULTIPLE` is derived by measurement when the targets exist. It is recorded here with the buffers that make it up, and changed only under the three one-way conditions the library design attaches to `ALLOC_MULTIPLE` |
+| Allocation is bounded for each half separately | The read half keeps `ALLOC_MULTIPLE × input_length + header_cap`, plus the property-block allowance the property-blocks design gives its own target, since `transcode` and `copy_lenient` fetch every block. The counter is reset. The write half is bounded by `WRITE_MULTIPLE × predicted_output + header_cap`, where the predicted output is the sample bytes at the written format plus the metadata as the plan's document places it. Input length is the wrong base: output is legitimately a product of image count and document keyword count, and a bound on input length would fail correct code or be loosened until it asserted nothing. `WRITE_MULTIPLE` is 16, derived by measurement over the seven targets; § Local corpus validation records the measurement and the library design's § Fuzzing the buffers that make it up. It is changed only under the three one-way conditions the library design attaches to `ALLOC_MULTIPLE` |
 | The structured input is decoded by hand, in one file used twice | The stable replay lane (`tests/fuzz_replay.rs`) decodes the corpus the nightly targets do, under the same oracle, in the main crate's test build. An `arbitrary`-derived input would put that crate in the dev-dependencies and make a hand-written seed unreadable. So a small cursor (take a byte, take a length-prefixed string, stop quietly at the end of input) lives in one file with no dependency beyond the crate and `std`. The fuzz crate compiles that file and the replay test includes it by path. The same file holds the allocation bound and the fuzz `Limits` |
 | Plumbing, each a place a target is silently not run if forgotten | `fuzz/Cargo.toml` has a `[[bin]]` table for each of the seven and names `read` and `write` in its features, the `heavy.yml` matrix lists them, and `tests/fuzz_replay.rs` dispatches each corpus directory to its own oracle and fails on one it does not recognise. Seeds are synthetic. With the reader's six targets and the property-blocks design's `xisf_property_blocks`, the crate has fourteen |
 | What the fuzzer does not reach | The `Subblocks::Auto` split of an unshuffled block, which needs more than 4 MiB of input: a stated `Bytes(n)` reaches the splitter, and *Every stored form decodes to the input* carries the default boundary. The libzstd encoder, since the fuzz crate builds the default feature set. Large geometry, which the fuzz `Limits` keep to a quarter of a megapixel and which belongs to the memory criteria and the corpus |
@@ -4373,7 +4373,7 @@ cover `UInt64`, `Normal` storage, big-endian or embedded pixel blocks, `RowInter
 or property blocks that are compressed, embedded or big-endian. Fixtures carry those alone.
 
 **Recorded here when run**, before the tag: the outcome counts; `E` per codec and level; the
-measurement behind `WRITE_MULTIPLE`, whose value and buffers § Hardening → Fuzzing records; the
+measurement behind `WRITE_MULTIPLE`, whose value § Hardening → Fuzzing states; the
 measured residency of an unsplit shuffled block; the header sizes of the two shapes of § Hardening →
 What a hostile source can make the writer hold; encode throughput; the powerset's time; the five
 maintainer-local checks.
