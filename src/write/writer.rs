@@ -28,7 +28,7 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::header::{Format, PixelStorage};
-use crate::metadata::ByteOrder;
+use crate::metadata::{BlockBytes, ByteOrder};
 use crate::samples::{SampleFormat, SampleSlice, Samples};
 use crate::spec::{Document, FeedOrder};
 
@@ -113,12 +113,16 @@ impl WritePlan {
     /// data-less primary.
     ///
     /// For an XISF target with uncompressed blocks the opener writes the signature and the
-    /// whole header, every block's position resolved, and each image's pixel block then
-    /// streams. Under [`WriteOptions::compression`] or [`WriteOptions::checksum`] the unit is
+    /// whole header, every block's position resolved, then the attached property blocks, and
+    /// each image's pixel block then streams. The opener stores every property block, one at a
+    /// time and in file order, whatever else the unit holds: their bytes are in the description,
+    /// and nothing about them waits for the samples. Under [`WriteOptions::compression`] or [`WriteOptions::checksum`] the unit is
     /// held, each block stored whole before the header can state its size and digest: nothing is
     /// written until [`finish`](Writer::finish), which writes the header and then the stored
     /// blocks, as [`residency`](Self::residency) states for a sequential sink. A seekable sink
-    /// streams those blocks instead ([`seekable`](Self::seekable)). Under
+    /// streams those blocks instead ([`seekable`](Self::seekable)). A held unit keeps an
+    /// attached property block under a codec as the opener stored it, and one under none as the
+    /// description's own bytes, never a copy. Under
     /// [`BlockLocation::EmbeddedBase64`] or [`BlockLocation::EmbeddedBase16`] the header carries
     /// every block as text, so the unit is held on either sink: each block is stored whole, and
     /// [`finish`](Writer::finish) writes the unit, header and text, in one write.
@@ -127,11 +131,9 @@ impl WritePlan {
     ///
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, as [`require_lossless`](Self::require_lossless) gives it, before the sink is
-    /// touched: no byte written and no other call made. Then [`Error::Unsupported`] for an XISF
-    /// target this version does not write, also before the sink is touched: one that holds a
-    /// block-valued property. Then [`Error::Io`]
-    /// when an allocation is refused, the bytes written at opening fail, or an internal check
-    /// fails; the sink then holds an unspecified prefix.
+    /// touched: no byte written and no other call made. Then [`Error::Io`] when an allocation
+    /// is refused, the bytes written at opening fail, or an internal check fails; the sink then
+    /// holds an unspecified prefix.
     pub fn sequential<W: Write>(self, sink: W) -> Result<Writer<W>> {
         self.admit()?;
         Writer::open(self, sink, None, 0)
@@ -153,8 +155,9 @@ impl WritePlan {
     /// Under [`WriteOptions::compression`] or [`WriteOptions::checksum`] an XISF header states
     /// what the stored bytes decide, so it is written last. The opener writes the header's
     /// reservation, zero bytes as long as the longest header the plan allows, every stored size
-    /// taken at the uncompressed one; each image's block streams after it, placed where the
-    /// block before it ends, and is not held; and [`finish`](Writer::finish) renders the
+    /// taken at the uncompressed one, then stores the attached property blocks after it; each
+    /// image's block streams after them, placed where the block before it ends, and is not
+    /// held; and [`finish`](Writer::finish) renders the
     /// header, seeks back to where the sink stood when the writer was built, writes the
     /// signature and the header into the reservation, and seeks to the end of the unit. The
     /// bytes between the header and the first block are zero. The unit's first sixteen bytes
@@ -165,9 +168,7 @@ impl WritePlan {
     ///
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, before the sink is touched: no byte written and no seek made. Then
-    /// [`Error::Unsupported`] for an XISF target this version does not write, as
-    /// [`sequential`](Self::sequential) gives it. Then [`Error::Io`] when
-    /// `stream_position` fails; [`Error::InvalidRequest`] when the sink stands where the
+    /// [`Error::Io`] when `stream_position` fails; [`Error::InvalidRequest`] when the sink stands where the
     /// unit's length does not fit in a `u64` after it; and [`Error::Io`] when an allocation is
     /// refused, the bytes written at opening fail, or an internal check fails.
     pub fn seekable<W: Write + Seek>(self, mut sink: W) -> Result<Writer<W>> {
@@ -186,8 +187,7 @@ impl WritePlan {
     ///
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, before anything is opened: a refused plan leaves no file at `path` and does not
-    /// truncate one there. Then [`Error::Unsupported`] for an XISF target this version does not
-    /// write, as [`seekable`](Self::seekable) gives it, also before anything is opened. Then [`Error::Io`] when the file cannot be created, and the errors of
+    /// truncate one there. Then [`Error::Io`] when the file cannot be created, and the errors of
     /// [`seekable`](Self::seekable).
     pub fn create(self, path: impl AsRef<Path>) -> Result<Writer<File>> {
         self.admit()?;
@@ -195,20 +195,10 @@ impl WritePlan {
         self.seekable(file)
     }
 
-    /// What every opener checks before it touches a sink: the plan is not refused, and its
-    /// target is one this version writes.
+    /// What every opener checks before it touches a sink: the plan is not refused.
     fn admit(&self) -> Result<()> {
-        if let Some(error) = self.report.refusal() {
-            return Err(error);
-        }
-        match &self.xisf {
-            Some(header) => match unwritten(header) {
-                None => Ok(()),
-                Some(what) => Err(Error::Unsupported(format!(
-                    "cannot write XISF {what}: this version of astroframe writes no block-valued \
-                     property"
-                ))),
-            },
+        match self.report.refusal() {
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -284,6 +274,22 @@ pub struct Writer<W: Write, O: SampleObserver = NoObserver> {
     /// until `finish`: with their segments when the unit is held, and what they decided alone
     /// when they streamed into the sink.
     unit: Vec<HeldBlock>,
+    /// Every property block of an XISF unit as the opener stored it, in file order, until
+    /// `finish`.
+    properties: Vec<StoredProperty>,
+}
+
+/// A property block of an XISF unit: the description's bytes, shared and never copied, the
+/// compression the plan resolved for it, where it lies when it is attached, and what its bytes
+/// decided once the opener stored it. A block under no codec is stored as it is, and is written
+/// and encoded from the description's bytes.
+struct StoredProperty {
+    bytes: BlockBytes,
+    coding: Option<Compression>,
+    /// Where an attached block lies, from `start`.
+    place: Option<Hdu>,
+    /// Its stored subblocks under a codec, kept while the header or a held unit needs them.
+    block: HeldBlock,
 }
 
 /// A pixel block of a held unit as stored: one segment per subblock, each an allocation of its
@@ -355,7 +361,8 @@ struct Out<W> {
 
 /// One HDU as the writer places it. An XISF unit is laid out the same way: its header, with
 /// the zero bytes before the first block, as a data-less HDU, then each image's pixel block as
-/// an HDU with no header.
+/// an HDU with no header. An attached property block is placed as one too, beside them.
+#[derive(Clone, Copy)]
 struct Hdu {
     /// Where its header begins, from `start`.
     begin: u64,
@@ -406,10 +413,15 @@ impl<W: Write> Writer<W> {
         };
         let laid_out = match &plan.xisf {
             Some(header) => xisf_layout(header, &plan.settings),
-            None => layout(&plan).ok_or(Observed::UnitSize),
+            None => layout(&plan)
+                .map(|hdus| Laid {
+                    hdus,
+                    properties: Vec::new(),
+                })
+                .ok_or(Observed::UnitSize),
         };
-        let hdus = match laid_out {
-            Ok(hdus) => hdus,
+        let Laid { hdus, properties } = match laid_out {
+            Ok(laid) => laid,
             Err(observed) => {
                 let failure = Failure::new(&plan, kind, None, false, observed);
                 return Err(failure.into_error());
@@ -439,6 +451,10 @@ impl<W: Write> Writer<W> {
             true => Vec::new(),
             false => plain_buffer(RUN_BUFFER, "the run buffer")?,
         };
+        let properties = match &plan.xisf {
+            Some(header) => property_blocks(header, properties),
+            None => Vec::new(),
+        };
         Ok(Writer {
             out: Out {
                 sink,
@@ -464,6 +480,7 @@ impl<W: Write> Writer<W> {
             coding: Coding::default(),
             scratch: None,
             unit: Vec::new(),
+            properties,
         })
     }
 
@@ -491,6 +508,7 @@ impl<W: Write> Writer<W> {
             coding,
             scratch,
             unit,
+            properties,
         } = self;
         Writer {
             out,
@@ -507,6 +525,7 @@ impl<W: Write> Writer<W> {
             coding,
             scratch,
             unit,
+            properties,
         }
     }
 }
@@ -806,9 +825,9 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     /// last; or a data-less primary, and the first image's header unless its data unit is held.
     fn at_open(&mut self) -> Result<()> {
         if self.holds_unit() {
-            // Every header and block waits for `finish`.
+            // Every header and block waits for `finish`, the property blocks stored.
             self.headers = self.hdus.len();
-            return Ok(());
+            return self.store_properties();
         }
         if self.reserves() {
             // The header written at `finish` states the time, which is read once, here.
@@ -820,8 +839,21 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             let length = self.hdus.first().map_or(0, |unit| unit.end);
             let zeros = zeroed(length, "the XISF header reservation")?;
             self.out.write(&zeros).map_err(|f| self.fault(f))?;
+            drop(zeros);
             self.headers = self.hdus.len();
-            return self.check_end(0);
+            self.check_end(0)?;
+            // The attached property blocks stream after the reservation, and the first pixel
+            // block begins where the last of them ends.
+            self.store_properties()?;
+            let end = self.properties.iter().filter_map(|p| p.place).next_back();
+            if let (Some(end), Some(first)) = (end, self.hdus.get_mut(1)) {
+                first.begin = end.end;
+            }
+            return Ok(());
+        }
+        if self.plan.xisf.is_some() {
+            // Under no codec and no digest, every property block is stored as it is.
+            self.store_properties()?;
         }
         if let Some(header) = &self.plan.xisf {
             let (length, fill) = self
@@ -829,19 +861,166 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                 .first()
                 .map_or((0, 0), |unit| (unit.header, unit.fill));
             let mut bytes = plain_buffer(length, "the XISF header")?;
-            xisf_header(header, &self.hdus, &[], &mut bytes).map_err(|o| self.failed(o))?;
+            xisf_header(header, &self.hdus, &self.properties, &[], &mut bytes)
+                .map_err(|o| self.failed(o))?;
             self.out.write(&bytes).map_err(|f| self.fault(f))?;
             self.out.zeros(fill).map_err(|f| self.fault(f))?;
             self.out.flush().map_err(|f| self.fault(f))?;
             // One header states every block, so no image's samples wait for one.
             self.headers = self.hdus.len();
-            return self.check_end(0);
+            self.check_end(0)?;
+            return self.write_properties();
         }
         if self.plan.fits.first().is_some_and(|h| h.image.is_none()) {
             self.write_header()?;
         }
         if !self.plan.fits.is_empty() && !self.holds_data_unit(self.headers) {
             self.write_header()?;
+        }
+        Ok(())
+    }
+
+    /// Every property block of an XISF unit, stored by the opener one at a time in file order:
+    /// through its encoder a subblock at a time, from the description's bytes, which are never
+    /// copied, into one output buffer released before the next block; or, under no codec, as
+    /// it is; and digested when an algorithm is chosen. An attached block streams to the sink
+    /// in a unit whose header goes into its reservation, placed where the one before it ends
+    /// and followed by the zero bytes to the next aligned position. Any other stored form is
+    /// kept: the inline and embedded ones for the header, and the attached ones of a held unit
+    /// to `finish`.
+    fn store_properties(&mut self) -> Result<()> {
+        let streams = !self.out.holds;
+        let alignment = u64::from(self.plan.settings.block_alignment.max(1));
+        for k in 0..self.properties.len() {
+            let attached = self.properties[k].place.is_some();
+            let to_sink = streams && attached && self.reserves();
+            let bytes = self.properties[k].bytes.clone();
+            let bytes = bytes.as_slice();
+            let len = bytes.len() as u64;
+            let begin = self.out.written;
+            let mut block = HeldBlock::default();
+            match self.properties[k].coding {
+                None => {
+                    let mut hasher = self.plan.settings.checksum.and_then(Hasher::new);
+                    if let Some(hasher) = &mut hasher {
+                        hasher.update(bytes);
+                    }
+                    if to_sink {
+                        self.out.write(bytes).map_err(|f| self.fault(f))?;
+                    }
+                    block.size = len;
+                    block.subblocks = vec![(len, len)];
+                    block.digest = hasher.map(Hasher::finish);
+                }
+                Some(compression) => {
+                    let Some(header) = self.plan.xisf.as_ref() else {
+                        return Ok(());
+                    };
+                    let cut = Cut {
+                        header,
+                        compression: Some(compression),
+                        digest: self.plan.settings.checksum,
+                        block: Block::Property(k),
+                    };
+                    let n = cut.subblock(0);
+                    let mut output = encoder_output(Some(compression), n, Block::Property(k))?;
+                    let mut start = 0;
+                    loop {
+                        let length = cut.subblock(start);
+                        if length == 0 {
+                            break;
+                        }
+                        let end = start + length;
+                        let piece = bytes.get(start as usize..end as usize).unwrap_or_default();
+                        let stored = cut.store(
+                            &mut block,
+                            Piece::Borrowed(piece),
+                            length,
+                            &mut output,
+                            &mut self.out,
+                            !to_sink,
+                        );
+                        stored.map_err(|f| {
+                            fault(&self.plan, &self.out, self.supply, self.observed, f)
+                        })?;
+                        start = end;
+                    }
+                    block.digest = cut
+                        .digest
+                        .and_then(|algorithm| {
+                            block.hasher.take().or_else(|| Hasher::new(algorithm))
+                        })
+                        .map(Hasher::finish);
+                    block.coded = block.shrank;
+                }
+            }
+            if to_sink {
+                let ends = begin.checked_add(block.size);
+                // A pixel block always follows, at the next aligned position.
+                let end = ends.and_then(|ends| ends.checked_next_multiple_of(alignment));
+                let (Some(ends), Some(end)) = (ends, end) else {
+                    return Err(self.failed(Observed::Position {
+                        base: begin,
+                        offset: block.size,
+                    }));
+                };
+                self.out.zeros(end - ends).map_err(|f| self.fault(f))?;
+                self.out.flush().map_err(|f| self.fault(f))?;
+                self.properties[k].place = Some(Hdu {
+                    begin,
+                    header: 0,
+                    samples: block.size,
+                    fill: end - ends,
+                    end,
+                });
+                self.check_property_end(k)?;
+            }
+            self.properties[k].block = block;
+        }
+        Ok(())
+    }
+
+    /// The attached property blocks, each after the one before it, at the places the layout
+    /// gave them: from the description's bytes, or from the stored form a held unit kept,
+    /// each segment released once the sink has it.
+    fn write_properties(&mut self) -> Result<()> {
+        for k in 0..self.properties.len() {
+            let Some(place) = self.properties[k].place else {
+                continue;
+            };
+            match self.properties[k].coding {
+                None => {
+                    let bytes = self.properties[k].bytes.clone();
+                    self.out
+                        .write(bytes.as_slice())
+                        .map_err(|f| self.fault(f))?;
+                }
+                Some(_) => {
+                    for segment in std::mem::take(&mut self.properties[k].block.segments) {
+                        self.out.write(&segment).map_err(|f| self.fault(f))?;
+                    }
+                }
+            }
+            self.out.zeros(place.fill).map_err(|f| self.fault(f))?;
+            self.out.flush().map_err(|f| self.fault(f))?;
+            self.check_property_end(k)?;
+        }
+        Ok(())
+    }
+
+    /// Attached property block `k` ends where the layout placed its end.
+    fn check_property_end(&self, k: usize) -> Result<()> {
+        let planned = self
+            .properties
+            .get(k)
+            .and_then(|p| p.place)
+            .map_or(0, |p| p.end);
+        if self.out.written != planned {
+            return Err(self.failed(Observed::BlockEnd {
+                block: Block::Property(k),
+                at: self.out.written,
+                planned,
+            }));
         }
         Ok(())
     }
@@ -1032,7 +1211,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                 self.coding.input = subblock_input(n, image)?;
             }
             if self.coding.output.is_empty() {
-                self.coding.output = encoder_output(cut.compression, n, image)?;
+                self.coding.output = encoder_output(cut.compression, n, Block::Image(image))?;
             }
         }
         if rows && self.coding.row.is_empty() {
@@ -1306,14 +1485,16 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                     }
                 };
                 if coding.output.is_empty() {
-                    coding.output = encoder_output(cut.compression, n, image)?;
+                    coding.output = encoder_output(cut.compression, n, Block::Image(image))?;
                 }
+                let keep = self.out.holds;
                 let stored = cut.store(
                     &mut coding.block,
                     piece,
                     length,
                     &mut coding.output,
                     &mut self.out,
+                    keep,
                 );
                 stored.map_err(|f| fault(&self.plan, &self.out, self.supply, self.observed, f))?;
                 start = end;
@@ -1396,7 +1577,18 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             return Ok(());
         };
         let alignment = self.plan.settings.block_alignment;
-        let hdus = unit_layout(&mut header, &self.unit, alignment).map_err(|o| self.failed(o))?;
+        let laid = unit_layout(
+            &mut header,
+            &self.properties,
+            &self.unit,
+            !embedded,
+            alignment,
+        );
+        let Laid { hdus, properties } = laid.map_err(|o| self.failed(o))?;
+        let places = self.properties.iter_mut().filter(|p| p.place.is_some());
+        for (property, place) in places.zip(properties) {
+            property.place = Some(place);
+        }
         let (length, fill) = hdus.first().map_or((0, 0), |unit| (unit.header, unit.fill));
         // An embedded unit's header holds the text of every block, which the description
         // sizes: it is reserved fallibly, as the other buffers of that kind are.
@@ -1404,9 +1596,14 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             true => reserve(length, "the embedded XISF unit")?.0,
             false => plain_buffer(length, "the XISF header")?,
         };
-        xisf_header(&header, &hdus, &self.unit, &mut bytes).map_err(|o| self.failed(o))?;
+        xisf_header(&header, &hdus, &self.properties, &self.unit, &mut bytes)
+            .map_err(|o| self.failed(o))?;
+        // The header carries the inline and embedded blocks now.
+        for property in self.properties.iter_mut().filter(|p| p.place.is_none()) {
+            property.block.segments = Vec::new();
+        }
         if embedded {
-            // The header carries the stored blocks now, and nothing follows it.
+            // Nothing follows the header.
             for block in &mut self.unit {
                 block.segments = Vec::new();
             }
@@ -1416,6 +1613,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         drop(bytes);
         self.out.zeros(fill).map_err(|f| self.fault(f))?;
         self.check_end(0)?;
+        self.write_properties()?;
         for i in 0..self.unit.len() {
             for segment in std::mem::take(&mut self.unit[i].segments) {
                 self.out.write(&segment).map_err(|f| self.fault(f))?;
@@ -1439,8 +1637,18 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         };
         let length = self.hdus.first().map_or(0, |unit| unit.header);
         let mut bytes = plain_buffer(length, "the XISF header")?;
-        reserved_header(&mut header, &self.hdus, &self.unit, &mut bytes)
-            .map_err(|o| self.failed(o))?;
+        reserved_header(
+            &mut header,
+            &self.hdus,
+            &self.properties,
+            &self.unit,
+            &mut bytes,
+        )
+        .map_err(|o| self.failed(o))?;
+        // The header carries the inline property blocks now.
+        for property in &mut self.properties {
+            property.block.segments = Vec::new();
+        }
         self.out
             .patch(0, &bytes, seek, "the XISF header")
             .map_err(|f| self.fault(f))
@@ -1843,7 +2051,8 @@ impl Coding {
             true => Piece::Last(std::mem::take(&mut self.input)),
             false => Piece::Borrowed(&self.input),
         };
-        cut.store(&mut self.block, piece, length, &mut self.output, out)?;
+        let keep = out.holds;
+        cut.store(&mut self.block, piece, length, &mut self.output, out, keep)?;
         self.input.clear();
         self.start = self.at;
         if last {
@@ -1853,8 +2062,8 @@ impl Coding {
     }
 }
 
-/// How one image's block is cut and compressed: the unit's header, which records the subblock
-/// size the plan resolved, the block's resolved compression, and its image.
+/// How one block is cut and compressed: the unit's header, which records the subblock size the
+/// plan resolved, the block's resolved compression, and which block it is.
 #[derive(Clone, Copy)]
 struct Cut<'a> {
     header: &'a XisfHeader,
@@ -1863,7 +2072,23 @@ struct Cut<'a> {
     compression: Option<Compression>,
     /// The algorithm every stored block is digested under.
     digest: Option<Checksum>,
-    image: usize,
+    block: Block,
+}
+
+/// A block of an XISF unit: an image's pixel block, or the `k`th property block in file order.
+#[derive(Clone, Copy, Debug)]
+enum Block {
+    Image(usize),
+    Property(usize),
+}
+
+impl fmt::Display for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Block::Image(image) => write!(f, "image {image}"),
+            Block::Property(k) => write!(f, "property block {k}"),
+        }
+    }
 }
 
 /// How image `image`'s block is cut, compressed and digested, when the plan does either or
@@ -1878,7 +2103,7 @@ fn cut(plan: &WritePlan, image: usize) -> Option<Cut<'_>> {
         header: plan.xisf.as_ref()?,
         compression,
         digest,
-        image,
+        block: Block::Image(image),
     })
 }
 
@@ -1909,13 +2134,13 @@ impl Piece<'_> {
 impl Cut<'_> {
     /// The length of the subblock that starts `at` bytes into the block, 0 at its end.
     fn subblock(self, at: u64) -> u64 {
-        split(self.header, self.image, at)
+        split(self.header, self.block, at)
     }
 
     /// Subblock `piece`, `planned` bytes as the plan cut it, through its encoder into `output`
     /// and onto `block`: its compressed form, or its own bytes for the raw fallback, checked by
-    /// `subblock-growth` before it is placed. A held unit keeps it in a segment of its exact
-    /// length; any other hands it to `out` in one write.
+    /// `subblock-growth` before it is placed. Under `keep` it is kept in a segment of its exact
+    /// length, as a held unit keeps it; otherwise it is handed to `out` in one write.
     fn store<W: Write>(
         self,
         block: &mut HeldBlock,
@@ -1923,6 +2148,7 @@ impl Cut<'_> {
         planned: u64,
         output: &mut [u8],
         out: &mut Out<W>,
+        keep: bool,
     ) -> std::result::Result<(), Fault> {
         let length = piece.bytes().len() as u64;
         let compressed = self
@@ -1931,7 +2157,7 @@ impl Cut<'_> {
         let stored = compressed.map_or(length, |n| n as u64);
         if stored > planned {
             return Err(Fault::Check(Observed::SubblockGrowth {
-                image: self.image,
+                block: self.block,
                 subblock: block.subblocks.len() as u64,
                 stored,
                 input: planned,
@@ -1951,14 +2177,14 @@ impl Cut<'_> {
                 drop(piece);
                 let bytes = output.get(..n).unwrap_or_default();
                 hash(block, bytes);
-                match out.holds {
+                match keep {
                     true => block.segments.push(bytes.to_vec()),
                     false => out.write(bytes)?,
                 }
             }
             None => {
                 hash(block, piece.bytes());
-                match out.holds {
+                match keep {
                     true => block.segments.push(piece.into_segment()),
                     false => out.write(piece.bytes())?,
                 }
@@ -1979,13 +2205,13 @@ fn subblock_input(n: u64, image: usize) -> Result<Vec<u8>> {
 }
 
 /// `B(n)` for a block of `compression` whose longest subblock is `n` bytes: one fallible
-/// allocation, reused for each of image `image`'s subblocks. Empty for a block that is digested
-/// and not compressed, which no encoder sees.
-fn encoder_output(compression: Option<Compression>, n: u64, image: usize) -> Result<Vec<u8>> {
+/// allocation, reused for each of `block`'s subblocks. Empty for a block that is digested and
+/// not compressed, which no encoder sees.
+fn encoder_output(compression: Option<Compression>, n: u64, block: Block) -> Result<Vec<u8>> {
     let Some(compression) = compression else {
         return Ok(Vec::new());
     };
-    let what = format!("the encoder output buffer of image {image}");
+    let what = format!("the encoder output buffer of {block}");
     let output = zeroed(output_buffer(compression.codec, n), &what)?;
     Ok(output)
 }
@@ -2233,70 +2459,77 @@ fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
     Some(hdus)
 }
 
-/// Why this version does not write the XISF unit `header` resolves, or `None` when it does: the
-/// unit holds pixel blocks in either byte order and either storage, and no block-valued
-/// property. Attached one after another, either the header goes out at open, over uncompressed
-/// blocks, or it is written last, over blocks compressed, split as the plan recorded, or
-/// digested; embedded, the unit is held and its header written whole at `finish`.
-#[cfg(feature = "xisf")]
-fn unwritten(header: &XisfHeader) -> Option<&'static str> {
-    if header.property_blocks().next().is_some() {
-        return Some("with a block-valued property");
-    }
-    None
-}
-
-/// A build without the `xisf` feature resolves no XISF header.
-#[cfg(not(feature = "xisf"))]
-fn unwritten(header: &XisfHeader) -> Option<&'static str> {
-    match *header {}
+/// An XISF unit as laid out: its HDUs, the header and then each image's pixel block, and
+/// beside them where each attached property block lies, in file order.
+struct Laid {
+    hdus: Vec<Hdu>,
+    properties: Vec<Hdu>,
 }
 
 /// The HDUs of an XISF unit: its header, through the zero bytes before the first block, then
-/// each image's pixel block and the zero bytes before the next. The positions are the least
-/// fixed point of § Writing XISF → File layout, from the header's length as the plan counted
-/// it and the blocks' exact sizes.
+/// each image's pixel block and the zero bytes before the next; and the attached property
+/// blocks, which lie between the two. The positions are the least fixed point of § Writing
+/// XISF → File layout, from the header's length as the plan counted it and the blocks' exact
+/// sizes. The pixel blocks are attached when `location` says so, whatever the header states,
+/// so that a header whose attachments are not those blocks is the failed check.
 #[cfg(feature = "xisf")]
-fn xisf_layout(
-    header: &XisfHeader,
-    settings: &Settings,
-) -> std::result::Result<Vec<Hdu>, Observed> {
+fn xisf_layout(header: &XisfHeader, settings: &Settings) -> std::result::Result<Laid, Observed> {
+    use crate::xisf::encode::Location;
     let pixels: Vec<u64> = header
         .images
         .iter()
         .map(|image| image.block.bytes)
         .collect();
+    let properties = header
+        .property_blocks()
+        .filter(|(stored, _, _)| matches!(stored.location, Location::Attachment))
+        .count();
     placed(
         header.counted,
         &header.attachments(),
+        properties,
         &pixels,
+        settings.location == BlockLocation::Attachment,
         settings.block_alignment,
     )
 }
 
-/// The HDUs of a held unit at `finish`, from the stored sizes of `blocks`: `XISF:CompressionCodecs`
-/// and `XISF:CompressionLevel` settled from what was stored, the creation time fixed, and the
-/// header's length less its positions' digits measured by rendering it with every position `0`,
-/// one digit each, and without the text of its embedded blocks, whose length is their stored
-/// size's: a header measured holds no second copy of the text.
+/// The layout of a held unit at `finish`, from the stored sizes of its `properties` and its
+/// pixel `blocks`: `XISF:CompressionCodecs` and `XISF:CompressionLevel` settled from what was
+/// stored, the creation time fixed, and the header's length less its positions' digits measured
+/// by rendering it with every position `0`, one digit each, and without the text of its inline
+/// and embedded blocks, whose length is their stored size's: a header measured holds no second
+/// copy of the text. `attached`: the pixel blocks are attachments.
 #[cfg(feature = "xisf")]
 fn unit_layout(
     header: &mut XisfHeader,
+    properties: &[StoredProperty],
     blocks: &[HeldBlock],
+    attached: bool,
     alignment: u16,
-) -> std::result::Result<Vec<Hdu>, Observed> {
-    use crate::xisf::encode::Location;
-    let decided = decided(blocks, false);
-    header.settle_codecs(&decided);
+) -> std::result::Result<Laid, Observed> {
+    use crate::xisf::encode::{Blocks, Location};
+    let pixels = decided(blocks, false);
+    let stated = property_decided(properties, false);
+    header.settle_codecs(Blocks {
+        properties: &stated,
+        pixels: &pixels,
+    });
     let time = *header.time.get_or_insert_with(std::time::SystemTime::now);
-    let sizes: Vec<u64> = decided.iter().map(|d| d.size).collect();
-    let mut attached = Vec::new();
+    let sizes: Vec<u64> = pixels.iter().map(|d| d.size).collect();
+    let mut attachments = Vec::new();
     let mut text = 0u64;
-    for (image, &size) in header.images.iter().zip(&sizes) {
-        let length = match image.block.location {
+    let locations = header
+        .property_blocks()
+        .map(|(stored, _, _)| stored.location);
+    let property_blocks = locations.zip(stated.iter().map(|d| d.size));
+    let locations = header.images.iter().map(|image| image.block.location);
+    let pixel_blocks = locations.zip(sizes.iter().copied());
+    for (location, size) in property_blocks.chain(pixel_blocks) {
+        let length = match location {
             Location::Embedded(encoding) | Location::Inline(encoding) => encoding.text(size),
             Location::Attachment => {
-                attached.push(size);
+                attachments.push(size);
                 Some(0)
             }
         };
@@ -2305,21 +2538,38 @@ fn unit_layout(
             .ok_or(Observed::UnitSize)?;
     }
     let mut probe = Vec::new();
-    header.render(time, &vec![0; attached.len()], &decided, &mut probe);
+    let measured = Blocks {
+        properties: &stated,
+        pixels: &pixels,
+    };
+    header.render(time, &vec![0; attachments.len()], measured, &mut probe);
     let f = (probe.len() as u64)
-        .checked_sub(attached.len() as u64)
+        .checked_sub(attachments.len() as u64)
         .and_then(|f| f.checked_add(text))
         .ok_or(Observed::UnitSize)?;
-    placed(f, &attached, &sizes, alignment)
+    let attached_properties = header
+        .property_blocks()
+        .filter(|(stored, _, _)| matches!(stored.location, Location::Attachment))
+        .count();
+    placed(
+        f,
+        &attachments,
+        attached_properties,
+        &sizes,
+        attached,
+        alignment,
+    )
 }
 
 /// A build without the `xisf` feature resolves no XISF header.
 #[cfg(not(feature = "xisf"))]
 fn unit_layout(
     header: &mut XisfHeader,
+    _properties: &[StoredProperty],
     _blocks: &[HeldBlock],
+    _attached: bool,
     _alignment: u16,
-) -> std::result::Result<Vec<Hdu>, Observed> {
+) -> std::result::Result<Laid, Observed> {
     match *header {}
 }
 
@@ -2327,15 +2577,79 @@ fn unit_layout(
 /// embedded block's text encodes.
 #[cfg(feature = "xisf")]
 fn decided(blocks: &[HeldBlock], text: bool) -> Vec<crate::xisf::encode::Decided<'_>> {
+    use crate::xisf::encode::{Decided, Text};
     blocks
         .iter()
-        .map(|b| crate::xisf::encode::Decided {
+        .map(|b| Decided {
             size: b.size,
             coded: b.coded,
             subblocks: &b.subblocks,
             digest: b.digest.as_deref(),
-            segments: if text { &b.segments } else { &[] },
+            text: Text::Segments(if text { &b.segments } else { &[] }),
         })
+        .collect()
+}
+
+/// What each property block decided, as the header states it, and, under `text`, what an
+/// inline or embedded block's text encodes: its stored subblocks, or the description's own
+/// bytes for a block stored as it is.
+#[cfg(feature = "xisf")]
+fn property_decided(
+    properties: &[StoredProperty],
+    text: bool,
+) -> Vec<crate::xisf::encode::Decided<'_>> {
+    use crate::xisf::encode::{Decided, Text};
+    properties
+        .iter()
+        .map(|p| Decided {
+            size: p.block.size,
+            coded: p.block.coded,
+            subblocks: &p.block.subblocks,
+            digest: p.block.digest.as_deref(),
+            text: match (p.coding, text) {
+                (_, false) => Text::Segments(&[]),
+                (None, true) => Text::Bytes(p.bytes.as_slice()),
+                (Some(_), true) => Text::Segments(&p.block.segments),
+            },
+        })
+        .collect()
+}
+
+/// Every property block of the unit `header` resolves, in file order, the attached ones at the
+/// places the layout gave them, in order; nothing stored yet.
+#[cfg(feature = "xisf")]
+fn property_blocks(header: &XisfHeader, places: Vec<Hdu>) -> Vec<StoredProperty> {
+    use crate::xisf::encode::Location;
+    let mut places = places.into_iter();
+    header
+        .property_blocks()
+        .map(|(stored, coding, bytes)| StoredProperty {
+            bytes: bytes.clone(),
+            coding,
+            place: match stored.location {
+                Location::Attachment => places.next(),
+                _ => None,
+            },
+            block: HeldBlock::default(),
+        })
+        .collect()
+}
+
+/// A build without the `xisf` feature resolves no XISF header.
+#[cfg(not(feature = "xisf"))]
+fn property_blocks(header: &XisfHeader, _places: Vec<Hdu>) -> Vec<StoredProperty> {
+    match *header {}
+}
+
+/// The position of every attached block, in file order: the property blocks, then the HDUs
+/// after the header.
+fn positions(properties: &[StoredProperty], hdus: &[Hdu]) -> Vec<u64> {
+    let blocks = hdus.get(1..).unwrap_or_default();
+    properties
+        .iter()
+        .filter_map(|p| p.place)
+        .chain(blocks.iter().copied())
+        .map(|hdu| hdu.begin)
         .collect()
 }
 
@@ -2351,18 +2665,22 @@ fn encode(
     crate::xisf::compress::compress(compression.codec, compression.level, input, out)
 }
 
-/// The length of the subblock that starts `at` bytes into image `image`'s block, cut by the
-/// subblock size the plan recorded in `header`: `src/xisf/compress.rs` splits by that value.
+/// The length of the subblock that starts `at` bytes into `block`, cut by the subblock size
+/// the plan recorded in `header`: `src/xisf/compress.rs` splits by that value.
 #[cfg(feature = "xisf")]
-fn split(header: &XisfHeader, image: usize, at: u64) -> u64 {
-    header.images.get(image).map_or(0, |image| {
-        crate::xisf::compress::subblock(image.block.bytes, image.block.subblock, at)
+fn split(header: &XisfHeader, block: Block, at: u64) -> u64 {
+    let stored = match block {
+        Block::Image(image) => header.images.get(image).map(|image| &image.block),
+        Block::Property(k) => header.property_blocks().nth(k).map(|(stored, _, _)| stored),
+    };
+    stored.map_or(0, |stored| {
+        crate::xisf::compress::subblock(stored.bytes, stored.subblock, at)
     })
 }
 
 /// A build without the `xisf` feature resolves no XISF header.
 #[cfg(not(feature = "xisf"))]
-fn split(header: &XisfHeader, _image: usize, _at: u64) -> u64 {
+fn split(header: &XisfHeader, _block: Block, _at: u64) -> u64 {
     match *header {}
 }
 
@@ -2377,18 +2695,30 @@ fn encode(
     match *header {}
 }
 
-/// The HDUs of an XISF unit whose `attached` blocks are of those sizes and whose pixel blocks
-/// are of `pixels` bytes, from `f`, the header's length less the digits of its positions: the
-/// layout's fixed point, then the HDUs placed. A unit with no attachment embeds its pixel
-/// blocks, each an HDU of its stored size that takes no byte after the header.
+/// The layout of an XISF unit whose attached blocks, in file order, are of the sizes of
+/// `attached`, the first `properties` of them property blocks, and whose pixel blocks are of
+/// `pixels` bytes, from `f`, the header's length less the digits of its positions: the layout's
+/// fixed point, then the blocks placed. `attachments`: the pixel blocks are attachments, the
+/// rest of `attached`, and every one of them. Otherwise they are embedded, each an HDU of its
+/// stored size that takes no byte after the header, and every attachment is a property block.
 #[cfg(feature = "xisf")]
 fn placed(
     f: u64,
     attached: &[u64],
+    properties: usize,
     pixels: &[u64],
+    attachments: bool,
     alignment: u16,
-) -> std::result::Result<Vec<Hdu>, Observed> {
+) -> std::result::Result<Laid, Observed> {
     use crate::xisf::encode::{self, LayoutFault};
+    let images = if attachments { pixels.len() } else { 0 };
+    if attached.len() != properties.saturating_add(images) {
+        return Err(Observed::Attachments {
+            properties: properties as u64,
+            images: images as u64,
+            placed: attached.len() as u64,
+        });
+    }
     let laid_out = encode::layout(f, attached, alignment);
     let laid_out = laid_out.map_err(|fault| match fault {
         LayoutFault::Overflow => Observed::UnitSize,
@@ -2403,36 +2733,19 @@ fn placed(
         .header
         .checked_add(preamble)
         .ok_or(Observed::UnitSize)?;
-    let first = laid_out.positions.first().copied().unwrap_or(header_end);
-    let mut hdus = vec![Hdu {
+    let positions = &laid_out.positions;
+    let first = positions.first().copied().unwrap_or(header_end);
+    let mut placed = vec![Hdu {
         begin: 0,
         header: header_end,
         samples: 0,
         fill: first - header_end,
         end: first,
     }];
-    if attached.is_empty() {
-        hdus.extend(pixels.iter().map(|&samples| Hdu {
-            begin: header_end,
-            header: 0,
-            samples,
-            fill: 0,
-            end: header_end,
-        }));
-        return Ok(hdus);
-    }
-    // The opener admits no attached property block, so every attachment is a pixel block.
-    let positions = &laid_out.positions;
-    if positions.len() != pixels.len() {
-        return Err(Observed::Attachments {
-            images: pixels.len() as u64,
-            placed: positions.len() as u64,
-        });
-    }
     for (i, (&samples, &begin)) in attached.iter().zip(positions).enumerate() {
         let ends = begin.checked_add(samples).ok_or(Observed::UnitSize)?;
         let end = positions.get(i + 1).copied().unwrap_or(ends);
-        hdus.push(Hdu {
+        placed.push(Hdu {
             begin,
             header: 0,
             samples,
@@ -2440,41 +2753,60 @@ fn placed(
             end,
         });
     }
-    Ok(hdus)
+    let mut hdus: Vec<Hdu> = placed.drain(..1).collect();
+    let properties: Vec<Hdu> = placed.drain(..properties).collect();
+    match attachments {
+        true => hdus.extend(placed),
+        false => {
+            // Embedded pixel blocks follow every attachment, which none of them is.
+            let end = properties.last().map_or(header_end, |hdu| hdu.end);
+            hdus.extend(pixels.iter().map(|&samples| Hdu {
+                begin: end,
+                header: 0,
+                samples,
+                fill: 0,
+                end,
+            }));
+        }
+    }
+    Ok(Laid { hdus, properties })
 }
 
 /// A build without the `xisf` feature resolves no XISF header.
 #[cfg(not(feature = "xisf"))]
-fn xisf_layout(
-    header: &XisfHeader,
-    _settings: &Settings,
-) -> std::result::Result<Vec<Hdu>, Observed> {
+fn xisf_layout(header: &XisfHeader, _settings: &Settings) -> std::result::Result<Laid, Observed> {
     match *header {}
 }
 
 /// An XISF unit's first bytes into `out`, which has room for them: the signature, the header's
-/// length, the reserved bytes, and the header with every position `hdus` places and, for a held
-/// unit, what each of its `held` blocks decided. The zero bytes before the first block are not
-/// part of `out`: the caller writes them from no buffer of their size.
-/// `XISF:CreationTime` is the time stated, or the clock read now. A header of another length
-/// than the layout fixed is the check, before any byte is written.
+/// length, the reserved bytes, and the header with every position `hdus` and `properties`
+/// place, what each property block decided, and, for a held unit, what each of its `held`
+/// blocks decided. The zero bytes before the first block are not part of `out`: the caller
+/// writes them from no buffer of their size. `XISF:CreationTime` is the time stated, or the
+/// clock read now. A header of another length than the layout fixed is the check, before any
+/// byte is written.
 #[cfg(feature = "xisf")]
 fn xisf_header(
     header: &XisfHeader,
     hdus: &[Hdu],
+    properties: &[StoredProperty],
     held: &[HeldBlock],
     out: &mut Vec<u8>,
 ) -> std::result::Result<(), Observed> {
+    use crate::xisf::encode::Blocks;
     use std::time::SystemTime;
-    let (Some(unit), Some(blocks)) = (hdus.first(), hdus.get(1..)) else {
+    let Some(unit) = hdus.first() else {
         return Err(Observed::UnitSize);
     };
     let laid_out = unit.header - 16;
     let field = u32::try_from(laid_out).map_err(|_| Observed::HeaderField { length: laid_out })?;
     crate::xisf::encode::preamble(field, out);
-    let positions: Vec<u64> = blocks.iter().map(|block| block.begin).collect();
     let time = header.time.unwrap_or_else(SystemTime::now);
-    header.render(time, &positions, &decided(held, true), out);
+    let decided = Blocks {
+        properties: &property_decided(properties, true),
+        pixels: &decided(held, true),
+    };
+    header.render(time, &positions(properties, hdus), decided, out);
     let rendered = out.len() as u64 - 16;
     if rendered != laid_out {
         return Err(Observed::HeaderLength { rendered, laid_out });
@@ -2484,30 +2816,37 @@ fn xisf_header(
 
 /// The first bytes of a unit whose header is written last into its reservation, into `out`:
 /// the signature, the header's length, the reserved bytes and the header, with
-/// `XISF:CompressionCodecs` and `XISF:CompressionLevel` settled from what each of `held`'s
-/// blocks decided and every block at the position `hdus` places it. The bytes after it, to the
-/// first block, are the reservation's zeros and are not part of `out`. A header longer than the
-/// reservation `hdus` begins with is the check `xisf-header-reservation`, before any byte is
+/// `XISF:CompressionCodecs` and `XISF:CompressionLevel` settled from what each of the
+/// `properties` and `held`'s blocks decided, every attached block at the position `hdus` and
+/// `properties` place it, and the text of every inline property block. The bytes after it, to
+/// the first block, are the reservation's zeros and are not part of `out`. A header longer than
+/// the reservation `hdus` begins with is the check `xisf-header-reservation`, before any byte is
 /// written.
 #[cfg(feature = "xisf")]
 fn reserved_header(
     header: &mut XisfHeader,
     hdus: &[Hdu],
+    properties: &[StoredProperty],
     held: &[HeldBlock],
     out: &mut Vec<u8>,
 ) -> std::result::Result<(), Observed> {
+    use crate::xisf::encode::Blocks;
     use std::time::SystemTime;
-    let (Some(unit), Some(blocks)) = (hdus.first(), hdus.get(1..)) else {
+    let Some(unit) = hdus.first() else {
         return Err(Observed::UnitSize);
     };
     let reservation = unit.header.checked_sub(16).ok_or(Observed::UnitSize)?;
-    let decided = decided(held, false);
-    header.settle_codecs(&decided);
-    let positions: Vec<u64> = blocks.iter().map(|block| block.begin).collect();
+    let pixels = decided(held, false);
+    let stated = property_decided(properties, true);
+    let decided = Blocks {
+        properties: &stated,
+        pixels: &pixels,
+    };
+    header.settle_codecs(decided);
     let time = header.time.unwrap_or_else(SystemTime::now);
     // The preamble states the header's length, known once it is rendered after it.
     out.resize(16, 0);
-    header.render(time, &positions, &decided, out);
+    header.render(time, &positions(properties, hdus), decided, out);
     let rendered = out.len() as u64 - 16;
     if rendered > reservation {
         return Err(Observed::Reservation {
@@ -2527,6 +2866,7 @@ fn reserved_header(
 fn reserved_header(
     header: &mut XisfHeader,
     _hdus: &[Hdu],
+    _properties: &[StoredProperty],
     _held: &[HeldBlock],
     _out: &mut Vec<u8>,
 ) -> std::result::Result<(), Observed> {
@@ -2550,6 +2890,7 @@ fn fix_time(header: &mut XisfHeader) {
 fn xisf_header(
     header: &XisfHeader,
     _hdus: &[Hdu],
+    _properties: &[StoredProperty],
     _blocks: &[HeldBlock],
     _out: &mut Vec<u8>,
 ) -> std::result::Result<(), Observed> {
@@ -2809,18 +3150,25 @@ enum Observed {
     /// The XISF layout took `steps` steps over `blocks` attached blocks, past `19n + 1`.
     #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
     Convergence { steps: u64, blocks: u64 },
-    /// The XISF layout placed another number of blocks than the unit has images.
+    /// The XISF header states another number of attachments than the unit's attached property
+    /// blocks and attached pixel blocks.
     #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
-    Attachments { images: u64, placed: u64 },
+    Attachments {
+        properties: u64,
+        images: u64,
+        placed: u64,
+    },
+    /// An attached property block ends elsewhere than the layout placed its end.
+    BlockEnd { block: Block, at: u64, planned: u64 },
     /// The XISF header renders another length than the layout fixed.
     #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
     HeaderLength { rendered: u64, laid_out: u64 },
     /// A header written last renders longer than its reservation.
     #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
     Reservation { rendered: u64, reservation: u64 },
-    /// A stored subblock of an image's block is longer than its input.
+    /// A stored subblock of a block is longer than its input.
     SubblockGrowth {
-        image: usize,
+        block: Block,
         subblock: u64,
         stored: u64,
         input: u64,
@@ -2904,9 +3252,19 @@ impl fmt::Display for Observed {
                  at most {}",
                 blocks.saturating_mul(19).saturating_add(1)
             ),
-            Observed::Attachments { images, placed } => {
-                write!(f, "the layout placed {placed} blocks for {images} images")
-            }
+            Observed::Attachments {
+                properties,
+                images,
+                placed,
+            } => write!(
+                f,
+                "the header states {placed} attachments for {properties} attached property \
+                 blocks and {images} attached pixel blocks"
+            ),
+            Observed::BlockEnd { block, at, planned } => write!(
+                f,
+                "{block} ends at byte {at} and the layout placed its end at byte {planned}"
+            ),
             Observed::HeaderLength { rendered, laid_out } => write!(
                 f,
                 "the rendered header is {rendered} bytes and the layout fixed {laid_out}"
@@ -2919,14 +3277,14 @@ impl fmt::Display for Observed {
                 "the rendered header is {rendered} bytes and the reservation is {reservation}"
             ),
             Observed::SubblockGrowth {
-                image,
+                block,
                 subblock,
                 stored,
                 input,
             } => write!(
                 f,
-                "subblock {subblock} of image {image} is stored in {stored} bytes and its input \
-                 is {input}"
+                "subblock {subblock} of {block} is stored in {stored} bytes and its input is \
+                 {input}"
             ),
         }
     }
@@ -3952,8 +4310,17 @@ mod xisf_tests {
         compression: crate::write::Compression,
         sink: &mut Recording,
     ) -> Writer<&mut Recording> {
+        reserving_of(&document(), compression, sink)
+    }
+
+    /// [`reserving`], of `document`.
+    fn reserving_of<'a>(
+        document: &Document,
+        compression: crate::write::Compression,
+        sink: &'a mut Recording,
+    ) -> Writer<&'a mut Recording> {
         use std::io::Seek;
-        let plan = options().with_compression(compression).plan(&document());
+        let plan = options().with_compression(compression).plan(document);
         assert!(!plan.is_refused(), "{}", plan.report());
         assert!(plan.admit().is_ok());
         let seek = <&mut Recording as Seek>::seek;
@@ -3961,8 +4328,7 @@ mod xisf_tests {
     }
 
     /// One text in every field of the document and the options that holds text on an XISF
-    /// target this version writes, and none of it may reach the message. A block-valued
-    /// property is not among them: the openers refuse one on XISF.
+    /// target, and none of it may reach the message.
     const SENTINEL: &str = "SENTINEL-OBSERVATORY-49.3N";
 
     /// The samples' sentinel: a value no number of the message is.
@@ -4012,6 +4378,29 @@ mod xisf_tests {
         assert!(!plan.is_refused(), "{}", plan.report());
         assert!(plan.admit().is_ok());
         plan
+    }
+
+    /// [`document`] with the sentinel's bytes in property blocks too: an attached one under
+    /// `Metadata`, and one under the image a threshold of 64 puts inline.
+    fn blocked() -> Document {
+        use crate::metadata::{BlockBytes, BlockDimensions, ByteOrder};
+        let block = |bytes: Vec<u8>| {
+            let length = bytes.len() as u64;
+            BlockBytes::new(bytes, BlockDimensions::Vector { length }, ByteOrder::Little)
+        };
+        let mut document = document();
+        let attached = SENTINEL.repeat(4).into_bytes();
+        document.properties_mut().push(Property::block(
+            "Observation:Location:Name",
+            PropertyType::UI8Vector,
+            block(attached),
+        ));
+        document.images_mut()[0].properties_mut().push(Property::block(
+            "Observation:Object:Name",
+            PropertyType::UI8Vector,
+            block(SENTINEL.as_bytes().to_vec()),
+        ));
+        document
     }
 
     /// The message a failed check on the sentinel's plan gives, with what this build supplies
@@ -4253,8 +4642,10 @@ mod xisf_tests {
         writer.finish().expect("finishes");
     }
 
-    /// `xisf-layout-convergence` for a unit whose attachments are not one per image, which the
-    /// openers never admit: a block-valued property's attachment ahead of the pixel block.
+    /// `xisf-layout-convergence` for a header whose attachments are not the unit's attached
+    /// property blocks and pixel blocks, which no plan resolves: a property block's attachment
+    /// beside a pixel block the header states embedded. One attachment for one image is the
+    /// count a check of attachments against images alone would take for the pixel block's.
     #[test]
     fn layout_convergence_on_an_attachment_that_is_not_a_pixel_block() {
         use crate::metadata::{BlockBytes, BlockDimensions, ByteOrder};
@@ -4267,21 +4658,22 @@ mod xisf_tests {
         document.images_mut()[0].properties_mut().push(
             Property::new("Observation:Object:RA", PropertyType::UI8Vector, "").with_bytes(bytes),
         );
-        let plan = options().plan(&document);
+        let mut plan = options().plan(&document);
         assert!(!plan.is_refused(), "{}", plan.report());
-        assert!(
-            matches!(plan.admit(), Err(Error::Unsupported(_))),
-            "{}",
-            plan.report()
-        );
+        assert!(plan.admit().is_ok());
+        let header = plan.xisf.as_mut().expect("an XISF header");
+        assert_eq!(header.attachments(), [100, 30]);
+        header.images[0].block.location =
+            crate::xisf::encode::Location::Embedded(crate::xisf::encode::Encoding::Base64);
         let error = Writer::from_plan(plan, Recording::default(), None, 0)
             .map(drop)
-            .expect_err("the layout is not of pixel blocks alone");
+            .expect_err("the attachment is not the pixel block");
         assert_eq!(
             message(&error),
             expected(
                 "xisf-layout-convergence",
-                "the layout placed 2 blocks for 1 images",
+                "the header states 1 attachments for 1 attached property blocks and 1 attached \
+                 pixel blocks",
                 "sequential",
                 "not started"
             )
@@ -4467,6 +4859,14 @@ mod xisf_tests {
     fn the_message_says_nothing_it_must_not() {
         let samples = [SAMPLE; 15];
         let mut errors = Vec::new();
+        let options = || options().with_max_inline_block_bytes(64);
+        let plan = || {
+            let plan = options().plan(&blocked());
+            assert!(!plan.is_refused(), "{}", plan.report());
+            let header = plan.xisf.as_ref().expect("an XISF header");
+            assert_eq!(header.property_blocks().count(), 2, "{}", plan.report());
+            plan
+        };
         let mut counted = plan();
         counted.xisf.as_mut().expect("an XISF header").counted += 1;
         let mut writer = Writer::from_plan(counted, Recording::default(), None, 0).expect("opens");
@@ -4487,7 +4887,7 @@ mod xisf_tests {
         std::fs::remove_file(&path).expect("removes the file");
         let compressed = options()
             .with_compression(crate::write::Compression::new(crate::write::Codec::Lz4))
-            .plan(&document());
+            .plan(&blocked());
         let mut writer =
             Writer::from_plan(compressed, Recording::default(), None, 0).expect("opens");
         writer
@@ -4499,7 +4899,8 @@ mod xisf_tests {
             .collect();
         errors.push(writer.write_image(SampleSlice::U16(&mixed)));
         let mut sink = Recording::default();
-        let mut writer = reserving(
+        let mut writer = reserving_of(
+            &blocked(),
             crate::write::Compression::new(crate::write::Codec::Lz4),
             &mut sink,
         );

@@ -2174,9 +2174,11 @@ struct Unit {
     /// and embedded block; on FITS the largest header, which the writer lays out whole. Before
     /// the walk sets it, or when the walk stops at step 1, the XISF block text alone.
     header: u64,
-    /// The attached property blocks: their total length, the largest one, and the compression
-    /// it is stored under.
+    /// The attached property blocks' total length; the inline and embedded ones', whose text
+    /// the header holds; the largest property block of any location; and the compression the
+    /// largest is stored under.
     attached_properties: u64,
+    carried_properties: u64,
     largest_property: u64,
     property_coding: Option<Compression>,
     images: Vec<Held>,
@@ -2248,6 +2250,7 @@ impl Unit {
             alignment: place.block_alignment,
             header: 0,
             attached_properties: 0,
+            carried_properties: 0,
             largest_property: 0,
             property_coding: None,
             images: held,
@@ -2285,12 +2288,13 @@ impl Unit {
                 continue;
             };
             let length = block.as_slice().len() as u64;
+            self.largest_property = self.largest_property.max(length);
             if length <= u64::from(place.max_inline_block_bytes) || embedded {
                 header = header.saturating_add(text(length));
+                self.carried_properties = self.carried_properties.saturating_add(length);
                 continue;
             }
             self.attached_properties = self.attached_properties.saturating_add(length);
-            self.largest_property = self.largest_property.max(length);
         }
         // A property block is never shuffled: it is stored as an unshuffled pixel block under
         // the same options.
@@ -2336,7 +2340,11 @@ impl Unit {
         if let Some(coding) = self.property_coding
             && self.largest_property > 0
         {
-            working = working.max(split_buffers(coding, self.largest_property));
+            // The opener compresses each property block, one at a time, from the description
+            // into one output buffer, released before the next: no copy of its input is made.
+            let n = subblock(coding.subblocks, self.largest_property);
+            let coder = output_buffer(coding.codec, n).saturating_add(encoder_state(coding));
+            working = working.max(coder);
         }
         let mut bytes = working.saturating_add(self.header);
         if xisf {
@@ -2352,17 +2360,19 @@ impl Unit {
         if self.converted {
             bytes = bytes.saturating_add(CONVERSION_SCRATCH);
         }
-        if keeps_blocks {
-            if self.compressed {
-                // The opener builds the stored forms of the attached property blocks, and a
-                // held unit keeps them to the end.
+        if xisf && self.compressed {
+            // Under a codec the opener builds the stored form of every property block. The
+            // header that is written last encodes the inline and embedded ones as text, and a
+            // held unit keeps the attached ones to the end; a unit that is not held writes each
+            // attached one from the output buffer. Without a codec every property block is the
+            // description's own bytes, which the writer reads where they lie.
+            bytes = bytes.saturating_add(self.carried_properties);
+            if keeps_blocks {
                 kept = kept.saturating_add(self.attached_properties);
             }
+        }
+        if keeps_blocks {
             bytes = bytes.saturating_add(kept);
-        } else if xisf {
-            // A unit that is not held stores its attached property blocks at the opener, one
-            // at a time.
-            bytes = bytes.saturating_add(self.largest_property);
         }
         if keeps_blocks {
             Residency::Unit { bytes }
@@ -2422,13 +2432,6 @@ pub(super) fn subblock(subblocks: Subblocks, bytes: u64) -> u64 {
         Subblocks::Bytes(n) => u64::from(n).min(bytes),
         Subblocks::Whole | Subblocks::Auto => bytes.min(u64::from(MAX_SUBBLOCK)),
     }
-}
-
-/// `n + B(n) + E` for a block of `bytes` bytes under a resolved unshuffled compression.
-fn split_buffers(compression: Compression, bytes: u64) -> u64 {
-    let n = subblock(compression.subblocks, bytes);
-    n.saturating_add(output_buffer(compression.codec, n))
-        .saturating_add(encoder_state(compression))
 }
 
 /// `B(n)`: the output buffer the writer hands an encoder for `n` bytes of input, sized by the
@@ -3744,7 +3747,7 @@ mod xisf_items {
             })
             .collect();
         let stored: Vec<Stored> = header.images.iter().map(|image| image.block).collect();
-        let blocks: Vec<Stored> = header.property_blocks().map(|(b, _)| *b).collect();
+        let blocks: Vec<Stored> = header.property_blocks().map(|(b, _, _)| *b).collect();
         let bound = length.bound();
 
         // Step 5.4's header bound, against the cap: the first object whose block text carries
@@ -4704,17 +4707,22 @@ mod xisf_items {
             .iter()
             .map(|&(p, comment)| {
                 let value = match p.value() {
-                    PropertyValue::Bytes(bytes) => ItemValue::Block {
-                        stored: property_block(unit, bytes.as_slice().len() as u64),
-                        dimensions: match bytes.dimensions() {
-                            BlockDimensions::Vector { length } => Dimensions::Vector(length),
-                            BlockDimensions::Matrix { rows, columns } => {
-                                Dimensions::Matrix(rows, columns)
-                            }
-                            BlockDimensions::Unspecified => Dimensions::None,
-                        },
-                        big_endian: bytes.byte_order() == ByteOrder::Big,
-                    },
+                    PropertyValue::Bytes(bytes) => {
+                        let (stored, coding) = property_block(unit, bytes.as_slice().len() as u64);
+                        ItemValue::Block {
+                            stored,
+                            coding,
+                            bytes: bytes.clone(),
+                            dimensions: match bytes.dimensions() {
+                                BlockDimensions::Vector { length } => Dimensions::Vector(length),
+                                BlockDimensions::Matrix { rows, columns } => {
+                                    Dimensions::Matrix(rows, columns)
+                                }
+                                BlockDimensions::Unspecified => Dimensions::None,
+                            },
+                            big_endian: bytes.byte_order() == ByteOrder::Big,
+                        }
+                    }
                     _ => ItemValue::Text,
                 };
                 PropertyItem {
@@ -4744,10 +4752,10 @@ mod xisf_items {
         text
     }
 
-    /// A property block's stored form: inline when it is empty or within the threshold,
-    /// otherwise where `location` puts a pixel block, under the unshuffled compression of a
-    /// pixel block.
-    fn property_block(unit: XisfUnit<'_>, len: u64) -> Stored {
+    /// A property block's stored form, and the compression it is stored under: inline when it
+    /// is empty or within the threshold, otherwise where `location` puts a pixel block, under
+    /// the unshuffled compression of a pixel block.
+    fn property_block(unit: XisfUnit<'_>, len: u64) -> (Stored, Option<Compression>) {
         let inline = len == 0 || len <= u64::from(unit.place.max_inline_block_bytes);
         let location = match (inline, unit.place.location) {
             (true, _) => Location::Inline(encoding(unit)),
@@ -4764,7 +4772,7 @@ mod xisf_items {
                 len,
             )
         });
-        stored(unit, location, len, coding, None)
+        (stored(unit, location, len, coding, None), coding)
     }
 
     fn stored(
@@ -7501,22 +7509,38 @@ mod tests {
             ));
     }
 
-    /// Attached property blocks: held under a codec in a held unit, where their subblocks count
-    /// toward `n`; the description's own bytes without one; and in a unit that is not held, the
-    /// largest one while the opener stores it. An inline one is header text.
+    /// Property blocks: under a codec each is compressed from the description into one output
+    /// buffer, `B(n)` of the largest, and its stored form is kept, an attached one by a held unit
+    /// and an inline one for the header written last; without one every block is the
+    /// description's own bytes, and is not counted. An inline one is header text.
     #[cfg(feature = "xisf")]
     #[test]
     fn property_blocks_in_the_residency() {
         let mut document = two_images();
-        with_block(&mut document, 100);
+        with_block(&mut document, 1000);
         let ez = e(Codec::Zlib);
         let zlib = compressed(Compression::new(Codec::Zlib));
         assert_eq!(
             residency(&zlib, &document, SinkKind::Sequential, Supply::Whole),
             Residency::Unit {
-                bytes: 126 + 100 + (100 + 100 + ez) + h(&zlib, &document)
+                bytes: 126 + 1000 + (1000 + ez) + h(&zlib, &document)
             },
-            "the property block is held, and its subblock is the largest"
+            "the property block is held, and its output buffer is the largest"
+        );
+        assert_eq!(
+            residency(&zlib, &document, SinkKind::Seekable, Supply::Whole),
+            Residency::Streaming {
+                bytes: (1000 + ez) + h(&zlib, &document)
+            },
+            "a unit not held writes the stored form from the output buffer"
+        );
+        let inline = zlib.clone().with_max_inline_block_bytes(1000);
+        assert_eq!(
+            residency(&inline, &document, SinkKind::Seekable, Supply::Whole),
+            Residency::Streaming {
+                bytes: 1000 + (1000 + ez) + h(&inline, &document)
+            },
+            "an inline block's stored form waits for the header"
         );
         let summed = WriteOptions::new(Format::Xisf).with_checksum(Checksum::Sha1);
         assert_eq!(
@@ -7530,14 +7554,13 @@ mod tests {
         let hp = h(&plain, &document);
         assert_eq!(
             residency(&plain, &document, SinkKind::Seekable, Supply::Whole),
-            Residency::Streaming {
-                bytes: R + 100 + hp
-            }
+            Residency::Streaming { bytes: R + hp },
+            "an attached block is written from the description"
         );
-        let inline = plain.with_max_inline_block_bytes(100);
+        let inline = plain.with_max_inline_block_bytes(1000);
         let hi = h(&inline, &document);
         assert!(
-            hi >= hp + 4 * 34,
+            hi >= hp + 4 * 334,
             "the inline block's text is in the header"
         );
         assert_eq!(

@@ -128,7 +128,7 @@ fn unit(bytes: &[u8]) -> Unit<'_> {
 }
 
 /// Every `location="attachment:position:size"`, each number checked as §8.3.1 plain decimal:
-/// digits only, no sign, no blank, no leading zero.
+/// digits only, no sign, no blank, no leading zero. An inline or embedded block is not one.
 fn locations(header: &str) -> Vec<(u64, u64)> {
     let plain = |text: &str| {
         assert!(
@@ -144,11 +144,11 @@ fn locations(header: &str) -> Vec<(u64, u64)> {
     header
         .split("location=\"")
         .skip(1)
-        .map(|rest| {
+        .filter_map(|rest| {
             let value = &rest[..rest.find('"').expect("a closing quote")];
-            let fields = value.strip_prefix("attachment:").expect("an attachment");
+            let fields = value.strip_prefix("attachment:")?;
             let (position, size) = fields.split_once(':').expect("position:size");
-            (plain(position), plain(size))
+            Some((plain(position), plain(size)))
         })
         .collect()
 }
@@ -854,36 +854,10 @@ fn a_sink_begins_where_its_writer_is_built_when_the_header_is_written_last() {
     }
 }
 
-/// The XISF configurations this version does not write are `Unsupported` from every opener
-/// before the sink is touched, and the same document without the setting writes.
+/// The settings that change nothing in a unit's bytes write as their absence does: a
+/// big-endian unit of one-byte samples and an alignment of one.
 #[test]
-fn a_configuration_this_version_does_not_write_is_unsupported() {
-    let mut block = small();
-    let bytes = BlockBytes::new(
-        vec![1, 2, 3],
-        BlockDimensions::Unspecified,
-        ByteOrder::Little,
-    );
-    block.images_mut()[0]
-        .properties_mut()
-        .push(Property::new("Observation:Object:Name", PropertyType::String, "").with_bytes(bytes));
-    let cases = [(xisf(), block)];
-    for (options, document) in cases {
-        let what = format!("{options:?}");
-        let plan = options.plan(&document);
-        assert!(!plan.is_refused(), "{what}: {}", plan.report());
-        let (sink, log) = Recording::new();
-        let error = plan.sequential(sink).expect_err(&what);
-        assert_eq!(kind(&error), "Unsupported", "{what}: {error}");
-        assert!(error.decline_class().is_some(), "{what}");
-        let (sink, log2) = Recording::new();
-        let error = options.plan(&document).seekable(sink).expect_err(&what);
-        assert_eq!(kind(&error), "Unsupported", "{what}: {error}");
-        assert!(
-            log.borrow().calls.is_empty() && log2.borrow().calls.is_empty(),
-            "{what}"
-        );
-    }
+fn a_setting_that_moves_no_byte_writes_as_its_absence() {
     // A big-endian unit of one-byte samples states no byte order, and writes.
     let bytes = write(
         &xisf().with_byte_order(ByteOrder::Big),
@@ -897,6 +871,90 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
         &small(),
         &[SampleSlice::U16(&ramp(15))],
     );
+}
+
+/// A block of `n` bytes no codec shrinks much, distinct per `seed`.
+fn opaque(n: usize, seed: u8) -> BlockBytes {
+    let bytes = (0..n)
+        .map(|i| (i as u8).wrapping_mul(151).wrapping_add(seed) ^ (i >> 3) as u8)
+        .collect();
+    BlockBytes::new(
+        bytes,
+        BlockDimensions::Vector { length: n as u64 },
+        ByteOrder::Little,
+    )
+}
+
+/// § Acceptance criteria → XISF structure, asserted on bytes (B-1244, B-2726, B-930, B-1236):
+/// the attached property blocks follow the header and precede every pixel block, those of
+/// `Metadata` first and then each image's in image order; no two blocks overlap, every gap
+/// byte is zero, the unit ends where the last block ends, and a block the threshold puts
+/// inline is no attachment. The header lists the image's pixel block before the property
+/// elements it holds, so the file order is not the header's. Each header layout mode, on
+/// either sink, aligned and not; a plain unit's blocks hold the caller's bytes as they are.
+#[test]
+fn attached_property_blocks_precede_the_pixel_blocks() {
+    let (mut document, samples) = two_images();
+    let blocks = [opaque(40, 1), opaque(50, 2), opaque(10, 3), opaque(60, 4)];
+    let property =
+        |id: &str, b: &BlockBytes| Property::block(id, PropertyType::UI8Vector, b.clone());
+    document
+        .properties_mut()
+        .push(property("Pipeline:Meta", &blocks[0]));
+    document.images_mut()[0]
+        .properties_mut()
+        .push(property("Pipeline:First", &blocks[1]));
+    for (id, b) in [
+        ("Pipeline:Small", &blocks[2]),
+        ("Pipeline:Second", &blocks[3]),
+    ] {
+        document.images_mut()[1]
+            .properties_mut()
+            .push(property(id, b));
+    }
+    let images = [SampleSlice::U16(&samples[0]), SampleSlice::U16(&samples[1])];
+    let mut cases: Vec<(WriteOptions, bool)> =
+        vec![(xisf(), true), (xisf().with_block_alignment(64), true)];
+    cases.extend(written_last().into_iter().map(|o| (o, false)));
+    for (options, plain) in cases {
+        // `Lenient`, which writes a property outside the `XISF:` namespace under `Metadata`.
+        let options = options
+            .with_max_inline_block_bytes(16)
+            .with_conformance(astroframe::Conformance::Lenient);
+        let what = format!("{options:?}");
+        for bytes in [
+            write(&options, &document, &images),
+            write_seekable(&options, &document, &images),
+        ] {
+            let unit = unit(&bytes);
+            // The header's order: `Metadata`'s block, image 0's pixel block and its property
+            // block, image 1's pixel block and its property block; the inline one is text.
+            assert_eq!(unit.blocks.len(), 5, "{what}: {}", unit.header);
+            assert!(unit.header.contains("location=\"inline:base64\""), "{what}");
+            let mut end = 16 + unit.header.len() as u64;
+            for i in [0, 2, 4, 1, 3] {
+                let (position, size) = unit.blocks[i];
+                assert!(
+                    position >= end,
+                    "{what}: block {i} at {position}, before {end}"
+                );
+                let gap = &bytes[end as usize..position as usize];
+                assert!(
+                    gap.iter().all(|&b| b == 0),
+                    "{what}: a gap byte is not zero"
+                );
+                end = position + size;
+            }
+            assert_eq!(bytes.len() as u64, end, "{what}: the unit's end");
+            if plain {
+                assert_eq!(unit.block(0), blocks[0].as_slice(), "{what}");
+                assert_eq!(unit.block(2), blocks[1].as_slice(), "{what}");
+                assert_eq!(unit.block(4), blocks[3].as_slice(), "{what}");
+                assert_eq!(unit.block(1), le(&samples[0]), "{what}");
+                assert_eq!(unit.block(3), le(&samples[1]), "{what}");
+            }
+        }
+    }
 }
 
 /// The bytes of image `i`'s attached block in `unit`.

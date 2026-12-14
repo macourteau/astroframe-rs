@@ -284,8 +284,8 @@ mod diff {
 
     use astroframe::{
         Bounds, BoundsUnavailable, ColorSpace, DisplayFunction, Document, Format, Header,
-        ImageReport, ImageSpec, Keyword, Orientation, PixelStorage, Property, PropertyValue,
-        Reader, Resolution, SampleFormat, SampleRange, Scaling, ValueKind,
+        ImageReport, ImageSpec, Keyword, Orientation, PixelStorage, Property, PropertyType,
+        PropertyValue, Reader, Resolution, SampleFormat, SampleRange, Scaling, ValueKind,
     };
 
     use super::{Native, Tuple, tuple, xisf_tuples};
@@ -609,8 +609,12 @@ mod diff {
             .collect()
     }
 
-    /// Every position of `bytes`, read at `Limits::default()`: its header and samples.
-    fn read(bytes: &[u8]) -> Result<Vec<(Header, Native)>, String> {
+    /// The reader of [`read`], kept to fetch the property blocks its headers describe.
+    type Rereader<'a> = Reader<astroframe::Seekable<Cursor<&'a [u8]>>>;
+
+    /// Every position of `bytes`, read at `Limits::default()`: its header and samples, and the
+    /// reader, which fetches what the headers describe.
+    fn read(bytes: &[u8]) -> Result<(Vec<(Header, Native)>, Rereader<'_>), String> {
         let mut reader = Reader::seekable(Cursor::new(bytes)).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         while reader.next_image().map_err(|e| e.to_string())? {
@@ -618,7 +622,21 @@ mod diff {
             let samples = reader.read_samples().map_err(|e| e.to_string())?;
             out.push((header, Native::from(samples)));
         }
-        Ok(out)
+        Ok((out, reader))
+    }
+
+    /// Every property block `document` describes, fetched by the reader whose headers it was
+    /// described from: a block-valued property compares by its bytes.
+    fn fetch(reader: &mut Rereader<'_>, document: &mut Document) -> Result<(), String> {
+        reader
+            .read_property_blocks(document.properties_mut())
+            .map_err(|e| e.to_string())?;
+        for image in document.images_mut() {
+            reader
+                .read_property_blocks(image.properties_mut())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// The differences between `planned`, the document a FITS plan states, and the file
@@ -663,8 +681,8 @@ mod diff {
                 what,
             })
         };
-        let positions = match read(bytes) {
-            Ok(positions) => positions,
+        let (positions, mut reader) = match read(bytes) {
+            Ok(read) => read,
             Err(error) => {
                 push(
                     Loss::Lost,
@@ -695,6 +713,14 @@ mod diff {
                 );
                 return out;
             }
+        }
+        if let Err(error) = fetch(&mut reader, &mut reread) {
+            push(
+                Loss::Lost,
+                Category::Properties,
+                Address::Document,
+                format!("a property block does not fetch: {error}"),
+            );
         }
         if positions.len() != planned.images().len() {
             push(
@@ -1268,8 +1294,9 @@ mod diff {
         "XISF:OutputHints",
     ];
 
-    /// A property as the reread compares it: (id, type, value, format, comment), a block value
-    /// by its bytes, dimensions and byte order.
+    /// A property as the reread compares it: (id, type, value, format, comment), the type as
+    /// [`PropertyType::classify`] reads its name, and a block value by its bytes, dimensions
+    /// and byte order: the property-blocks design's lossless copy.
     fn property(p: &Property) -> String {
         let value = match p.value() {
             PropertyValue::Text(text) => format!("text {text:?}"),
@@ -1286,7 +1313,7 @@ mod diff {
         format!(
             "{} {:?} {value} {:?} {:?}",
             p.id(),
-            p.property_type(),
+            PropertyType::classify(p.property_type().as_str()),
             p.format(),
             p.comment()
         )

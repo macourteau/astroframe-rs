@@ -23,7 +23,7 @@ use super::wire::{self, element};
 use crate::header::{ImageType, Orientation};
 use crate::keyword_text::escape;
 use crate::metadata::{
-    Cfa, Keyword, Property, PropertyType, Resolution, ResolutionUnit, ValueKind,
+    BlockBytes, Cfa, Keyword, Property, PropertyType, Resolution, ResolutionUnit, ValueKind,
 };
 
 /// The emitter's nesting depth: the root, `Image` or `Metadata`, `Property`, `Data`.
@@ -247,11 +247,11 @@ pub(crate) struct Stored {
     pub(crate) checksum: Option<(&'static str, u64)>,
 }
 
-/// What a held pixel block's bytes decided once it was stored: its stored size, whether it is
-/// stored with its `compression` attribute, and each subblock's stored and uncompressed
-/// length; and, for an embedded block, the stored bytes its text encodes. An unshuffled block
-/// that did not shrink is stored plain, without one; a shuffled block keeps it whatever its
-/// subblocks became.
+/// What a block's bytes decided once it was stored, pixel or property: its stored size,
+/// whether it is stored with its `compression` attribute, and each subblock's stored and
+/// uncompressed length; and, for an embedded or inline block, the stored bytes its text
+/// encodes. An unshuffled block that did not shrink is stored plain, without one; a shuffled
+/// block keeps it whatever its subblocks became.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Decided<'a> {
     pub(crate) size: u64,
@@ -260,9 +260,29 @@ pub(crate) struct Decided<'a> {
     pub(crate) digest: Option<&'a str>,
     /// The `c,u` pair of each subblock, in order; one pair for a block of one subblock.
     pub(crate) subblocks: &'a [(u64, u64)],
-    /// The stored subblocks, in order: what an embedded block's text encodes. Empty for an
-    /// attached block, and for a header rendered to be measured without its text.
-    pub(crate) segments: &'a [Vec<u8>],
+    /// What an embedded or inline block's text encodes.
+    pub(crate) text: Text<'a>,
+}
+
+/// The stored bytes a block's text encodes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Text<'a> {
+    /// The stored subblocks, in order. Empty for an attached block, and for a header rendered
+    /// to be measured without its text.
+    Segments(&'a [Vec<u8>]),
+    /// A block stored as it is: a property block under no codec, encoded from the
+    /// description's own bytes, which are never copied.
+    Bytes(&'a [u8]),
+}
+
+/// What the stored blocks of a unit decided, each list in file order: every property block,
+/// inline, embedded or attached, in the order of [`Header::property_blocks`], then each image's
+/// pixel block. A block with no entry renders as the plan states it, uncompressed, with no
+/// digest and no text.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Blocks<'a> {
+    pub(crate) properties: &'a [Decided<'a>],
+    pub(crate) pixels: &'a [Decided<'a>],
 }
 
 /// The generated properties a unit's stored blocks decide.
@@ -328,6 +348,12 @@ pub(crate) enum ItemValue {
         stored: Stored,
         dimensions: Dimensions,
         big_endian: bool,
+        /// The compression the block is stored under, as the plan resolved it: the codec and
+        /// level in force, unshuffled, with an unshuffled block's subblock size. `None` for an
+        /// empty block, and when the options compress nothing.
+        coding: Option<crate::write::Compression>,
+        /// The block's bytes, the description's own, shared.
+        bytes: BlockBytes,
     },
 }
 
@@ -395,42 +421,50 @@ impl Header {
     pub(crate) fn attachments(&self) -> Vec<u64> {
         let pixels = self.images.iter().map(|image| &image.block);
         self.property_blocks()
-            .map(|(stored, _)| stored)
+            .map(|(stored, _, _)| stored)
             .chain(pixels)
             .filter(|stored| matches!(stored.location, Location::Attachment))
             .map(|stored| stored.bytes)
             .collect()
     }
 
-    /// Every block a property stores, with its property, in file order.
-    pub(crate) fn property_blocks(&self) -> impl Iterator<Item = (&Stored, &Property)> {
+    /// Every block a property stores, in file order: its stored form, the compression it is
+    /// stored under, and its bytes.
+    pub(crate) fn property_blocks(
+        &self,
+    ) -> impl Iterator<Item = (&Stored, Option<crate::write::Compression>, &BlockBytes)> {
         let images = self.images.iter().flat_map(|image| &image.properties);
         self.metadata
             .iter()
             .chain(images)
             .filter_map(|p| match &p.value {
-                ItemValue::Block { stored, .. } => Some((stored, &p.property)),
+                ItemValue::Block {
+                    stored,
+                    coding,
+                    bytes,
+                    ..
+                } => Some((stored, *coding, bytes)),
                 ItemValue::Text => None,
             })
     }
 
     /// The header, appended to `out`: `XISF:CreationTime` as `time`, and the attached blocks at
-    /// `positions`, in the file order of [`attachments`](Self::attachments). `decided` is
-    /// empty for a header written at open, whose blocks are uncompressed, and otherwise holds
-    /// what each pixel block's bytes decided, in order: its stored size, its `compression`, its
-    /// digest and, embedded, the stored bytes its text encodes. A header written at open states
-    /// no digest, and the openers admit no unit whose blocks carry one on that path, nor one
-    /// whose blocks are embedded.
+    /// `positions`, in the file order of [`attachments`](Self::attachments). `decided` holds
+    /// what each block's bytes decided: its stored size, its `compression`, its digest and,
+    /// inline or embedded, the stored bytes its text encodes. A header written at open has no
+    /// pixel block's, its blocks being uncompressed and undigested, and every property block's
+    /// as it is, the openers admitting no unit whose blocks carry a digest or a codec on that
+    /// path, nor one whose pixel blocks are embedded.
     pub(crate) fn render(
         &self,
         time: SystemTime,
         positions: &[u64],
-        decided: &[Decided<'_>],
+        decided: Blocks<'_>,
         out: &mut Vec<u8>,
     ) {
         let properties = self
             .property_blocks()
-            .filter(|(stored, _)| matches!(stored.location, Location::Attachment))
+            .filter(|(stored, _, _)| matches!(stored.location, Location::Attachment))
             .count();
         let mut render = Render {
             out,
@@ -440,17 +474,27 @@ impl Header {
             decided,
             image: 0,
             block: None,
+            property_block: 0,
+            property_decided: None,
         };
         walk(self, &time_point(time), &mut render);
     }
 
     /// `XISF:CompressionCodecs` and `XISF:CompressionLevel` as the stored blocks `decided`
     /// state them: the distinct spellings of the blocks stored with a `compression` attribute,
-    /// in order of first use, and neither property when no block is.
-    pub(crate) fn settle_codecs(&mut self, decided: &[Decided<'_>]) {
+    /// in order of first use in the file, property blocks first, and neither property when no
+    /// block is.
+    pub(crate) fn settle_codecs(&mut self, decided: Blocks<'_>) {
         let mut spellings: Vec<String> = Vec::new();
-        for (image, d) in self.images.iter().zip(decided) {
-            if let (Some((name, shuffled, _)), true) = (image.block.codec, d.coded) {
+        let properties = self.property_blocks().map(|(stored, _, _)| stored);
+        let blocks = properties.zip(decided.properties).chain(
+            self.images
+                .iter()
+                .map(|image| &image.block)
+                .zip(decided.pixels),
+        );
+        for (stored, d) in blocks {
+            if let (Some((name, shuffled, _)), true) = (stored.codec, d.coded) {
                 let suffix = if shuffled { wire::codec::SHUFFLED } else { "" };
                 let spelling = format!("{name}{suffix}");
                 if !spellings.contains(&spelling) {
@@ -493,6 +537,9 @@ trait Emit {
     /// An `Image` element begins: the pixel block the calls up to the next one name with
     /// `pixels` is its own.
     fn image(&mut self);
+    /// A block-valued `Property` element begins: the property block the calls up to the next
+    /// one name without `pixels` is its own.
+    fn property_block(&mut self);
     /// `compression` and `subblocks`, whose stored lengths a block's bytes decide.
     fn coding(&mut self, stored: &Stored, pixels: bool);
     /// `checksum`, whose digest a block's bytes decide.
@@ -601,7 +648,10 @@ fn property_element<E: Emit>(e: &mut E, item: &PropertyItem) {
             stored,
             dimensions,
             big_endian,
+            coding: _,
+            bytes: _,
         } => {
+            e.property_block();
             if let Some(format) = p.format() {
                 e.attribute("format", format);
             }
@@ -879,6 +929,8 @@ impl Emit for Length {
 
     fn image(&mut self) {}
 
+    fn property_block(&mut self) {}
+
     fn coding(&mut self, stored: &Stored, _pixels: bool) {
         let Some((codec, shuffled, item)) = stored.codec else {
             return;
@@ -942,12 +994,26 @@ struct Render<'a> {
     /// follow every property block.
     property: usize,
     pixel: usize,
-    /// What each pixel block's bytes decided, in order; empty for a header written at open.
-    decided: &'a [Decided<'a>],
-    /// The next `Image` element's index into `decided`.
+    /// What each block's bytes decided, in order.
+    decided: Blocks<'a>,
+    /// The next `Image` element's index into the pixel blocks' list.
     image: usize,
     /// What the pixel block of the `Image` element being written decided.
     block: Option<Decided<'a>>,
+    /// The next block-valued `Property` element's index into the property blocks' list.
+    property_block: usize,
+    /// What the block of the `Property` element being written decided.
+    property_decided: Option<Decided<'a>>,
+}
+
+impl<'a> Render<'a> {
+    /// What the block a call names decided: the image's pixel block, or the property's.
+    fn current(&self, pixels: bool) -> Option<Decided<'a>> {
+        match pixels {
+            true => self.block,
+            false => self.property_decided,
+        }
+    }
 }
 
 impl Emit for Render<'_> {
@@ -990,9 +1056,8 @@ impl Emit for Render<'_> {
         let at = *next;
         let position = self.positions.get(at).copied().unwrap_or(0);
         *next += 1;
-        // A held pixel block is as long as it was stored.
-        let block = self.block.filter(|_| pixels);
-        let size = block.map_or(size, |d| d.size);
+        // A stored block is as long as it was stored.
+        let size = self.current(pixels).map_or(size, |d| d.size);
         let text = format!("{}{position}:{size}", wire::location::ATTACHMENT);
         self.attribute("location", &text);
     }
@@ -1002,13 +1067,18 @@ impl Emit for Render<'_> {
     /// one subblock, `subblocks`, each pair as it was stored. A header written at open holds
     /// uncompressed blocks only.
     fn image(&mut self) {
-        self.block = self.decided.get(self.image).copied();
+        self.block = self.decided.pixels.get(self.image).copied();
         self.image += 1;
+    }
+
+    fn property_block(&mut self) {
+        self.property_decided = self.decided.properties.get(self.property_block).copied();
+        self.property_block += 1;
     }
 
     fn coding(&mut self, stored: &Stored, pixels: bool) {
         let (Some((name, shuffled, item)), Some(decided @ Decided { coded: true, .. })) =
-            (stored.codec, self.block.filter(|_| pixels))
+            (stored.codec, self.current(pixels))
         else {
             return;
         };
@@ -1023,24 +1093,28 @@ impl Emit for Render<'_> {
         }
     }
 
-    /// `checksum`, `name:digest`, for a held pixel block whose bytes were digested.
+    /// `checksum`, `name:digest`, for a stored block whose bytes were digested.
     fn checksum(&mut self, stored: &Stored, pixels: bool) {
         if let (
             Some((name, _)),
             Some(Decided {
                 digest: Some(hex), ..
             }),
-        ) = (stored.checksum, self.block.filter(|_| pixels))
+        ) = (stored.checksum, self.current(pixels))
         {
             self.attribute("checksum", &format!("{name}:{hex}"));
         }
     }
 
-    /// An embedded pixel block's text, encoded from its stored subblocks. A block whose
-    /// segments are not given renders none, as a header measured without its text does.
+    /// An embedded or inline block's text, encoded from what it was stored as. A block whose
+    /// bytes are not given renders none, as a header measured without its text does.
     fn text(&mut self, encoding: Encoding, _bytes: u64, pixels: bool) {
-        if let Some(block) = self.block.filter(|_| pixels) {
-            encoded(encoding, block.segments, self.out);
+        match self.current(pixels).map(|block| block.text) {
+            Some(Text::Segments(segments)) => {
+                encoded(encoding, segments.iter().map(Vec::as_slice), self.out);
+            }
+            Some(Text::Bytes(bytes)) => encoded(encoding, std::iter::once(bytes), self.out),
+            None => {}
         }
     }
 
@@ -1054,11 +1128,11 @@ impl Emit for Render<'_> {
 /// `segments`, concatenated, as `encoding`'s text appended to `out` (§10.3): Base64 in the
 /// standard alphabet with padding and no line break, each group of three bytes whole whatever
 /// segment boundary it straddles, or lowercase Base16.
-fn encoded(encoding: Encoding, segments: &[Vec<u8>], out: &mut Vec<u8>) {
+fn encoded<'s>(encoding: Encoding, segments: impl Iterator<Item = &'s [u8]>, out: &mut Vec<u8>) {
     match encoding {
         Encoding::Base16 => {
             const DIGITS: &[u8; 16] = b"0123456789abcdef";
-            for byte in segments.iter().flatten() {
+            for byte in segments.flatten() {
                 out.push(DIGITS[usize::from(byte >> 4)]);
                 out.push(DIGITS[usize::from(byte & 0xf)]);
             }
@@ -1067,7 +1141,7 @@ fn encoded(encoding: Encoding, segments: &[Vec<u8>], out: &mut Vec<u8>) {
             let mut group = [0u8; 3];
             let mut held = 0;
             for segment in segments {
-                let mut rest = segment.as_slice();
+                let mut rest = segment;
                 if held > 0 {
                     let take = (3 - held).min(rest.len());
                     group[held..held + take].copy_from_slice(&rest[..take]);
@@ -1486,7 +1560,12 @@ mod tests {
         assert_eq!((length.attachments, length.elements), (1, 3));
         assert_eq!(length.bound(), Some(text.len() as u64 + 20));
         let mut out = Vec::new();
-        header.render(SystemTime::UNIX_EPOCH, &[12345], &[], &mut out);
+        header.render(
+            SystemTime::UNIX_EPOCH,
+            &[12345],
+            Blocks::default(),
+            &mut out,
+        );
         assert_eq!(
             out,
             text.replace("attachment::", "attachment:12345:").as_bytes()
@@ -1526,12 +1605,14 @@ mod tests {
             crate::metadata::ByteOrder::Big,
         );
         let block = PropertyItem {
-            property: Property::new("B", PropertyType::UI16Vector, "").with_bytes(bytes),
+            property: Property::new("B", PropertyType::UI16Vector, "").with_bytes(bytes.clone()),
             comment: true,
             value: ItemValue::Block {
                 stored: plain(4),
                 dimensions: Dimensions::Vector(2),
                 big_endian: true,
+                coding: None,
+                bytes: bytes.clone(),
             },
         };
         let mut picture = image(plain(1000));
@@ -1562,7 +1643,12 @@ mod tests {
         let length = header.length();
         let positions = [100_000, 7, 1_000_000_000];
         let mut out = Vec::new();
-        header.render(SystemTime::UNIX_EPOCH, &positions, &[], &mut out);
+        header.render(
+            SystemTime::UNIX_EPOCH,
+            &positions,
+            Blocks::default(),
+            &mut out,
+        );
         let digits: u64 = positions.iter().map(|&p| digits(p)).sum();
         assert_eq!(out.len() as u64, length.bytes + digits);
         let image = "<Image geometry=\"10:50:1\" sampleFormat=\"UInt16\" bounds=\"-0:65535\" \
@@ -1608,6 +1694,12 @@ mod tests {
                 stored,
                 dimensions: Dimensions::Vector(5),
                 big_endian: true,
+                coding: None,
+                bytes: crate::metadata::BlockBytes::new(
+                    vec![0; 10],
+                    BlockDimensions::Vector { length: 5 },
+                    crate::metadata::ByteOrder::Big,
+                ),
             },
         };
         let mut length = Length::default();
