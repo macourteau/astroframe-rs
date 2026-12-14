@@ -9,20 +9,81 @@
 //! of this crate, so it runs in a build with `write` and `fits` alone; this crate's reread is
 //! added where `read` is on. Every record of every header parses under Appendix A.
 //!
-//! The XISF sets are the codecs': every codec with and without shuffling over every sample
-//! format, compressible and random samples, each supply; the zlib level sweep; and the two
-//! criteria a sweep assumes, *Every level decodes to the input, and the level property states
-//! it* and *A swept option changes only what it owns*; and the subblock set, every
+//! The XISF sets are the core product, every coding, digest, byte order, storage, location,
+//! format and channel count, each digest checked against one the test computes itself over the
+//! stored bytes; the sink and supply set; the zlib level sweep (and zstd's under `libzstd`);
+//! and the two criteria a sweep assumes, *Every level decodes to the input, and the level
+//! property states it* and *A swept option changes only what it owns*; the subblock set, every
 //! `Subblocks` value on each compressed spelling, with the named split shapes no set reaches,
-//! the criterion *A stated subblock size is honoured exactly*; and the checksum set, each
-//! digest on each coding, which checks every `checksum` attribute against a digest the test
-//! computes itself over the stored bytes. Each unit the query and the write are compared on is
-//! written on both sink kinds, a seekable one reserving the header a compressed or checksummed
-//! unit writes last. They reread every unit, so they need `read`.
+//! the criterion *A stated subblock size is honoured exactly*; the alignment set; and the
+//! inline threshold set with the property-block cases. Each unit the query and the write are
+//! compared on is written on both sink kinds, a seekable one reserving the header a compressed
+//! or checksummed unit writes last. They reread every unit, so they need `read`. One unit's
+//! writing and checking is `tests/common/xisf_units.rs`, which `tests/xisf_codings.rs` shares
+//! for the codec and checksum sets, outside the matrix's table.
 
 #![cfg(feature = "write")]
 
 mod common;
+
+/// The units of each set of § Options → The test matrix, as the table states them for a build
+/// that computes every digest. Each set's test asserts its count against its figure here.
+#[allow(dead_code)] // a build without a format or `read` runs only some of the sets
+mod units {
+    /// 7 spellings × 6 checksums × 2 byte orders × 2 storages × 3 locations × 6 formats × 3
+    /// channel counts, 5 spellings without `libzstd`.
+    pub const CORE: usize = if cfg!(feature = "libzstd") {
+        9_072
+    } else {
+        6_480
+    };
+    /// 7 values × 6 compressed spellings × 2 digests × 2 locations × 2 sinks × 2 formats, 4
+    /// spellings without `libzstd`.
+    pub const SUBBLOCKS: usize = if cfg!(feature = "libzstd") { 672 } else { 448 };
+    /// 6 alignments × 3 header layout modes × 2 image counts.
+    pub const ALIGNMENT: usize = 36;
+    /// 3 thresholds × 5 block lengths × 3 locations × compression on and off.
+    pub const INLINE_THRESHOLD: usize = 90;
+    /// Each zlib level × 2 shapes.
+    pub const ZLIB_LEVELS: usize = 18;
+    /// Each zstd level × 2 shapes, under `libzstd` only.
+    pub const ZSTD_LEVELS: usize = if cfg!(feature = "libzstd") { 38 } else { 0 };
+    /// 2 sinks × 3 supplies × the 14 residency rows the set writes.
+    pub const SINKS_AND_SUPPLIES: usize = 84;
+    /// 3 layouts × 3 image counts × 3 kinds of document keywords × 2 checksum × 2 sinks × 2
+    /// supplies.
+    pub const FITS_PRODUCT: usize = 216;
+    /// 9 formats × 2 checksum × 2 sinks.
+    pub const FITS_FORMATS: usize = 36;
+
+    /// The sets total between 10,000 and 11,000 units under `libzstd` and about 7,400 in the
+    /// default lane. The FITS cards set, both paddings over the card boundary sweep, is not in
+    /// that figure: the table states it as twice the sweep, which is about 10,200 cases on its
+    /// own, and the stated totals are the other sets' sum.
+    #[cfg(all(
+        feature = "read",
+        feature = "fits",
+        feature = "xisf",
+        feature = "checksum"
+    ))]
+    #[test]
+    fn the_sets_total_what_the_table_states() {
+        let total = CORE
+            + SUBBLOCKS
+            + ALIGNMENT
+            + INLINE_THRESHOLD
+            + ZLIB_LEVELS
+            + ZSTD_LEVELS
+            + SINKS_AND_SUPPLIES
+            + FITS_PRODUCT
+            + FITS_FORMATS;
+        if cfg!(feature = "libzstd") {
+            assert!((10_000..=11_000).contains(&total), "{total} units");
+        } else {
+            assert!((7_300..=7_500).contains(&total), "{total} units");
+        }
+    }
+}
 
 #[cfg(feature = "fits")]
 mod fits {
@@ -425,7 +486,7 @@ mod fits {
                 }
             }
         }
-        assert_eq!(units, 216);
+        assert_eq!(units, super::units::FITS_PRODUCT);
         assert!(
             unmoved > 0,
             "no unit of the product has a Strict plan without Conformance"
@@ -546,7 +607,7 @@ mod fits {
                 }
             }
         }
-        assert_eq!(units, 36);
+        assert_eq!(units, super::units::FITS_FORMATS);
     }
 
     // ------------------------------------------------------------------ the FITS cards
@@ -682,115 +743,19 @@ mod fits {
 #[cfg(all(feature = "xisf", feature = "read"))]
 mod xisf {
     use std::io::Cursor;
-    use std::time::{Duration, UNIX_EPOCH};
 
     use astroframe::{
         BlockLocation, ByteOrder, Checksum, Codec, Compression, Document, Effect, FeedOrder,
-        Finding, Format, ImageSpec, Limits, PixelStorage, SampleFormat, SampleRange, SinkKind,
-        Subblocks, Subject, WriteOptions, WritePlan,
+        Finding, ImageSpec, Limits, PixelStorage, SampleFormat, SinkKind, Subblocks, Subject,
+        WriteOptions, WritePlan,
     };
 
     use super::common::agree::assert_query_and_write_agree_on;
     use super::common::roundtrip::{Native, assert_same_samples};
+    use super::common::xisf_units::*;
     use super::common::xml::assert_xisf_header_parses;
 
-    /// The sink kinds every unit the query and the write are compared on is written on.
-    const BOTH: &[SinkKind] = &[SinkKind::Sequential, SinkKind::Seekable];
-
     // ------------------------------------------------------------------ the axes
-
-    /// Each digest by the primary spelling of Table 9, which §10.5 writes in a `checksum`
-    /// attribute: a table, not the writer's `Checksum::as_str`.
-    const DIGESTS: [(Checksum, &str); 5] = [
-        (Checksum::Sha1, "sha-1"),
-        (Checksum::Sha256, "sha-256"),
-        (Checksum::Sha512, "sha-512"),
-        (Checksum::Sha3_256, "sha3-256"),
-        (Checksum::Sha3_512, "sha3-512"),
-    ];
-
-    /// No compression, then each codec this build writes, with and without shuffling: five
-    /// spellings with "none" in a build without `libzstd`.
-    #[cfg(not(feature = "libzstd"))]
-    const CODINGS: [Option<(Codec, bool)>; 5] = [
-        None,
-        Some((Codec::Zlib, false)),
-        Some((Codec::Zlib, true)),
-        Some((Codec::Lz4, false)),
-        Some((Codec::Lz4, true)),
-    ];
-
-    /// No compression, then each codec this build writes, with and without shuffling: seven
-    /// spellings with "none" under `libzstd`, whose zstd rows are reread through the reader's
-    /// `ruzstd` decoder under the default `Limits`.
-    #[cfg(feature = "libzstd")]
-    const CODINGS: [Option<(Codec, bool)>; 7] = [
-        None,
-        Some((Codec::Zlib, false)),
-        Some((Codec::Zlib, true)),
-        Some((Codec::Lz4, false)),
-        Some((Codec::Lz4, true)),
-        Some((Codec::Zstd, false)),
-        Some((Codec::Zstd, true)),
-    ];
-
-    /// The core product's units: 9,072 under `libzstd`, 6,480 without it, where the build
-    /// computes every digest; a sixth of that without `checksum`.
-    #[cfg(not(feature = "libzstd"))]
-    const CORE_UNITS: usize = 6_480;
-
-    /// The core product's units: 9,072 under `libzstd`, 6,480 without it, where the build
-    /// computes every digest; a sixth of that without `checksum`.
-    #[cfg(feature = "libzstd")]
-    const CORE_UNITS: usize = 9_072;
-
-    /// The subblock set's units: 672 under `libzstd`, 448 without it, where the build
-    /// computes SHA-1; half of that without `checksum`.
-    #[cfg(not(feature = "libzstd"))]
-    const SUBBLOCK_UNITS: usize = 448;
-
-    /// The subblock set's units: 672 under `libzstd`, 448 without it, where the build
-    /// computes SHA-1; half of that without `checksum`.
-    #[cfg(feature = "libzstd")]
-    const SUBBLOCK_UNITS: usize = 672;
-
-    const FORMATS: [SampleFormat; 9] = [
-        SampleFormat::U8,
-        SampleFormat::U16,
-        SampleFormat::U32,
-        SampleFormat::U64,
-        SampleFormat::I16,
-        SampleFormat::I32,
-        SampleFormat::I64,
-        SampleFormat::F32,
-        SampleFormat::F64,
-    ];
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Samples {
-        /// A slow ramp, which every codec shrinks.
-        Ramp,
-        /// Seeded random bits, which no codec shrinks: the raw fallback's fixture.
-        Random,
-    }
-
-    const SAMPLES: [Samples; 2] = [Samples::Ramp, Samples::Random];
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Supply {
-        Whole,
-        /// `write_at` in runs of seven samples.
-        Runs,
-    }
-
-    const SUPPLIES: [Supply; 2] = [Supply::Whole, Supply::Runs];
-
-    /// Each place a pixel block is stored (§10.3).
-    const LOCATIONS: [BlockLocation; 3] = [
-        BlockLocation::Attachment,
-        BlockLocation::EmbeddedBase64,
-        BlockLocation::EmbeddedBase16,
-    ];
 
     /// The `XISF:CompressionLevel` of zlib levels 1 to 9, as §11.4.2's 1 to 100 scale puts
     /// them: a table, not the writer's formula.
@@ -806,212 +771,7 @@ mod xisf {
         (9, "100"),
     ];
 
-    // ------------------------------------------------------------------ one unit
-
-    fn options() -> WriteOptions {
-        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        WriteOptions::new(Format::Xisf).with_creation_time(time)
-    }
-
-    /// A `width × height × channels` image of `format` that writes under `Strict`: a signed
-    /// one states its Table 11 pair, which XISF stores unsigned, and a float one its range.
-    fn spec(format: SampleFormat, width: u32, height: u32, channels: u32) -> ImageSpec {
-        let spec = ImageSpec::new(width, height, channels, format).expect("sizes");
-        let bzero = match format {
-            SampleFormat::I16 => Some(32768.0),
-            SampleFormat::I32 => Some(2_147_483_648.0),
-            SampleFormat::I64 => Some(9_223_372_036_854_775_808.0),
-            _ => None,
-        };
-        let mut spec = match bzero {
-            Some(bzero) => spec
-                .with_fits_scaling(1.0, bzero)
-                .expect("the Table 11 pair"),
-            None => spec,
-        };
-        if matches!(format, SampleFormat::F32 | SampleFormat::F64) {
-            spec.bounds = SampleRange::new(0.0, 1.0);
-        }
-        spec
-    }
-
-    fn coded(coding: Option<(Codec, bool)>) -> WriteOptions {
-        match coding {
-            None => options(),
-            Some((codec, shuffle)) => {
-                options().with_compression(Compression::new(codec).with_shuffle(shuffle))
-            }
-        }
-    }
-
-    /// `count` samples of `format`: the ramp, or random bits from a seeded generator.
-    fn samples(format: SampleFormat, count: usize, kind: Samples, seed: u64) -> Native {
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let values: Vec<u64> = (0..count as u64)
-            .map(|i| match kind {
-                Samples::Ramp => i / 4,
-                Samples::Random => {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    state
-                }
-            })
-            .collect();
-        match format {
-            SampleFormat::U8 => Native::U8(values.iter().map(|&v| v as u8).collect()),
-            SampleFormat::U16 => Native::U16(values.iter().map(|&v| v as u16).collect()),
-            SampleFormat::U32 => Native::U32(values.iter().map(|&v| v as u32).collect()),
-            SampleFormat::U64 => Native::U64(values),
-            SampleFormat::I16 => Native::I16(values.iter().map(|&v| v as i16).collect()),
-            SampleFormat::I32 => Native::I32(values.iter().map(|&v| v as i32).collect()),
-            SampleFormat::I64 => Native::I64(values.iter().map(|&v| v as i64).collect()),
-            SampleFormat::F32 => Native::F32(match kind {
-                Samples::Ramp => values.iter().map(|&v| (v as f32).to_bits()).collect(),
-                Samples::Random => values.iter().map(|&v| v as u32).collect(),
-            }),
-            SampleFormat::F64 => Native::F64(match kind {
-                Samples::Ramp => values.iter().map(|&v| (v as f64).to_bits()).collect(),
-                Samples::Random => values,
-            }),
-            other => panic!("not a sample format of the crate: {other:?}"),
-        }
-    }
-
-    /// What the reader hands back for `supplied`: a signed image is stored under its Table 11
-    /// pair, unsigned, its sign bit flipped.
-    fn reread_as(supplied: &Native) -> Native {
-        match supplied {
-            Native::I16(_) | Native::I32(_) | Native::I64(_) => supplied.flipped(),
-            other => other.clone(),
-        }
-    }
-
-    /// The little-endian bytes of `stored` samples: a block as it is stored before any
-    /// shuffle.
-    fn le(stored: &Native) -> Vec<u8> {
-        bytes_of(stored, false)
-    }
-
-    /// The bytes of `stored` samples, each in the byte order asked: the test's own reading of
-    /// §10.4.
-    fn bytes_of(stored: &Native, big: bool) -> Vec<u8> {
-        macro_rules! bytes {
-            ($v:expr) => {
-                $v.iter()
-                    .flat_map(|x| match big {
-                        true => x.to_be_bytes(),
-                        false => x.to_le_bytes(),
-                    })
-                    .collect()
-            };
-        }
-        match stored {
-            Native::U8(v) => v.clone(),
-            Native::U16(v) => bytes!(v),
-            Native::U32(v) | Native::F32(v) => bytes!(v),
-            Native::U64(v) | Native::F64(v) => bytes!(v),
-            other => panic!("{other:?} is not a stored XISF type"),
-        }
-    }
-
-    /// The block `spec` stores `stored` as, before any shuffle: under `Normal` storage each
-    /// pixel's channels one after another, where the samples hold each channel whole, then each
-    /// sample in the byte order asked (§10.4).
-    fn block_bytes(stored: &Native, order: ByteOrder, spec: &ImageSpec) -> Vec<u8> {
-        let channels = spec.channels() as usize;
-        let mut block = stored.clone();
-        if spec.pixel_storage == Some(PixelStorage::Normal) && channels > 1 {
-            let plane = stored.len() / channels;
-            block = Native::empty(stored.format());
-            for j in 0..stored.len() {
-                let at = (j % channels) * plane + j / channels;
-                block.extend(&stored.range(at, at + 1));
-            }
-        }
-        bytes_of(&block, order == ByteOrder::Big)
-    }
-
-    /// The bytes `plan` writes on a sequential sink, each image supplied by `supply`, and the
-    /// final report.
-    fn write(
-        plan: WritePlan,
-        supply: Supply,
-        images: &[Native],
-    ) -> (Vec<u8>, astroframe::WriteReport) {
-        write_to(plan, SinkKind::Sequential, supply, images)
-    }
-
-    /// The bytes `plan` writes on a `sink` of that kind, each image supplied by `supply`, and
-    /// the final report.
-    fn write_to(
-        plan: WritePlan,
-        sink: SinkKind,
-        supply: Supply,
-        images: &[Native],
-    ) -> (Vec<u8>, astroframe::WriteReport) {
-        fn feed<W: std::io::Write>(
-            mut writer: astroframe::Writer<W>,
-            supply: Supply,
-            images: &[Native],
-        ) -> (W, astroframe::WriteReport) {
-            for image in images {
-                match supply {
-                    Supply::Whole => writer
-                        .write_image(image.to_samples().as_slice())
-                        .expect("writes"),
-                    Supply::Runs => {
-                        for from in (0..image.len()).step_by(7) {
-                            let to = image.len().min(from + 7);
-                            let run = image.range(from, to).to_samples();
-                            writer.write_at(from, run.as_slice()).expect("writes");
-                        }
-                    }
-                }
-            }
-            writer.finish().expect("finishes")
-        }
-        match sink {
-            SinkKind::Seekable => {
-                let writer = plan.seekable(Cursor::new(Vec::new())).expect("opens");
-                let (sink, report) = feed(writer, supply, images);
-                (sink.into_inner(), report)
-            }
-            _ => feed(plan.sequential(Vec::new()).expect("opens"), supply, images),
-        }
-    }
-
-    /// This crate's reader rereads each image of `images` by its bits.
-    fn reread(bytes: &[u8], images: &[Native], what: &str) {
-        let mut reader = astroframe::Reader::sequential(Cursor::new(bytes)).expect("reads");
-        for (i, want) in images.iter().enumerate() {
-            assert!(reader.next_image().expect("walks"), "{what}: image {i}");
-            let back = reader.read_samples().expect("samples");
-            assert_same_samples(&back, reread_as(want), &format!("{what}: image {i}"));
-        }
-        assert!(
-            !reader.next_image().expect("walks"),
-            "{what}: an image more"
-        );
-    }
-
-    /// This crate's reader reports, for each image of `bytes`, the storage `document` states:
-    /// `Planar` for an image that states none, as an absent attribute reads.
-    fn reread_storage(bytes: &[u8], document: &Document, what: &str) {
-        let mut reader = astroframe::Reader::sequential(Cursor::new(bytes)).expect("reads");
-        for (i, spec) in document.images().iter().enumerate() {
-            assert!(reader.next_image().expect("walks"), "{what}: image {i}");
-            let header = reader.current_header().expect("a header");
-            let want = spec.pixel_storage.unwrap_or(PixelStorage::Planar);
-            assert_eq!(header.pixel_storage(), Some(want), "{what}: image {i}");
-        }
-    }
-
-    /// The header text of a unit.
-    fn header(bytes: &[u8]) -> &str {
-        let length = u32::from_le_bytes(bytes[8..12].try_into().expect("a length")) as usize;
-        std::str::from_utf8(&bytes[16..16 + length]).expect("UTF-8")
-    }
+    // ------------------------------------------------------------------ what a header states
 
     /// Each `Image` element's `compression` and attached `(position, size)`, in order.
     fn blocks(header: &str) -> Vec<(Option<String>, u64, u64)> {
@@ -1033,22 +793,6 @@ mod xisf {
                 (compression, position, size)
             })
             .collect()
-    }
-
-    /// The value of the `Metadata` property `id`, if the header states it.
-    fn generated<'a>(header: &'a str, id: &str) -> Option<&'a str> {
-        let at = header.find(&format!("<Property id=\"{id}\""))?;
-        let rest = &header[at..];
-        let end = rest
-            .find("/>")
-            .into_iter()
-            .chain(rest.find("</Property>"))
-            .min()?;
-        let element = &rest[..end];
-        if let Some(v) = element.split("value=\"").nth(1) {
-            return Some(&v[..v.find('"').expect("a quote")]);
-        }
-        element.rsplit('>').next()
     }
 
     /// The header with every value a block's bytes decide blanked: each position and stored
@@ -1103,401 +847,7 @@ mod xisf {
                 && f.detail().contains("XISF:Compression"))
     }
 
-    /// One unit of the codec set, asserted: it rereads equal; the report states each stored
-    /// size after `finish`, never above the samples; every block is laid out as the header
-    /// states, an attached one after the header and an embedded one in it; and a block stored
-    /// exactly as long as its samples holds its raw stored form, shuffled where its
-    /// `compression` says so.
-    fn unit(
-        coding: Option<(Codec, bool)>,
-        location: BlockLocation,
-        document: &Document,
-        images: &[Native],
-        supply: Supply,
-        what: &str,
-    ) -> Vec<u8> {
-        let options = coded(coding).with_location(location);
-        let plan = options.plan(document);
-        assert!(!plan.is_refused(), "{what}: {}", plan.report());
-        if supply == Supply::Whole {
-            assert_query_and_write_agree_on(&options, document, images, BOTH, what);
-        }
-        let planned = plan.document().clone();
-        let (bytes, report) = write(plan, supply, images);
-        assert_xisf_header_parses(&bytes, &planned, what);
-        reread(&bytes, images, what);
-        let text = header(&bytes);
-        let mut end = 16 + text.len() as u64;
-        let blocks = stated(&bytes);
-        assert_eq!(blocks.len(), images.len(), "{what}");
-        for (i, (block, image)) in blocks.iter().zip(images).enumerate() {
-            let what = format!("{what}: image {i}");
-            let raw = le(&reread_as(image));
-            let samples = raw.len() as u64;
-            let size = block.size;
-            assert!(block.subblocks.is_none(), "{what}: split");
-            assert_eq!(
-                block.embedded,
-                location != BlockLocation::Attachment,
-                "{what}"
-            );
-            assert_eq!(report.images()[i].stored_bytes(), Some(size), "{what}");
-            assert!(size <= samples, "{what}: {size} stored bytes of {samples}");
-            if let Some(position) = block.position {
-                assert!(position >= end, "{what}: overlaps");
-                end = position + size;
-            }
-            let stored = &block.stored[..];
-            match &block.compression {
-                None => assert_eq!(stored, raw, "{what}: a plain block"),
-                Some(c) if size == samples => {
-                    let item = c.split(':').nth(2);
-                    let want = match item {
-                        Some(n) => super::common::xisf::shuffle(&raw, n.parse().expect("an item")),
-                        None => raw.clone(),
-                    };
-                    assert_eq!(stored, want, "{what}: {c} of its own length is not raw");
-                }
-                Some(_) => {}
-            }
-        }
-        assert_eq!(bytes.len() as u64, end, "{what}: the unit's end");
-        bytes
-    }
-
-    /// An `Image` block as its element states it: `compression`, the `subblocks` pairs and
-    /// `checksum`, and the stored bytes, `size` of them: attached at `position`, or embedded.
-    struct Stated {
-        compression: Option<String>,
-        checksum: Option<String>,
-        /// The `byteOrder` and `pixelStorage` of the `Image` element.
-        byte_order: Option<String>,
-        pixel_storage: Option<String>,
-        subblocks: Option<Vec<(u64, u64)>>,
-        /// Where an attached block begins; `None` for an embedded one.
-        position: Option<u64>,
-        embedded: bool,
-        size: u64,
-        stored: Vec<u8>,
-    }
-
-    /// Each `Image` element's block in the unit `bytes`, in order (§10.3). An attached one is
-    /// `attachment:position:size`, its bytes in the unit. An embedded one is
-    /// `location="embedded"` with no `compression` or `subblocks` of its own and a `Data` child,
-    /// its last child element, that states them and its `encoding` but no `checksum`, and whose
-    /// text is the stored bytes in that encoding as §10.3 spells it: Base64 in the standard
-    /// alphabet with padding and no line break, the text the `base64` crate gives for the bytes
-    /// it decodes to, or lowercase Base16.
-    fn stated(bytes: &[u8]) -> Vec<Stated> {
-        use base64::Engine as _;
-        let options = roxmltree::ParsingOptions {
-            allow_dtd: false,
-            ..roxmltree::ParsingOptions::default()
-        };
-        let text = header(bytes);
-        let tree = roxmltree::Document::parse_with_options(text, options).expect("parses");
-        let number = |n: &str| n.parse::<u64>().expect("a decimal length");
-        let pairs = |list: &str| -> Vec<(u64, u64)> {
-            list.split(':')
-                .map(|pair| {
-                    let (c, u) = pair.split_once(',').expect("c,u");
-                    (number(c), number(u))
-                })
-                .collect()
-        };
-        tree.root_element()
-            .children()
-            .filter(|n| n.has_tag_name("Image"))
-            .map(|image| {
-                let location = image.attribute("location").expect("a location");
-                let checksum = image.attribute("checksum").map(str::to_owned);
-                let byte_order = image.attribute("byteOrder").map(str::to_owned);
-                let pixel_storage = image.attribute("pixelStorage").map(str::to_owned);
-                if location != "embedded" {
-                    let mut parts = location.split(':').skip(1);
-                    let mut next = || parts.next().expect("a part").parse::<u64>().expect("u64");
-                    let (position, size) = (next(), next());
-                    return Stated {
-                        compression: image.attribute("compression").map(str::to_owned),
-                        checksum,
-                        byte_order,
-                        pixel_storage,
-                        subblocks: image.attribute("subblocks").map(pairs),
-                        position: Some(position),
-                        embedded: false,
-                        size,
-                        stored: bytes[position as usize..(position + size) as usize].to_vec(),
-                    };
-                }
-                assert!(image.attribute("compression").is_none(), "{text}");
-                assert!(image.attribute("subblocks").is_none(), "{text}");
-                let data = image.children().rfind(|n| n.is_element()).expect("a child");
-                assert!(data.has_tag_name("Data"), "Data is the last child: {text}");
-                assert!(data.attribute("checksum").is_none(), "{text}");
-                let encoded: String = data.children().filter_map(|n| n.text()).collect();
-                let stored = match data.attribute("encoding") {
-                    Some("base64") => {
-                        let engine = &base64::engine::general_purpose::STANDARD;
-                        let stored = engine.decode(&encoded).expect("standard Base64");
-                        assert_eq!(engine.encode(&stored), encoded, "canonical Base64");
-                        stored
-                    }
-                    Some("hex") => {
-                        let lowercase = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-                        assert!(
-                            encoded.len().is_multiple_of(2) && encoded.bytes().all(lowercase),
-                            "lowercase Base16: {encoded}"
-                        );
-                        (0..encoded.len())
-                            .step_by(2)
-                            .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).expect("hex"))
-                            .collect()
-                    }
-                    other => panic!("an embedded block's encoding: {other:?}"),
-                };
-                Stated {
-                    compression: data.attribute("compression").map(str::to_owned),
-                    checksum,
-                    byte_order,
-                    pixel_storage,
-                    subblocks: data.attribute("subblocks").map(pairs),
-                    position: None,
-                    embedded: true,
-                    size: stored.len() as u64,
-                    stored,
-                }
-            })
-            .collect()
-    }
-
-    /// `piece`, one stored subblock under `codec`, decoded by the codec's own crate to `u`
-    /// bytes: the zlib format through `flate2`, which must reach the stream's end exactly at
-    /// the piece's last byte, and the bare LZ4 block through `lz4_flex`. One stream per
-    /// subblock, whole in its piece.
-    fn decoded(codec: Codec, piece: &[u8], u: u64, what: &str) -> Vec<u8> {
-        match codec {
-            Codec::Zlib => {
-                let mut inflate = flate2::Decompress::new(true);
-                let mut out = vec![0; u as usize + 1];
-                let status = inflate
-                    .decompress(piece, &mut out, flate2::FlushDecompress::Finish)
-                    .expect("a zlib stream");
-                assert_eq!(status, flate2::Status::StreamEnd, "{what}");
-                assert_eq!(inflate.total_in(), piece.len() as u64, "{what}: one stream");
-                out.truncate(inflate.total_out() as usize);
-                out
-            }
-            Codec::Lz4 => lz4_flex::block::decompress(piece, u as usize).expect("a bare block"),
-            Codec::Zstd => zstd_frame(piece, what),
-            other => panic!("{what}: {other:?} is not written in this build"),
-        }
-    }
-
-    /// One zstd frame, the whole of `piece` (§10.6.10), decoded by `ruzstd`.
-    #[cfg(feature = "libzstd")]
-    fn zstd_frame(piece: &[u8], what: &str) -> Vec<u8> {
-        use std::io::Read;
-        let mut source = piece;
-        let mut decoder =
-            ruzstd::decoding::StreamingDecoder::new(&mut source).expect("a zstd frame");
-        let mut out = Vec::new();
-        decoder.read_to_end(&mut out).expect("decodes");
-        drop(decoder);
-        assert!(source.is_empty(), "{what}: one frame, whole in its piece");
-        out
-    }
-
-    /// A build without `libzstd` writes no zstd frame.
-    #[cfg(not(feature = "libzstd"))]
-    fn zstd_frame(_piece: &[u8], what: &str) -> Vec<u8> {
-        panic!("{what}: zstd is not written in this build")
-    }
-
-    /// The block `stored`, of the image whose stored-order bytes are `raw`, against what its
-    /// element states: a block with no `compression` is the plain bytes; otherwise the pairs,
-    /// one for a block that states none, sum to the stored size and to the uncompressed size,
-    /// and each piece is the bytes its pair says, decoded alone where `c < u` and its own
-    /// bytes where `c == u`, against the block in stored order, shuffled where the spelling
-    /// says so by `tests/common`'s own shuffle.
-    fn assert_pieces(codec: Option<Codec>, block: &Stated, stored: &[u8], raw: &[u8], what: &str) {
-        let Some(compression) = &block.compression else {
-            assert!(
-                block.subblocks.is_none(),
-                "{what}: subblocks without compression"
-            );
-            assert_eq!(stored, raw, "{what}: a plain block");
-            return;
-        };
-        let want = match compression.split(':').nth(2) {
-            Some(item) => super::common::xisf::shuffle(raw, item.parse().expect("an item")),
-            None => raw.to_vec(),
-        };
-        let one = [(stored.len() as u64, raw.len() as u64)];
-        let pairs = block.subblocks.as_deref().unwrap_or(&one);
-        let c: u64 = pairs.iter().map(|p| p.0).sum();
-        let u: u64 = pairs.iter().map(|p| p.1).sum();
-        assert_eq!(
-            c, block.size,
-            "{what}: the stored lengths sum to the stored size"
-        );
-        assert_eq!(
-            u,
-            raw.len() as u64,
-            "{what}: the lengths sum to the uncompressed size"
-        );
-        let (mut at, mut from) = (0usize, 0usize);
-        for (k, &(c, u)) in pairs.iter().enumerate() {
-            let what = format!("{what}: subblock {k} of {}", pairs.len());
-            let piece = &stored[at..at + c as usize];
-            let want = &want[from..from + u as usize];
-            assert!(c <= u, "{what}: {c} stored bytes of {u}");
-            if c == u {
-                assert_eq!(piece, want, "{what}: an equal pair holds the raw bytes");
-            } else {
-                let codec = codec.expect("a block that shrank has a codec");
-                assert_eq!(decoded(codec, piece, u, &what), want, "{what}");
-            }
-            at += c as usize;
-            from += u as usize;
-        }
-    }
-
-    /// One unit of the subblock and checksum sets, written on a sequential sink by `supply`: it
-    /// rereads equal, every block is the pieces its element states, a digest asked for is on
-    /// every block as `name:digest`, the lowercase Base16 of a digest of the stored bytes this
-    /// test computes itself, and in `XISF:ChecksumAlgorithms`, and the query and the write
-    /// agree on it when `agree`. The bytes, and each image's stated block.
-    fn subblock_unit(
-        options: &WriteOptions,
-        document: &Document,
-        images: &[Native],
-        supply: Supply,
-        agree: bool,
-        what: &str,
-    ) -> (Vec<u8>, Vec<Stated>) {
-        subblock_unit_on(
-            SinkKind::Sequential,
-            options,
-            document,
-            images,
-            supply,
-            agree,
-            what,
-        )
-    }
-
-    /// [`subblock_unit`] on a `sink` of that kind. An embedded block's stored bytes are the
-    /// text of its `Data` child, decoded, and its digest covers them, never the text.
-    fn subblock_unit_on(
-        sink: SinkKind,
-        options: &WriteOptions,
-        document: &Document,
-        images: &[Native],
-        supply: Supply,
-        agree: bool,
-        what: &str,
-    ) -> (Vec<u8>, Vec<Stated>) {
-        let codec = options.compression.map(|c| c.codec);
-        let plan = options.plan(document);
-        assert!(!plan.is_refused(), "{what}: {}", plan.report());
-        if agree {
-            assert_query_and_write_agree_on(options, document, images, BOTH, what);
-        }
-        let planned = plan.document().clone();
-        let (bytes, report) = write_to(plan, sink, supply, images);
-        assert_xisf_header_parses(&bytes, &planned, what);
-        reread(&bytes, images, what);
-        reread_storage(&bytes, document, what);
-        let blocks = stated(&bytes);
-        let embedded = options.location != BlockLocation::Attachment;
-        assert_eq!(blocks.len(), images.len(), "{what}");
-        for (i, (block, image)) in blocks.iter().zip(images).enumerate() {
-            let what = format!("{what}: image {i}");
-            assert_eq!(block.embedded, embedded, "{what}");
-            assert_eq!(
-                report.images()[i].stored_bytes(),
-                Some(block.size),
-                "{what}"
-            );
-            let stored = &block.stored[..];
-            let spec = &document.images()[i];
-            let raw = block_bytes(&reread_as(image), options.byte_order, spec);
-            assert_pieces(codec, block, stored, &raw, &what);
-            // `byteOrder` is stated for `big` over samples wider than a byte, and no other
-            // (§10.4); `pixelStorage` as the description states it.
-            let wide = image.format().bytes() > 1;
-            let big = options.byte_order == ByteOrder::Big && wide;
-            assert_eq!(block.byte_order.as_deref(), big.then_some("big"), "{what}");
-            let normal = spec.pixel_storage == Some(PixelStorage::Normal);
-            assert_eq!(
-                block.pixel_storage.as_deref(),
-                normal.then_some("Normal"),
-                "{what}"
-            );
-            let want = options.checksum.map(|asked| {
-                let (_, name) = DIGESTS.iter().find(|(c, _)| *c == asked).expect("a digest");
-                super::common::digest::checksum_attr(name, stored)
-            });
-            let got = block.checksum.as_ref().map(|d| format!("checksum=\"{d}\""));
-            assert_eq!(got, want, "{what}: the checksum over the stored bytes");
-        }
-        let algorithm = options.checksum.map(|asked| {
-            DIGESTS
-                .iter()
-                .find(|(c, _)| *c == asked)
-                .expect("a digest")
-                .1
-        });
-        assert_eq!(
-            generated(header(&bytes), "XISF:ChecksumAlgorithms"),
-            algorithm,
-            "{what}"
-        );
-        (bytes, blocks)
-    }
-
     // ------------------------------------------------------------------ the sets
-
-    /// The codec set: 5 codings (7 under `libzstd`) × 3 locations × 9 formats × 2 kinds of
-    /// samples × 2 supplies, 540 units (756), each a 5 × 3 image of three channels. Its named shapes are among them: a
-    /// block in which nothing shrank (random samples, unshuffled and shuffled), and shuffling
-    /// asked of one-byte samples. Every supply of one plan writes the same bytes.
-    #[test]
-    fn the_xisf_codecs() {
-        let mut units = 0;
-        let mut nothing_shrank = 0;
-        let mut one_byte_shuffled = 0;
-        for coding in CODINGS {
-            for location in LOCATIONS {
-                for format in FORMATS {
-                    for kind in SAMPLES {
-                        let case = format!("{coding:?}, {location:?}, {format:?}, {kind:?}");
-                        let document = Document::from(spec(format, 5, 3, 3));
-                        let images = vec![samples(format, 45, kind, format.bytes().into())];
-                        let mut first: Option<Vec<u8>> = None;
-                        for supply in SUPPLIES {
-                            let what = format!("{case}, {supply:?} supply");
-                            let bytes = unit(coding, location, &document, &images, supply, &what);
-                            match &first {
-                                None => first = Some(bytes),
-                                Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
-                            }
-                            units += 1;
-                        }
-                        if coding.is_some() && kind == Samples::Random && format.bytes() > 1 {
-                            nothing_shrank += 1;
-                        }
-                        if coding.is_some_and(|(_, shuffle)| shuffle) && format == SampleFormat::U8
-                        {
-                            one_byte_shuffled += 1;
-                        }
-                    }
-                }
-            }
-        }
-        assert_eq!(units, CODINGS.len() * 108);
-        assert!(nothing_shrank > 0 && one_byte_shuffled > 0);
-    }
 
     /// The core product of § Options → The test matrix: 7 codings under `libzstd` and 5
     /// without × 6 checksums (none and the five algorithms, where the build computes them) × 2
@@ -1567,7 +917,7 @@ mod xisf {
             }
         }
         let checksums = if cfg!(feature = "checksum") { 6 } else { 1 };
-        assert_eq!(units, CORE_UNITS / 6 * checksums);
+        assert_eq!(units, super::units::CORE / 6 * checksums);
         assert_eq!(units, CODINGS.len() * checksums * 2 * 2 * 3 * 6 * 3);
     }
 
@@ -1830,6 +1180,7 @@ mod xisf {
             );
         }
         assert_eq!(units, rows().len() * 6);
+        assert_eq!(units, super::units::SINKS_AND_SUPPLIES);
     }
 
     /// The subblock set: 7 values × 6 compressed spellings under `libzstd` and 4 without × 2
@@ -1944,7 +1295,7 @@ mod xisf {
                 }
             }
         }
-        assert_eq!(units, SUBBLOCK_UNITS / 2 * digests.len());
+        assert_eq!(units, super::units::SUBBLOCKS / 2 * digests.len());
         assert_eq!(units, 7 * (CODINGS.len() - 1) * digests.len() * 2 * 2 * 2);
         assert!(seventy_six > 0, "the 76-subblock case is in the set");
     }
@@ -2031,7 +1382,10 @@ mod xisf {
     /// positions and the level's value.
     #[test]
     fn the_zlib_levels() {
-        assert_eq!(level_sweep(Codec::Zlib, &ZLIB_LEVELS), 18);
+        assert_eq!(
+            level_sweep(Codec::Zlib, &ZLIB_LEVELS),
+            super::units::ZLIB_LEVELS
+        );
     }
 
     /// The `XISF:CompressionLevel` of zstd levels 1 to 19, as §11.4.2's 1 to 100 scale puts
@@ -2064,7 +1418,10 @@ mod xisf {
     #[cfg(feature = "libzstd")]
     #[test]
     fn the_zstd_levels() {
-        assert_eq!(level_sweep(Codec::Zstd, &ZSTD_LEVELS), 38);
+        assert_eq!(
+            level_sweep(Codec::Zstd, &ZSTD_LEVELS),
+            super::units::ZSTD_LEVELS
+        );
     }
 
     /// Under `libzstd`, a zstd block is coded at the level its header states: at levels 1, 3, 9
@@ -2213,53 +1570,6 @@ mod xisf {
             reread(&bytes, &images, &what);
         }
     }
-    /// The checksum set: 5 codings (7 under `libzstd`) × 5 digests × 3 locations × 9 formats ×
-    /// 2 kinds of samples × 2 supplies, 2700 units (3780), each a 5 × 3 image of three channels on a sequential sink. Every
-    /// unit's blocks carry `name:digest` on `Image` over their stored bytes, compressed or raw,
-    /// an embedded block's decoded from its text, checked in `subblock_unit` against a digest
-    /// this test computes. Every supply of one plan writes the same bytes, and every digest and
-    /// location of one coding stores the same block.
-    #[cfg(feature = "checksum")]
-    #[test]
-    fn the_xisf_checksums() {
-        let mut units = 0;
-        for coding in CODINGS {
-            for format in FORMATS {
-                for kind in SAMPLES {
-                    let document = Document::from(spec(format, 5, 3, 3));
-                    let images = vec![samples(format, 45, kind, format.bytes().into())];
-                    let mut blocks: Option<Vec<u8>> = None;
-                    for (location, (digest, name)) in LOCATIONS
-                        .into_iter()
-                        .flat_map(|l| DIGESTS.into_iter().map(move |d| (l, d)))
-                    {
-                        let case =
-                            format!("{coding:?}, {format:?}, {kind:?}, {location:?}, {name}");
-                        let options = coded(coding).with_checksum(digest).with_location(location);
-                        let mut first: Option<Vec<u8>> = None;
-                        for supply in SUPPLIES {
-                            let what = format!("{case}, {supply:?} supply");
-                            let agree = supply == Supply::Whole;
-                            let (bytes, stated) =
-                                subblock_unit(&options, &document, &images, supply, agree, &what);
-                            match &first {
-                                None => first = Some(bytes.clone()),
-                                Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
-                            }
-                            let stored = stated[0].stored.clone();
-                            match &blocks {
-                                None => blocks = Some(stored),
-                                Some(b) => assert!(stored == *b, "{what}: the block moved"),
-                            }
-                            units += 1;
-                        }
-                    }
-                }
-            }
-        }
-        assert_eq!(units, CODINGS.len() * 540);
-    }
-
     #[cfg(feature = "checksum")]
     /// Whether `f` is a finding a digest owns: on the `checksum` setting, or the document
     /// `Note` on the property it generates.
@@ -2517,7 +1827,7 @@ mod xisf {
                 }
             }
         }
-        assert_eq!(units, 36);
+        assert_eq!(units, super::units::ALIGNMENT);
     }
 
     // ------------------------------------------------------------------ property blocks
@@ -2696,7 +2006,7 @@ mod xisf {
                     }
                 }
             }
-            assert_eq!(units, 90);
+            assert_eq!(units, super::super::units::INLINE_THRESHOLD);
         }
 
         /// What a row of the block-value table gives under one setting.

@@ -44,6 +44,10 @@ pub mod generate;
 #[cfg(all(feature = "read", feature = "write"))]
 pub mod agree;
 
+// One XISF unit of the write-side sets, written, reread and checked against its header.
+#[cfg(all(feature = "read", feature = "write", feature = "xisf"))]
+pub mod xisf_units;
+
 use astroframe::{Error, Granularity};
 
 // ------------------------------------------------------------------ grading
