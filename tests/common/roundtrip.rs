@@ -741,7 +741,7 @@ mod diff {
         }
         match target {
             Format::Fits => keywords(planned, &reread, &mut push),
-            _ => xisf_keywords(planned, reports, &reread, &mut push),
+            _ => xisf_keywords(planned, reports, &reread, &names(bytes), &mut push),
         }
         properties(None, planned.properties(), reread.properties(), &mut push);
         // A copy of a generated property is not written, and the writer's own takes its place,
@@ -1098,10 +1098,82 @@ mod diff {
     /// have, and a `BSCALE` or `BZERO` beside flipped samples against the pair the reread's
     /// unsigned type stands for. `CHECKSUM`, `DATASUM`, a valued `CONTINUE` and a `BLANK`
     /// beside flipped samples are never text here.
+    /// The `name` attribute of each `FITSKeyword` under each `Image` of the XISF unit `bytes`,
+    /// in order; `None` where the header does not parse.
+    fn names(bytes: &[u8]) -> Option<Vec<Vec<String>>> {
+        let length = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+        let text = std::str::from_utf8(bytes.get(16..16 + length)?).ok()?;
+        let tree = roxmltree::Document::parse(text).ok()?;
+        let images = tree
+            .root_element()
+            .children()
+            .filter(|n| n.has_tag_name((NAMESPACE, "Image")))
+            .map(|image| {
+                image
+                    .children()
+                    .filter(|n| n.has_tag_name((NAMESPACE, "FITSKeyword")))
+                    .map(|k| k.attribute("name").unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .collect();
+        Some(images)
+    }
+
+    const NAMESPACE: &str = "http://www.pixinsight.com/xisf";
+
+    /// The reread record of each planned keyword of one image, by the `FITSKeyword` it was
+    /// written as: `None` for one written as none. The writer writes a keyword's `name` as
+    /// given, where the reader trims it, so the elements' names are a subsequence of the
+    /// planned names; of the alignments that make them one, the one under which the most
+    /// planned tuples reread unchanged, which settles a name stated more than once. `None`
+    /// where no alignment exists or the reread holds another count of records.
+    fn by_element(
+        list: &[Planned<'_>],
+        elements: &[String],
+        rest: &[Tuple],
+    ) -> Option<Vec<Option<usize>>> {
+        if elements.len() != rest.len() {
+            return None;
+        }
+        let (n, m) = (list.len(), elements.len());
+        // best[i * (m + 1) + j]: the most unchanged tuples aligning list[i..] with
+        // elements[j..], every element taken; `None` where they cannot be aligned.
+        let mut best = vec![None; (n + 1) * (m + 1)];
+        best[n * (m + 1) + m] = Some(0usize);
+        for i in (0..n).rev() {
+            for j in (0..=m).rev() {
+                let skip = best[(i + 1) * (m + 1) + j];
+                let take = (j < m && elements[j] == list[i].keyword.name())
+                    .then(|| best[(i + 1) * (m + 1) + j + 1])
+                    .flatten()
+                    .map(|b| b + usize::from(xisf_tuples([list[i].keyword])[0] == rest[j]));
+                best[i * (m + 1) + j] = skip.max(take);
+            }
+        }
+        best[0]?;
+        let mut out = Vec::with_capacity(n);
+        let mut j = 0;
+        for i in 0..n {
+            let skip = best[(i + 1) * (m + 1) + j];
+            let take = (j < m && elements[j] == list[i].keyword.name())
+                .then(|| best[(i + 1) * (m + 1) + j + 1])
+                .flatten()
+                .map(|b| b + usize::from(xisf_tuples([list[i].keyword])[0] == rest[j]));
+            if take.is_some() && take >= skip {
+                out.push(Some(j));
+                j += 1;
+            } else {
+                out.push(None);
+            }
+        }
+        Some(out)
+    }
+
     fn xisf_keywords(
         planned: &Document,
         reports: &[ImageReport],
         reread: &Document,
+        names: &Option<Vec<Vec<String>>>,
         push: &mut impl FnMut(Loss, Category, Address, String),
     ) {
         let document = planned.keywords();
@@ -1145,9 +1217,15 @@ mod diff {
                     ..Facts::dataless()
                 });
             let rest = xisf_tuples(got);
+            // Matched by content alone, an altered keyword that rereads as a later one's tuple
+            // would take that keyword's record; the elements say which record is whose.
+            let aligned = names
+                .as_ref()
+                .and_then(|n| n.get(i))
+                .and_then(|elements| by_element(&list, elements, &rest));
             let mut at = 0;
             let mut extra = 0;
-            for p in &list {
+            for (n, p) in list.iter().enumerate() {
                 let k = p.keyword;
                 let as_fact = |facts: &Facts, o| match facts.agrees(o, k) {
                     true => Loss::Restated,
@@ -1179,6 +1257,20 @@ mod diff {
                     continue;
                 }
                 let want = xisf_tuples([k]).remove(0);
+                if let Some(aligned) = &aligned {
+                    let what = match aligned[n] {
+                        Some(j) if rest[j] == want => continue,
+                        Some(j) => format!("{want:?} rereads as {:?} on image {i}", rest[j]),
+                        None => format!("{want:?} is not written on image {i}"),
+                    };
+                    push(
+                        Loss::Lost,
+                        Category::Keywords,
+                        Address::Keyword(p.scope, p.position),
+                        what,
+                    );
+                    continue;
+                }
                 match rest[at..].iter().position(|t| *t == want) {
                     Some(k) => {
                         extra += k;
@@ -1192,7 +1284,9 @@ mod diff {
                     ),
                 }
             }
-            extra += rest.len() - at;
+            if aligned.is_none() {
+                extra += rest.len() - at;
+            }
             if extra > 0 {
                 push(
                     Loss::Lost,
