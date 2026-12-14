@@ -3189,7 +3189,7 @@ mod xisf_tests {
             plan
         };
         let samples: Vec<u16> = (0..15u16)
-            .map(|i| SAMPLE ^ i.wrapping_mul(40_503))
+            .map(|i| SAMPLE.wrapping_add(i.wrapping_mul(40_503)))
             .collect();
         let mut writer =
             Writer::from_plan(compressed(), Recording::default(), None, 0).expect("opens");
@@ -3364,7 +3364,7 @@ mod xisf_tests {
             .expect("a held unit writes nothing at open");
         writer.held = vec![0; 38];
         let mixed: Vec<u16> = (0..15u16)
-            .map(|i| SAMPLE ^ i.wrapping_mul(40_503))
+            .map(|i| SAMPLE.wrapping_add(i.wrapping_mul(40_503)))
             .collect();
         errors.push(writer.write_image(SampleSlice::U16(&mixed)));
         assert_eq!(errors.len(), 5);
