@@ -685,8 +685,8 @@ mod xisf {
     use std::time::{Duration, UNIX_EPOCH};
 
     use astroframe::{
-        Checksum, Codec, Compression, Document, Effect, Finding, Format, ImageSpec, Limits,
-        SampleFormat, SampleRange, SinkKind, Subblocks, Subject, WriteOptions, WritePlan,
+        BlockLocation, Checksum, Codec, Compression, Document, Effect, Finding, Format, ImageSpec,
+        Limits, SampleFormat, SampleRange, SinkKind, Subblocks, Subject, WriteOptions, WritePlan,
     };
 
     use super::common::agree::assert_query_and_write_agree_on;
@@ -747,6 +747,13 @@ mod xisf {
     }
 
     const SUPPLIES: [Supply; 2] = [Supply::Whole, Supply::Runs];
+
+    /// Each place a pixel block is stored (§10.3).
+    const LOCATIONS: [BlockLocation; 3] = [
+        BlockLocation::Attachment,
+        BlockLocation::EmbeddedBase64,
+        BlockLocation::EmbeddedBase16,
+    ];
 
     /// The `XISF:CompressionLevel` of zlib levels 1 to 9, as §11.4.2's 1 to 100 scale puts
     /// them: a table, not the writer's formula.
@@ -862,22 +869,46 @@ mod xisf {
         supply: Supply,
         images: &[Native],
     ) -> (Vec<u8>, astroframe::WriteReport) {
-        let mut writer = plan.sequential(Vec::new()).expect("opens");
-        for image in images {
-            match supply {
-                Supply::Whole => writer
-                    .write_image(image.to_samples().as_slice())
-                    .expect("writes"),
-                Supply::Runs => {
-                    for from in (0..image.len()).step_by(7) {
-                        let to = image.len().min(from + 7);
-                        let run = image.range(from, to).to_samples();
-                        writer.write_at(from, run.as_slice()).expect("writes");
+        write_to(plan, SinkKind::Sequential, supply, images)
+    }
+
+    /// The bytes `plan` writes on a `sink` of that kind, each image supplied by `supply`, and
+    /// the final report.
+    fn write_to(
+        plan: WritePlan,
+        sink: SinkKind,
+        supply: Supply,
+        images: &[Native],
+    ) -> (Vec<u8>, astroframe::WriteReport) {
+        fn feed<W: std::io::Write>(
+            mut writer: astroframe::Writer<W>,
+            supply: Supply,
+            images: &[Native],
+        ) -> (W, astroframe::WriteReport) {
+            for image in images {
+                match supply {
+                    Supply::Whole => writer
+                        .write_image(image.to_samples().as_slice())
+                        .expect("writes"),
+                    Supply::Runs => {
+                        for from in (0..image.len()).step_by(7) {
+                            let to = image.len().min(from + 7);
+                            let run = image.range(from, to).to_samples();
+                            writer.write_at(from, run.as_slice()).expect("writes");
+                        }
                     }
                 }
             }
+            writer.finish().expect("finishes")
         }
-        writer.finish().expect("finishes")
+        match sink {
+            SinkKind::Seekable => {
+                let writer = plan.seekable(Cursor::new(Vec::new())).expect("opens");
+                let (sink, report) = feed(writer, supply, images);
+                (sink.into_inner(), report)
+            }
+            _ => feed(plan.sequential(Vec::new()).expect("opens"), supply, images),
+        }
     }
 
     /// This crate's reader rereads each image of `images` by its bits.
@@ -992,16 +1023,18 @@ mod xisf {
 
     /// One unit of the codec set, asserted: it rereads equal; the report states each stored
     /// size after `finish`, never above the samples; every block is laid out as the header
-    /// states; and a block stored exactly as long as its samples holds its raw stored form,
-    /// shuffled where its `compression` says so.
+    /// states, an attached one after the header and an embedded one in it; and a block stored
+    /// exactly as long as its samples holds its raw stored form, shuffled where its
+    /// `compression` says so.
     fn unit(
         coding: Option<(Codec, bool)>,
+        location: BlockLocation,
         document: &Document,
         images: &[Native],
         supply: Supply,
         what: &str,
     ) -> Vec<u8> {
-        let options = coded(coding);
+        let options = coded(coding).with_location(location);
         let plan = options.plan(document);
         assert!(!plan.is_refused(), "{what}: {}", plan.report());
         if supply == Supply::Whole {
@@ -1013,18 +1046,27 @@ mod xisf {
         reread(&bytes, images, what);
         let text = header(&bytes);
         let mut end = 16 + text.len() as u64;
-        for (i, ((compression, position, size), image)) in
-            blocks(text).into_iter().zip(images).enumerate()
-        {
+        let blocks = stated(&bytes);
+        assert_eq!(blocks.len(), images.len(), "{what}");
+        for (i, (block, image)) in blocks.iter().zip(images).enumerate() {
             let what = format!("{what}: image {i}");
             let raw = le(&reread_as(image));
             let samples = raw.len() as u64;
+            let size = block.size;
+            assert!(block.subblocks.is_none(), "{what}: split");
+            assert_eq!(
+                block.embedded,
+                location != BlockLocation::Attachment,
+                "{what}"
+            );
             assert_eq!(report.images()[i].stored_bytes(), Some(size), "{what}");
             assert!(size <= samples, "{what}: {size} stored bytes of {samples}");
-            assert!(position >= end, "{what}: overlaps");
-            end = position + size;
-            let stored = &bytes[position as usize..end as usize];
-            match &compression {
+            if let Some(position) = block.position {
+                assert!(position >= end, "{what}: overlaps");
+                end = position + size;
+            }
+            let stored = &block.stored[..];
+            match &block.compression {
                 None => assert_eq!(stored, raw, "{what}: a plain block"),
                 Some(c) if size == samples => {
                     let item = c.split(':').nth(2);
@@ -1041,46 +1083,101 @@ mod xisf {
         bytes
     }
 
-    /// An attached `Image` block as its element states it: `compression`, the `subblocks`
-    /// pairs, `checksum`, and `(position, size)`.
+    /// An `Image` block as its element states it: `compression`, the `subblocks` pairs and
+    /// `checksum`, and the stored bytes, `size` of them: attached at `position`, or embedded.
     struct Stated {
         compression: Option<String>,
         checksum: Option<String>,
         subblocks: Option<Vec<(u64, u64)>>,
-        position: u64,
+        /// Where an attached block begins; `None` for an embedded one.
+        position: Option<u64>,
+        embedded: bool,
         size: u64,
+        stored: Vec<u8>,
     }
 
-    /// Each `Image` element's block, in order.
-    fn stated(header: &str) -> Vec<Stated> {
+    /// Each `Image` element's block in the unit `bytes`, in order (§10.3). An attached one is
+    /// `attachment:position:size`, its bytes in the unit. An embedded one is
+    /// `location="embedded"` with no `compression` or `subblocks` of its own and a `Data` child,
+    /// its last child element, that states them and its `encoding` but no `checksum`, and whose
+    /// text is the stored bytes in that encoding as §10.3 spells it: Base64 in the standard
+    /// alphabet with padding and no line break, the text the `base64` crate gives for the bytes
+    /// it decodes to, or lowercase Base16.
+    fn stated(bytes: &[u8]) -> Vec<Stated> {
+        use base64::Engine as _;
         let options = roxmltree::ParsingOptions {
             allow_dtd: false,
             ..roxmltree::ParsingOptions::default()
         };
-        let tree = roxmltree::Document::parse_with_options(header, options).expect("parses");
+        let text = header(bytes);
+        let tree = roxmltree::Document::parse_with_options(text, options).expect("parses");
+        let number = |n: &str| n.parse::<u64>().expect("a decimal length");
+        let pairs = |list: &str| -> Vec<(u64, u64)> {
+            list.split(':')
+                .map(|pair| {
+                    let (c, u) = pair.split_once(',').expect("c,u");
+                    (number(c), number(u))
+                })
+                .collect()
+        };
         tree.root_element()
             .children()
             .filter(|n| n.has_tag_name("Image"))
             .map(|image| {
                 let location = image.attribute("location").expect("a location");
-                let mut parts = location.split(':').skip(1);
-                let mut next = || parts.next().expect("a part").parse::<u64>().expect("u64");
-                let (position, size) = (next(), next());
-                let number = |n: &str| n.parse::<u64>().expect("a decimal length");
-                let subblocks = image.attribute("subblocks").map(|list| {
-                    list.split(':')
-                        .map(|pair| {
-                            let (c, u) = pair.split_once(',').expect("c,u");
-                            (number(c), number(u))
-                        })
-                        .collect()
-                });
+                let checksum = image.attribute("checksum").map(str::to_owned);
+                if location != "embedded" {
+                    let mut parts = location.split(':').skip(1);
+                    let mut next = || parts.next().expect("a part").parse::<u64>().expect("u64");
+                    let (position, size) = (next(), next());
+                    return Stated {
+                        compression: image.attribute("compression").map(str::to_owned),
+                        checksum,
+                        subblocks: image.attribute("subblocks").map(pairs),
+                        position: Some(position),
+                        embedded: false,
+                        size,
+                        stored: bytes[position as usize..(position + size) as usize].to_vec(),
+                    };
+                }
+                assert!(image.attribute("compression").is_none(), "{text}");
+                assert!(image.attribute("subblocks").is_none(), "{text}");
+                let data = image
+                    .children()
+                    .filter(|n| n.is_element())
+                    .last()
+                    .expect("a child");
+                assert!(data.has_tag_name("Data"), "Data is the last child: {text}");
+                assert!(data.attribute("checksum").is_none(), "{text}");
+                let encoded: String = data.children().filter_map(|n| n.text()).collect();
+                let stored = match data.attribute("encoding") {
+                    Some("base64") => {
+                        let engine = &base64::engine::general_purpose::STANDARD;
+                        let stored = engine.decode(&encoded).expect("standard Base64");
+                        assert_eq!(engine.encode(&stored), encoded, "canonical Base64");
+                        stored
+                    }
+                    Some("hex") => {
+                        let lowercase = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+                        assert!(
+                            encoded.len() % 2 == 0 && encoded.bytes().all(lowercase),
+                            "lowercase Base16: {encoded}"
+                        );
+                        (0..encoded.len())
+                            .step_by(2)
+                            .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).expect("hex"))
+                            .collect()
+                    }
+                    other => panic!("an embedded block's encoding: {other:?}"),
+                };
                 Stated {
-                    compression: image.attribute("compression").map(str::to_owned),
-                    checksum: image.attribute("checksum").map(str::to_owned),
-                    subblocks,
-                    position,
-                    size,
+                    compression: data.attribute("compression").map(str::to_owned),
+                    checksum,
+                    subblocks: data.attribute("subblocks").map(pairs),
+                    position: None,
+                    embedded: true,
+                    size: stored.len() as u64,
+                    stored,
                 }
             })
             .collect()
@@ -1170,6 +1267,28 @@ mod xisf {
         agree: bool,
         what: &str,
     ) -> (Vec<u8>, Vec<Stated>) {
+        subblock_unit_on(
+            SinkKind::Sequential,
+            options,
+            document,
+            images,
+            supply,
+            agree,
+            what,
+        )
+    }
+
+    /// [`subblock_unit`] on a `sink` of that kind. An embedded block's stored bytes are the
+    /// text of its `Data` child, decoded, and its digest covers them, never the text.
+    fn subblock_unit_on(
+        sink: SinkKind,
+        options: &WriteOptions,
+        document: &Document,
+        images: &[Native],
+        supply: Supply,
+        agree: bool,
+        what: &str,
+    ) -> (Vec<u8>, Vec<Stated>) {
         let codec = options.compression.map(|c| c.codec);
         let plan = options.plan(document);
         assert!(!plan.is_refused(), "{what}: {}", plan.report());
@@ -1177,18 +1296,21 @@ mod xisf {
             assert_query_and_write_agree_on(options, document, images, BOTH, what);
         }
         let planned = plan.document().clone();
-        let (bytes, report) = write(plan, supply, images);
+        let (bytes, report) = write_to(plan, sink, supply, images);
         assert_xisf_header_parses(&bytes, &planned, what);
         reread(&bytes, images, what);
-        let blocks = stated(header(&bytes));
+        let blocks = stated(&bytes);
+        let embedded = options.location != BlockLocation::Attachment;
+        assert_eq!(blocks.len(), images.len(), "{what}");
         for (i, (block, image)) in blocks.iter().zip(images).enumerate() {
             let what = format!("{what}: image {i}");
+            assert_eq!(block.embedded, embedded, "{what}");
             assert_eq!(
                 report.images()[i].stored_bytes(),
                 Some(block.size),
                 "{what}"
             );
-            let stored = &bytes[block.position as usize..(block.position + block.size) as usize];
+            let stored = &block.stored[..];
             assert_pieces(codec, block, stored, &le(&reread_as(image)), &what);
             let want = options.checksum.map(|asked| {
                 let (_, name) = DIGESTS.iter().find(|(c, _)| *c == asked).expect("a digest");
@@ -1214,54 +1336,59 @@ mod xisf {
 
     // ------------------------------------------------------------------ the sets
 
-    /// The codec set: 5 codings × 9 formats × 2 kinds of samples × 2 supplies, 180 units, each
-    /// a 5 × 3 image of three channels. Its named shapes are among them: a block in which
-    /// nothing shrank (random samples, unshuffled and shuffled), and shuffling asked of
-    /// one-byte samples. Every supply of one plan writes the same bytes.
+    /// The codec set: 5 codings × 3 locations × 9 formats × 2 kinds of samples × 2 supplies,
+    /// 540 units, each a 5 × 3 image of three channels. Its named shapes are among them: a
+    /// block in which nothing shrank (random samples, unshuffled and shuffled), and shuffling
+    /// asked of one-byte samples. Every supply of one plan writes the same bytes.
     #[test]
     fn the_xisf_codecs() {
         let mut units = 0;
         let mut nothing_shrank = 0;
         let mut one_byte_shuffled = 0;
         for coding in CODINGS {
-            for format in FORMATS {
-                for kind in SAMPLES {
-                    let case = format!("{coding:?}, {format:?}, {kind:?}");
-                    let document = Document::from(spec(format, 5, 3, 3));
-                    let images = vec![samples(format, 45, kind, format.bytes().into())];
-                    let mut first: Option<Vec<u8>> = None;
-                    for supply in SUPPLIES {
-                        let what = format!("{case}, {supply:?} supply");
-                        let bytes = unit(coding, &document, &images, supply, &what);
-                        match &first {
-                            None => first = Some(bytes),
-                            Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
+            for location in LOCATIONS {
+                for format in FORMATS {
+                    for kind in SAMPLES {
+                        let case = format!("{coding:?}, {location:?}, {format:?}, {kind:?}");
+                        let document = Document::from(spec(format, 5, 3, 3));
+                        let images = vec![samples(format, 45, kind, format.bytes().into())];
+                        let mut first: Option<Vec<u8>> = None;
+                        for supply in SUPPLIES {
+                            let what = format!("{case}, {supply:?} supply");
+                            let bytes = unit(coding, location, &document, &images, supply, &what);
+                            match &first {
+                                None => first = Some(bytes),
+                                Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
+                            }
+                            units += 1;
                         }
-                        units += 1;
-                    }
-                    if coding.is_some() && kind == Samples::Random && format.bytes() > 1 {
-                        nothing_shrank += 1;
-                    }
-                    if coding.is_some_and(|(_, shuffle)| shuffle) && format == SampleFormat::U8 {
-                        one_byte_shuffled += 1;
+                        if coding.is_some() && kind == Samples::Random && format.bytes() > 1 {
+                            nothing_shrank += 1;
+                        }
+                        if coding.is_some_and(|(_, shuffle)| shuffle) && format == SampleFormat::U8
+                        {
+                            one_byte_shuffled += 1;
+                        }
                     }
                 }
             }
         }
-        assert_eq!(units, 180);
+        assert_eq!(units, 540);
         assert!(nothing_shrank > 0 && one_byte_shuffled > 0);
     }
 
-    /// The subblock set: 7 values × 4 compressed spellings × 2 formats × 2 supplies × 2 (no
-    /// digest, SHA-1, where the build has the `checksum` feature), 224 units, 112 without it,
-    /// each a 12 × 11 image of one channel: `Float32`, 528 bytes, and `UInt16`, 264. The values
-    /// are `Auto`, `Whole`, and `Bytes(n)` for `n` of 7, 256 and the block's length and one
-    /// either side. Criterion *A stated subblock size is honoured exactly*: the `subblocks`
-    /// attribute matches the stored pieces, its count and each pair's lengths those of the
-    /// bytes in the file, and a digest covers all of them, concatenated; a block of one subblock states none; and under `Bytes(7)` the
-    /// `Float32` image has 76 subblocks, the last of three bytes, the boundaries inside its
-    /// samples. Every supply of one plan writes the same bytes, and no subblock that did not
-    /// shrink is merged with its neighbour.
+    /// The subblock set: 7 values × 4 compressed spellings × 2 (no digest, SHA-1, where the
+    /// build has the `checksum` feature) × 2 (attached, Base64) × 2 sinks × 2 formats, 448
+    /// units, 224 without it, each a 12 × 11 image of one channel: `Float32`, 528 bytes, and
+    /// `UInt16`, 264. The values are `Auto`, `Whole`, and `Bytes(n)` for `n` of 7, 256 and the
+    /// block's length and one either side. Criterion *A stated subblock size is honoured
+    /// exactly*: the `subblocks` attribute, on `Image` attached and on `Data` embedded, matches
+    /// the stored pieces, its count and each pair's lengths those of the bytes stored, and a
+    /// digest covers all of them, concatenated; a block of one subblock states none; and under
+    /// `Bytes(7)` the `Float32` image has 76 subblocks, the last of three bytes, the boundaries
+    /// inside its samples. Each unit is written under both supplies, which write the same
+    /// bytes; an embedded block is the one an attached write stores, as text; and no subblock
+    /// that did not shrink is merged with its neighbour.
     #[test]
     fn the_xisf_subblocks() {
         let digests: &[Option<Checksum>] = if cfg!(feature = "checksum") {
@@ -1269,6 +1396,7 @@ mod xisf {
         } else {
             &[None]
         };
+        let locations = [BlockLocation::Attachment, BlockLocation::EmbeddedBase64];
         let mut units = 0;
         let mut seventy_six = 0;
         for (codec, shuffle) in CODINGS.into_iter().flatten() {
@@ -1288,58 +1416,79 @@ mod xisf {
                     .into_iter()
                     .flat_map(|v| digests.iter().map(move |d| (v, *d)))
                 {
-                    let case =
-                        format!("{codec:?}, shuffle {shuffle}, {format:?}, {value:?}, {digest:?}");
                     let compression = Compression::new(codec)
                         .with_shuffle(shuffle)
                         .with_subblocks(value);
-                    let mut options = options().with_compression(compression);
-                    if let Some(digest) = digest {
-                        options = options.with_checksum(digest);
-                    }
                     // `Auto` cuts an unshuffled block at 4 MiB, past these images.
                     let n = match value {
                         Subblocks::Bytes(n) => n.min(length),
                         _ => length,
                     };
                     let count = length.div_ceil(n) as usize;
-                    let mut first: Option<Vec<u8>> = None;
-                    for supply in SUPPLIES {
-                        let what = format!("{case}, {supply:?} supply");
-                        let agree = supply == Supply::Whole;
-                        let (bytes, blocks) =
-                            subblock_unit(&options, &document, &images, supply, agree, &what);
-                        match &first {
-                            None => first = Some(bytes),
-                            Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
+                    // The stored block of the attached unit, which every other unit of this
+                    // value and digest stores too.
+                    let mut block: Option<Vec<u8>> = None;
+                    for location in locations {
+                        let mut options = options()
+                            .with_compression(compression)
+                            .with_location(location);
+                        if let Some(digest) = digest {
+                            options = options.with_checksum(digest);
                         }
-                        let block = &blocks[0];
-                        match (&block.subblocks, &block.compression) {
-                            (Some(pairs), Some(_)) => {
-                                assert!(count > 1, "{what}: one subblock states no pairs");
-                                assert_eq!(pairs.len(), count, "{what}: never merged");
-                                let last = u64::from(length) - (count as u64 - 1) * u64::from(n);
-                                for (k, &(_, u)) in pairs.iter().enumerate() {
-                                    let want = if k + 1 == count { last } else { n.into() };
-                                    assert_eq!(u, want, "{what}: subblock {k}");
+                        for sink in BOTH.iter().copied() {
+                            let case = format!(
+                                "{codec:?}, shuffle {shuffle}, {format:?}, {value:?}, {digest:?}, \
+                                 {location:?}, {sink:?}"
+                            );
+                            let mut first: Option<Vec<u8>> = None;
+                            for supply in SUPPLIES {
+                                let what = format!("{case}, {supply:?} supply");
+                                // Once per plan, on both sinks.
+                                let agree = supply == Supply::Whole && sink == SinkKind::Sequential;
+                                let (bytes, blocks) = subblock_unit_on(
+                                    sink, &options, &document, &images, supply, agree, &what,
+                                );
+                                match &first {
+                                    None => first = Some(bytes),
+                                    Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
                                 }
-                                if value == Subblocks::Bytes(7) && format == SampleFormat::F32 {
-                                    assert_eq!((pairs.len(), last), (76, 3), "{what}");
-                                    assert!(7 % format.bytes() != 0, "a boundary in a sample");
-                                    seventy_six += 1;
+                                let stated = &blocks[0];
+                                match &block {
+                                    None => block = Some(stated.stored.clone()),
+                                    Some(b) => assert!(stated.stored == *b, "{what}: it moved"),
+                                }
+                                match (&stated.subblocks, &stated.compression) {
+                                    (Some(pairs), Some(_)) => {
+                                        assert!(count > 1, "{what}: one subblock states no pairs");
+                                        assert_eq!(pairs.len(), count, "{what}: never merged");
+                                        let last =
+                                            u64::from(length) - (count as u64 - 1) * u64::from(n);
+                                        for (k, &(_, u)) in pairs.iter().enumerate() {
+                                            let want = if k + 1 == count { last } else { n.into() };
+                                            assert_eq!(u, want, "{what}: subblock {k}");
+                                        }
+                                        let f32 = format == SampleFormat::F32;
+                                        if value == Subblocks::Bytes(7) && f32 {
+                                            assert_eq!((pairs.len(), last), (76, 3), "{what}");
+                                            assert!(7 % format.bytes() != 0, "a sample boundary");
+                                            seventy_six += 1;
+                                        }
+                                    }
+                                    (None, Some(_)) => {
+                                        assert_eq!(count, 1, "{what}: a split block states pairs")
+                                    }
+                                    (_, None) => {
+                                        assert!(!shuffle, "{what}: a shuffled block is coded")
+                                    }
                                 }
                             }
-                            (None, Some(_)) => {
-                                assert_eq!(count, 1, "{what}: a split block states its pairs")
-                            }
-                            (_, None) => assert!(!shuffle, "{what}: a shuffled block is coded"),
+                            units += 1;
                         }
-                        units += 1;
                     }
                 }
             }
         }
-        assert_eq!(units, 112 * digests.len());
+        assert_eq!(units, 224 * digests.len());
         assert!(seventy_six > 0, "the 76-subblock case is in the set");
     }
 
@@ -1514,11 +1663,12 @@ mod xisf {
             reread(&bytes, &images, &what);
         }
     }
-    /// The checksum set: 5 codings × 5 digests × 9 formats × 2 kinds of samples × 2 supplies,
-    /// 900 units, each a 5 × 3 image of three channels on a sequential sink. Every unit's
-    /// blocks carry `name:digest` over their stored bytes, compressed or raw, checked in
-    /// `subblock_unit` against a digest this test computes. Every supply of one plan writes the
-    /// same bytes, and so does every digest of one coding in every block.
+    /// The checksum set: 5 codings × 5 digests × 3 locations × 9 formats × 2 kinds of samples ×
+    /// 2 supplies, 2700 units, each a 5 × 3 image of three channels on a sequential sink. Every
+    /// unit's blocks carry `name:digest` on `Image` over their stored bytes, compressed or raw,
+    /// an embedded block's decoded from its text, checked in `subblock_unit` against a digest
+    /// this test computes. Every supply of one plan writes the same bytes, and every digest and
+    /// location of one coding stores the same block.
     #[cfg(feature = "checksum")]
     #[test]
     fn the_xisf_checksums() {
@@ -1529,9 +1679,13 @@ mod xisf {
                     let document = Document::from(spec(format, 5, 3, 3));
                     let images = vec![samples(format, 45, kind, format.bytes().into())];
                     let mut blocks: Option<Vec<u8>> = None;
-                    for (digest, name) in DIGESTS {
-                        let case = format!("{coding:?}, {format:?}, {kind:?}, {name}");
-                        let options = coded(coding).with_checksum(digest);
+                    for (location, (digest, name)) in LOCATIONS
+                        .into_iter()
+                        .flat_map(|l| DIGESTS.into_iter().map(move |d| (l, d)))
+                    {
+                        let case =
+                            format!("{coding:?}, {format:?}, {kind:?}, {location:?}, {name}");
+                        let options = coded(coding).with_checksum(digest).with_location(location);
                         let mut first: Option<Vec<u8>> = None;
                         for supply in SUPPLIES {
                             let what = format!("{case}, {supply:?} supply");
@@ -1542,9 +1696,7 @@ mod xisf {
                                 None => first = Some(bytes.clone()),
                                 Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
                             }
-                            let block = &stated[0];
-                            let start = block.position as usize;
-                            let stored = bytes[start..start + block.size as usize].to_vec();
+                            let stored = stated[0].stored.clone();
                             match &blocks {
                                 None => blocks = Some(stored),
                                 Some(b) => assert!(stored == *b, "{what}: the block moved"),
@@ -1555,7 +1707,7 @@ mod xisf {
                 }
             }
         }
-        assert_eq!(units, 900);
+        assert_eq!(units, 2700);
     }
 
     #[cfg(feature = "checksum")]
@@ -1600,10 +1752,7 @@ mod xisf {
             samples(SampleFormat::F64, 24, Samples::Random, 2),
         ];
         let stored = |bytes: &[u8]| -> Vec<Vec<u8>> {
-            stated(header(bytes))
-                .iter()
-                .map(|b| bytes[b.position as usize..(b.position + b.size) as usize].to_vec())
-                .collect()
+            stated(bytes).into_iter().map(|b| b.stored).collect()
         };
         for coding in CODINGS {
             let what = format!("{coding:?}");

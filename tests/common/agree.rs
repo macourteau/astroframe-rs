@@ -19,8 +19,8 @@
 use std::io::Cursor;
 
 use astroframe::{
-    Document, Effect, Finding, Format, SinkKind, Subject, Supply, WriteOptions, WritePlan,
-    WriteReport,
+    BlockLocation, Document, Effect, Finding, Format, SinkKind, Subject, Supply, WriteOptions,
+    WritePlan, WriteReport,
 };
 
 use super::roundtrip::{Address, Difference, Loss, Native, diff_fits, diff_xisf, tuples};
@@ -146,12 +146,14 @@ fn assert_reread_agrees(plan: &WritePlan, bytes: &[u8], samples: &[Native], what
 }
 
 /// Two units one plan wrote, on two sink kinds, are one unit: the same bytes, or, when an XISF
-/// header states what the stored bytes decide and a seekable sink wrote it last into its
-/// reservation, the same stored blocks, in the same order (criterion *Supply does not change
-/// bytes*): only the header's positions and the slack after it may differ.
+/// header states what the attached stored bytes decide and a seekable sink wrote it last into
+/// its reservation, the same stored blocks, in the same order (criterion *Supply does not change
+/// bytes*): only the header's positions and the slack after it may differ. An embedded unit is
+/// held on either sink, so it is the same bytes.
 #[track_caller]
 fn assert_same_unit(options: &WriteOptions, first: &[u8], other: &[u8], what: &str) {
     let header_last = options.format == Format::Xisf
+        && options.location == BlockLocation::Attachment
         && (options.compression.is_some() || options.checksum.is_some());
     if !header_last {
         assert!(
