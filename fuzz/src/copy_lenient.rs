@@ -32,9 +32,56 @@ use astroframe::{
 pub enum Copied {
     /// No position the reader accepts: nothing to copy.
     Nothing,
+    /// The plan is refused, as it must be, because this many image attributes hold a character
+    /// outside XML's `Char`, which the reader accepted from a header that is not well-formed.
+    Refused(usize),
     /// The copy of this many positions, and of this many fetched property blocks, was written
     /// and reread as the document.
-    Positions { positions: usize, blocks: usize },
+    Positions {
+        positions: usize,
+        blocks: usize,
+        left_out: usize,
+    },
+}
+
+/// Whether `text` holds a character outside the XML 1.0 `Char` production (§2.2): no XML
+/// document holds one, not even as a character reference.
+fn outside_char(text: &str) -> bool {
+    !text.chars().all(|c| {
+        matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}')
+            || c >= '\u{10000}'
+    })
+}
+
+/// The texts of the image attribute `name` that an XISF header spells as written.
+fn attribute_texts(spec: &ImageSpec, name: &str) -> Vec<String> {
+    match name {
+        "orientation" => spec
+            .orientation
+            .iter()
+            .map(|o| o.as_str().to_owned())
+            .collect(),
+        "image_type" => spec
+            .image_type
+            .iter()
+            .map(|t| t.as_str().to_owned())
+            .collect(),
+        "id" => spec.id.iter().map(|t| t.to_string()).collect(),
+        "uuid" => spec.uuid.iter().map(|t| t.to_string()).collect(),
+        "cfa" => spec
+            .cfa
+            .iter()
+            .flat_map(|c| [Some(c.pattern()), c.name()])
+            .flatten()
+            .map(str::to_owned)
+            .collect(),
+        "resolution" => spec
+            .resolution
+            .iter()
+            .map(|r| r.unit().as_str().to_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The cards the writer renders from the image: a caller's copy states a fact, and the copy's
@@ -107,8 +154,20 @@ fn listed(finding: &Finding, keyword: &Keyword) -> bool {
 
 /// Whether a `NotWritten` or `Altered` finding on an XISF copy is a row of the "still not
 /// carried" list: a string ending in a blank the source kept through a chain, a property value
-/// or a declared integer range the reader could not hand over.
+/// or a declared integer range the reader could not hand over, and an item holding a character
+/// outside `Char`.
 fn listed_xisf(finding: &Finding) -> bool {
+    if (finding.effect(), finding.cause()) == (Effect::NotWritten, Some(Cause::TargetFormat)) {
+        match finding.subject() {
+            Subject::Keyword(k) => {
+                return outside_char(k.name())
+                    || outside_char(k.value())
+                    || k.comment().is_some_and(outside_char);
+            }
+            Subject::Property(p) => return outside_char_property(p).is_some(),
+            _ => {}
+        }
+    }
     match (finding.subject(), finding.effect(), finding.cause()) {
         (Subject::Keyword(k), Effect::Altered, Some(Cause::TargetFormat)) => {
             k.value_kind() == ValueKind::CharacterString && k.value().ends_with(' ')
@@ -117,6 +176,30 @@ fn listed_xisf(finding: &Finding) -> bool {
         (Subject::Attribute("bounds"), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,
         _ => false,
     }
+}
+
+/// What of `p` holds a character outside `Char`: `Some(true)` for the comment alone, which is
+/// left out by itself, `Some(false)` for the identifier, type name, value or format, which leave
+/// out the property.
+fn outside_char_property(p: &Property) -> Option<bool> {
+    let whole = outside_char(p.id())
+        || outside_char(p.property_type().as_str())
+        || p.value().as_str().is_some_and(outside_char)
+        || p.format().is_some_and(outside_char);
+    if whole {
+        Some(false)
+    } else {
+        p.comment().is_some_and(outside_char).then_some(true)
+    }
+}
+
+/// Whether the comment of `k` alone is left out: a valued keyword whose comment holds a
+/// character outside `Char` and whose name and value do not.
+fn comment_alone(k: &Keyword) -> bool {
+    k.value_kind() != ValueKind::Commentary
+        && !outside_char(k.name())
+        && !outside_char(k.value())
+        && k.comment().is_some_and(outside_char)
 }
 
 /// A property as the reread compares it: identifier, type, text value, format and comment.
@@ -289,6 +372,27 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         .with_conformance(Conformance::Lenient)
         .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
     let plan = write.plan(&document);
+    if plan.is_refused() && format == Format::Xisf {
+        // The one refusal a Lenient same-format copy meets: an image attribute holding a
+        // character outside `Char`, each refusal `TargetFormat` on such an attribute.
+        let mut refused = 0;
+        for f in plan.report().findings() {
+            if f.effect() != Effect::Refused {
+                continue;
+            }
+            let holds = match (f.subject(), f.image(), f.cause()) {
+                (Subject::Attribute(name), Some(i), Some(Cause::TargetFormat)) => {
+                    attribute_texts(&plan.document().images()[i], name)
+                        .iter()
+                        .any(|t| outside_char(t))
+                }
+                _ => false,
+            };
+            assert!(holds, "a Lenient copy is refused: {f:?}\n{}", plan.report());
+            refused += 1;
+        }
+        return Copied::Refused(refused);
+    }
     assert!(
         !plan.is_refused(),
         "a Lenient copy is refused:\n{}",
@@ -304,6 +408,10 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
     // declared range is a listed loss.
     let mut lost_properties: Vec<(Option<usize>, usize)> = Vec::new();
     let mut lost_bounds: Vec<usize> = Vec::new();
+    // XISF: the positions of keywords and properties whose comment alone is left out, for
+    // holding a character outside `Char`.
+    let mut bare_keywords: Vec<(Option<usize>, usize)> = Vec::new();
+    let mut bare_properties: Vec<(Option<usize>, usize)> = Vec::new();
     for finding in plan.report().findings() {
         if format == Format::Xisf {
             let generated = finding.effect() == Effect::Note
@@ -316,7 +424,16 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
                     "a Lenient XISF copy loses an item no listed case names: {finding:?}"
                 );
             }
+            let bare = lost_here && finding.cause() == Some(Cause::TargetFormat);
             match (finding.subject(), finding.position()) {
+                (Subject::Keyword(k), Some(p)) if bare && comment_alone(k) => {
+                    bare_keywords.push((finding.image(), p));
+                }
+                (Subject::Property(q), Some(p))
+                    if bare && outside_char_property(q) == Some(true) =>
+                {
+                    bare_properties.push((finding.image(), p));
+                }
                 (Subject::Keyword(_), Some(p)) if lost_here => lost.push((finding.image(), p)),
                 (Subject::Property(_), Some(p)) if lost_here || generated => {
                     lost_properties.push((finding.image(), p));
@@ -382,17 +499,26 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             (Format::Xisf, Some(_)) => planned.keywords(),
             _ => &[],
         };
+        let as_kept = |scope: Option<usize>, at: usize, k: &Keyword| {
+            let mut t = tuple(k);
+            // A `FITSKeyword` always states its comment, so one left out rereads empty.
+            if bare_keywords.contains(&(scope, at)) {
+                t.3 = Some(String::new());
+            }
+            t
+        };
         let kept: Vec<_> = scope(image)
             .iter()
             .enumerate()
             .filter(|(at, k)| !owned(k) && !lost.contains(&(image, *at)))
+            .map(|(at, k)| as_kept(image, at, k))
             .chain(
                 shared
                     .iter()
                     .enumerate()
-                    .filter(|(at, k)| !owned(k) && !lost.contains(&(None, *at))),
+                    .filter(|(at, k)| !owned(k) && !lost.contains(&(None, *at)))
+                    .map(|(at, k)| as_kept(None, at, k)),
             )
-            .map(|(_, k)| tuple(k))
             .collect();
         let got = match image {
             None => again.keywords(),
@@ -423,7 +549,10 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
                 if lost_properties.contains(&(image, position)) {
                     continue;
                 }
-                let want = property(p);
+                let mut want = property(p);
+                if bare_properties.contains(&(image, position)) {
+                    want.4 = None;
+                }
                 match got[at..].iter().position(|g| *g == want) {
                     Some(k) => at += k + 1,
                     None => panic!("scope {image:?}: {want:?} does not reread as stated"),
@@ -442,5 +571,6 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
     Copied::Positions {
         positions: positions.len(),
         blocks,
+        left_out: lost.len() + lost_properties.len(),
     }
 }

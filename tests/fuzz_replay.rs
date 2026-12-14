@@ -915,6 +915,43 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
             Stored::InlineBase64,
         ),
     ];
+    // Text the reader accepted from a header that is not well-formed XML: U+0001 in a property
+    // identifier and in a keyword value, each item left out whole, and in a keyword's and a
+    // property's comment, each comment left out alone, beside a clean keyword and property
+    // that reread as stated.
+    seeds.push((
+        "xisf/copy-non-char-identifier".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt8" {loc}>"#,
+                    "<Property id=\"Instrument:Camera\u{1}Name\" type=\"String\">cam</Property>",
+                    r#"<Property id="Instrument:Camera:Gain" type="Float32" value="1.5"/>"#,
+                    "<Property id=\"Instrument:Filter\" type=\"String\" comment=\"lum\u{1}\">L</Property>",
+                    "<FITSKeyword name=\"OBJECT\" value=\"'M\u{1}31'\" comment=\"target\"/>",
+                    r#"<FITSKeyword name="EXPTIME" value="300" comment="s"/>"#,
+                    "<FITSKeyword name=\"FILTER\" value=\"'L'\" comment=\"lum\u{1}\"/>",
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
+    // The same text in an image attribute, the image `id`: the plan is refused, `TargetFormat`,
+    // and nothing is written.
+    seeds.push((
+        "xisf/copy-non-char-attribute".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    "<Image geometry=\"2:1:1\" sampleFormat=\"UInt8\" id=\"fr\u{1}ame\" {loc}>",
+                    r#"<FITSKeyword name="EXPTIME" value="300" comment="s"/>"#,
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
     seeds.push((
         "xisf/copy-lenient-rules".into(),
         Unit::new()
