@@ -1683,7 +1683,8 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
         replay(&bytes);
         // A property seed that no fetch accepts seeds the fetch's refusals only, which a
         // mutator reaches from any XISF seed; the bytes these were built for must come back.
-        if name.starts_with("xisf/property-block") {
+        // Without the `xisf` feature every reader refuses them, so nothing can come back.
+        if cfg!(feature = "xisf") && name.starts_with("xisf/property-block") {
             let fetched = property_blocks_lane(&bytes, &options(&bytes));
             assert!(fetched > 0, "{name}: no property block fetched");
         }
