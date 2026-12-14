@@ -581,9 +581,11 @@ mod xisf_target {
         assert!(shape(&own.plan(&one_image())).is_empty());
     }
 
-    /// Step 2b: `Codec::Zstd` is a `Build` refusal in every build, `Unsupported`.
+    /// Step 2b without the `libzstd` feature: `Codec::Zstd` is a `Build` refusal,
+    /// `Unsupported`.
+    #[cfg(not(feature = "libzstd"))]
     #[test]
-    fn step_2b_zstd_is_refused_in_every_build() {
+    fn step_2b_zstd_in_a_build_without_libzstd() {
         let plan = compressed(Compression::new(Codec::Zstd)).plan(&one_image());
         assert_eq!(
             shape(&plan),
@@ -592,8 +594,43 @@ mod xisf_target {
         assert_eq!(class(plan), "Unsupported");
     }
 
-    /// A zstd level out of range is `Invalid`, raised after the `Build` finding, whose class
-    /// the plan's error has.
+    /// Step 2b with the `libzstd` feature: `Codec::Zstd` is admitted at its default and at
+    /// every level from 1 to 19, shuffled or not.
+    #[cfg(feature = "libzstd")]
+    #[test]
+    fn step_2b_zstd_in_a_build_with_libzstd() {
+        let levels = std::iter::once(None).chain((1..=19).map(Some));
+        for level in levels {
+            for shuffle in [false, true] {
+                let mut compression = Compression::new(Codec::Zstd).with_shuffle(shuffle);
+                compression.level = level;
+                let plan = compressed(compression).plan(&one_image());
+                assert!(shape(&plan).is_empty(), "{level:?}: {}", plan.report());
+                assert!(plan.is_lossless(), "{level:?}");
+            }
+        }
+    }
+
+    /// Step 2c with the `libzstd` feature: a zstd level outside 1 to 19 is `Refused`,
+    /// `Invalid`, `Setting("compression")`, the plan's one refusal, and `InvalidRequest`.
+    #[cfg(feature = "libzstd")]
+    #[test]
+    fn step_2c_a_zstd_level_outside_1_to_19_with_libzstd() {
+        for level in [0, 20, 22, -1] {
+            let plan =
+                compressed(Compression::new(Codec::Zstd).with_level(level)).plan(&one_image());
+            assert_eq!(
+                shape(&plan),
+                [refused(Cause::Invalid, setting("compression"))],
+                "{level}"
+            );
+            assert_eq!(class(plan), "InvalidRequest", "{level}");
+        }
+    }
+
+    /// Without `libzstd`, a zstd level out of range is `Invalid`, raised after the `Build`
+    /// finding, whose class the plan's error has.
+    #[cfg(not(feature = "libzstd"))]
     #[test]
     fn step_2b_comes_before_step_2c() {
         for level in [0, 20, 22] {
@@ -643,13 +680,11 @@ mod xisf_target {
             .with_compression(Compression::new(Codec::Zstd))
             .with_checksum(Checksum::Sha1)
             .plan(&one_image());
-        assert_eq!(
-            shape(&both),
-            [
-                refused(Cause::Build, setting("checksum")),
-                refused(Cause::Build, setting("compression")),
-            ]
-        );
+        let mut want = vec![refused(Cause::Build, setting("checksum"))];
+        if !cfg!(feature = "libzstd") {
+            want.push(refused(Cause::Build, setting("compression")));
+        }
+        assert_eq!(shape(&both), want);
     }
 
     /// A digest in a build without the `checksum` feature: every opener, and both one-call
@@ -756,16 +791,19 @@ mod xisf_target {
                 )
             );
             assert_eq!(last.detail(), detail);
-            if codec != Codec::Zstd {
+            // Without `libzstd` a zstd plan also carries the `Build` finding, ahead.
+            if codec != Codec::Zstd || cfg!(feature = "libzstd") {
                 assert_eq!(shape(&plan).len(), 1);
                 assert_eq!(class(plan), "InvalidRequest");
             }
         }
-        // Levels within zstd's range raise the `Build` finding alone.
+        // Levels within zstd's range raise the `Build` finding alone, and only without
+        // `libzstd`.
+        let build = usize::from(!cfg!(feature = "libzstd"));
         for level in [1, 19] {
             let plan =
                 compressed(Compression::new(Codec::Zstd).with_level(level)).plan(&one_image());
-            assert_eq!(shape(&plan).len(), 1);
+            assert_eq!(shape(&plan).len(), build);
         }
         assert!(
             compressed(Compression::new(Codec::Lz4))
@@ -907,17 +945,18 @@ mod xisf_target {
             .filter(|f| !generated(f))
             .map(|f| (f.image(), format!("{:?}", f.subject()), f.cause()))
             .collect();
-        assert_eq!(
-            order,
-            [
-                (None, setting("fits_checksum"), Some(Cause::Invalid)),
-                (None, setting("compression"), Some(Cause::Build)),
-                (None, setting("compression"), Some(Cause::Invalid)),
-                (None, setting("creator_os"), Some(Cause::Invalid)),
-                (Some(1), "Samples".to_owned(), Some(Cause::TargetFormat)),
-                (Some(2), "Samples".to_owned(), Some(Cause::TargetFormat)),
-            ]
-        );
+        let mut want = vec![(None, setting("fits_checksum"), Some(Cause::Invalid))];
+        // Step 2b's zstd case, in a build without `libzstd`.
+        if !cfg!(feature = "libzstd") {
+            want.push((None, setting("compression"), Some(Cause::Build)));
+        }
+        want.extend([
+            (None, setting("compression"), Some(Cause::Invalid)),
+            (None, setting("creator_os"), Some(Cause::Invalid)),
+            (Some(1), "Samples".to_owned(), Some(Cause::TargetFormat)),
+            (Some(2), "Samples".to_owned(), Some(Cause::TargetFormat)),
+        ]);
+        assert_eq!(order, want);
         // The class is the first refusal's: `Invalid`, not the `Build` refusal after it.
         assert_eq!(class(plan), "InvalidRequest");
     }
@@ -1263,11 +1302,13 @@ mod rows {
         Unbuilt,
         /// An XISF target in a build without `checksum`: step 2b's digest.
         NoChecksum,
+        /// An XISF target in a build without `libzstd`: step 2b's zstd case.
+        NoLibzstd,
         /// A value only the XISF reader reports, in a build that has it: an unusable declared
         /// range, a property value the reader did not hand over.
         ReadXisf,
     }
-    use Needs::{Any, Built, NoChecksum, ReadXisf, Unbuilt};
+    use Needs::{Any, Built, NoChecksum, NoLibzstd, ReadXisf, Unbuilt};
 
     #[derive(Debug)]
     struct Row {
@@ -1307,6 +1348,7 @@ mod rows {
                 Built => built(self.target),
                 Unbuilt => !built(self.target),
                 NoChecksum => built(self.target) && !cfg!(feature = "checksum"),
+                NoLibzstd => built(self.target) && !cfg!(feature = "libzstd"),
                 ReadXisf => built(self.target) && cfg!(all(feature = "read", feature = "xisf")),
             }
         }
@@ -2537,7 +2579,7 @@ mod rows {
             Refused,
             C(Build),
             K::Setting("compression"),
-            Built,
+            NoLibzstd,
         ),
         row(
             "1b",
@@ -3965,7 +4007,7 @@ mod xisf_steps {
     /// A fault at every station-2 step an XISF plan raises, from 2a: 2a, 2b, 2c, 3a, 3b, 4a,
     /// 4b, 4c, 5.1 to 5.6, 6a, 6b and 6c, in one plan, and `findings()` lists them all in step
     /// order. Step 2b's digest is raised in the no-checksum lane, and its zstd case in every
-    /// build. Steps 6a and 6b meet on one image: attached pixels whose unit size does not
+    /// build without `libzstd`. Steps 6a and 6b meet on one image: attached pixels whose unit size does not
     /// compute, and whose `subblocks` attribute alone takes the header past 2^32 bytes. That
     /// markup is past the header cap before any block text, so step 5.4 crosses no cap here;
     /// its findings are the shuffle notes.
@@ -4031,8 +4073,10 @@ mod xisf_steps {
         if !cfg!(feature = "checksum") {
             want.push(refusal(None, Cause::Build, setting("checksum")));
         }
+        if !cfg!(feature = "libzstd") {
+            want.push(refusal(None, Cause::Build, setting("compression")));
+        }
         want.extend([
-            refusal(None, Cause::Build, setting("compression")),
             // 2c
             refusal(None, Cause::Invalid, setting("creator_os")),
             // 3a

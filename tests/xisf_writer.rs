@@ -1141,6 +1141,7 @@ fn a_normal_block_is_the_samples_pixel_by_pixel() {
 /// `Codec::Zstd`, in a build without `libzstd`: the plan is `Refused`, `Build`, on the
 /// `compression` setting; every opener and both one-call forms return `Unsupported` with the
 /// sink untouched and no file created; the same document under zlib writes.
+#[cfg(not(feature = "libzstd"))]
 #[test]
 fn zstd_is_refused_by_every_opener_and_zlib_writes() {
     let zstd = xisf().with_compression(Compression::new(Codec::Zstd));
@@ -1187,6 +1188,55 @@ fn zstd_is_refused_by_every_opener_and_zlib_writes() {
         &small(),
         &[SampleSlice::U16(&samples)],
     );
+}
+
+/// `Codec::Zstd`, in a build with `libzstd`: the plan carries no refusal, and every opener and
+/// both one-call forms write it, each sink kind storing the same block: one zstd frame
+/// (§10.6.10) under the `zstd` spelling, or `zstd+sh` when shuffled.
+#[cfg(feature = "libzstd")]
+#[test]
+fn zstd_is_written_by_every_opener() {
+    let samples = vec![9u16; 5 * 3];
+    for (shuffle, spelling) in [(false, "zstd"), (true, "zstd+sh")] {
+        let zstd = xisf().with_compression(Compression::new(Codec::Zstd).with_shuffle(shuffle));
+        let plan = zstd.plan(&small());
+        assert!(plan.is_lossless(), "{}", plan.report());
+        let sequential = write(&zstd, &small(), &[SampleSlice::U16(&samples)]);
+        let seekable = write_seekable(&zstd, &small(), &[SampleSlice::U16(&samples)]);
+        let (one_call, _) = zstd
+            .write(Vec::new(), &small(), SampleSlice::U16(&samples))
+            .expect("writes");
+        let path = std::env::temp_dir().join(format!(
+            "astroframe-zstd-{shuffle}-{}.xisf",
+            std::process::id()
+        ));
+        zstd.write_file(&path, &small(), SampleSlice::U16(&samples))
+            .expect("writes");
+        let file = std::fs::read(&path).expect("the file");
+        std::fs::remove_file(&path).expect("removed");
+        assert_eq!(one_call, sequential, "{spelling}");
+        assert_eq!(file, seekable, "{spelling}");
+        let unit = unit(&sequential);
+        // Across sink kinds the stored block is the same; the header's slack is not.
+        assert_eq!(
+            attached(&self::unit(&seekable), 0),
+            attached(&unit, 0),
+            "{spelling}"
+        );
+        assert!(
+            unit.header.contains(&format!(
+                " compression=\"{spelling}:30{}\"",
+                if shuffle { ":2" } else { "" }
+            )),
+            "{}",
+            unit.header
+        );
+        assert_eq!(
+            attached(&unit, 0)[..4],
+            [0x28, 0xB5, 0x2F, 0xFD],
+            "{spelling}"
+        );
+    }
 }
 
 /// A compressed unit on a sequential sink is held: the opener writes nothing, nor does any

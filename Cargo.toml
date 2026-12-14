@@ -51,6 +51,11 @@ write = ["lz4_flex?/safe-encode"]
 fits = []
 xisf = ["dep:quick-xml", "dep:lz4_flex", "dep:flate2", "dep:ruzstd", "dep:base64"]
 checksum = ["dep:sha1", "dep:sha2", "dep:sha3"]
+# The `Codec::Zstd` encoder, off by default and the one feature that compiles C: the single named
+# exception to the pure-Rust rule. It gates no public item, so it is not in the feature powerset
+# and has a CI lane of its own. Reading zstd needs nothing of it: every `xisf` build decodes
+# zstd through `ruzstd`.
+libzstd = ["write", "xisf", "dep:zstd"]
 
 [dependencies]
 thiserror = "2.0"
@@ -63,6 +68,12 @@ lz4_flex = { version = "0.14", optional = true, default-features = false, featur
 flate2 = { version = "1.1", optional = true, default-features = false, features = ["rust_backend"] }
 ruzstd = { version = "0.9", optional = true, default-features = false, features = ["std"] }
 base64 = { version = "0.23", optional = true, default-features = false, features = ["std"] }
+
+# libzstd through its established binding, behind `libzstd`, for the encoder alone. The default
+# set adds the legacy decoders and the dictionary builder, which no encoder call uses.
+# `with-rust-allocator` routes libzstd's context and workspace through the Rust global allocator,
+# so a refused request comes back from the compress call instead of from C `malloc` unseen.
+zstd = { version = "0.14", optional = true, default-features = false, features = ["with-rust-allocator"] }
 
 sha1 = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }
@@ -77,6 +88,7 @@ fitsrs = "0.4.1"
 # a dependency through the library.
 flate2 = "1.1"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 sha1 = "0.11"
 sha2 = "0.11"

@@ -1441,15 +1441,23 @@ fn digest_missing(checksum: Checksum) -> Option<Finding> {
     ))
 }
 
-/// Step 2b for `Codec::Zstd`: this crate has no zstd encoder, so every build refuses it.
-/// `ruzstd` decodes and is never called to encode.
+/// Step 2b for `Codec::Zstd`: `None`, since this build has the `libzstd` feature, whose
+/// libzstd writes every admitted level.
+#[cfg(feature = "libzstd")]
+fn zstd_missing() -> Option<Finding> {
+    None
+}
+
+/// Step 2b for `Codec::Zstd`: this build lacks the `libzstd` feature, which supplies the one
+/// zstd encoder. `ruzstd` decodes and is never called to encode.
+#[cfg(not(feature = "libzstd"))]
 fn zstd_missing() -> Option<Finding> {
     Some(Finding::refused(
         None,
         Item::Setting("compression"),
         Refusal::Build,
-        "`Compression::codec` is `Codec::Zstd`, and this build has no zstd encoder; expected \
-         `Codec::Zlib` or `Codec::Lz4`",
+        "`Compression::codec` is `Codec::Zstd`, and this build has the `libzstd` feature \
+         disabled; expected `Codec::Zlib` or `Codec::Lz4`, or a build with the feature",
     ))
 }
 
@@ -2121,7 +2129,7 @@ fn resolve(compression: Compression, stored: SampleFormat, bytes: u64) -> Compre
 /// 1 for zlib and zstd; LZ4 has none. The only holder of the default: the header's
 /// `XISF:CompressionLevel`, the zstd window and the encoder state take the level from here, so
 /// that none states a level the blocks were not coded at.
-fn level(compression: Compression) -> Option<i32> {
+pub(super) fn level(compression: Compression) -> Option<i32> {
     match compression.codec {
         Codec::Zlib | Codec::Zstd => compression.level.or(Some(1)),
         Codec::Lz4 => compression.level,
@@ -7301,6 +7309,26 @@ mod tests {
                     "{subblocks:?} {supply:?}"
                 );
             }
+        }
+    }
+
+    /// `B(n)` for zstd is libzstd's own bound, `ZSTD_COMPRESSBOUND`, about `n + n/256`: the
+    /// figures are those `zstd_safe::compress_bound` returns for libzstd 1.6.0, below and above
+    /// the 128 KiB at which its small-input margin ends, and at the sizes a subblock takes.
+    #[test]
+    fn the_zstd_output_buffer_is_libzstds_bound() {
+        for (n, bound) in [
+            (0u64, 64u64),
+            (1, 64),
+            (7, 70),
+            (1000, 1066),
+            (131_071, 131_582),
+            (131_072, 131_584),
+            (1 << 20, 1_052_672),
+            (4 << 20, 4_210_688),
+            (9 << 20, 9_474_048),
+        ] {
+            assert_eq!(output_buffer(Codec::Zstd, n), bound, "{n}");
         }
     }
 

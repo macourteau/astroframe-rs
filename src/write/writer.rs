@@ -31,6 +31,8 @@ use crate::header::{Format, PixelStorage};
 use crate::metadata::{BlockBytes, ByteOrder};
 use crate::samples::{SampleFormat, SampleSlice, Samples};
 use crate::spec::{Document, FeedOrder};
+#[cfg(feature = "xisf")]
+use crate::xisf::compress::Encoder;
 
 // ------------------------------------------------------------------ the one-call forms
 
@@ -336,7 +338,8 @@ struct Coding {
     at: u64,
 }
 
-/// The sink, where it stood when the writer was built, and what has been handed to it.
+/// The sink, where it stood when the writer was built, and what has been handed to it, with
+/// the encoders whose subblocks go into it.
 struct Out<W> {
     sink: W,
     seek: Option<SeekFn<W>>,
@@ -357,6 +360,9 @@ struct Out<W> {
     /// subblock is kept as a segment of its block. Otherwise it goes to the sink as it is
     /// stored.
     holds: bool,
+    /// The unit's encoders, libzstd's context among them under `Codec::Zstd`, created before
+    /// the opener writes a byte.
+    encoder: Encoder,
 }
 
 /// One HDU as the writer places it. An XISF unit is laid out the same way: its header, with
@@ -455,6 +461,8 @@ impl<W: Write> Writer<W> {
             Some(header) => property_blocks(header, properties),
             None => Vec::new(),
         };
+        // libzstd's context, before a byte is written: a refusal leaves the sink untouched.
+        let encoder = encoder(&plan.settings).map_err(Error::Io)?;
         Ok(Writer {
             out: Out {
                 sink,
@@ -466,6 +474,7 @@ impl<W: Write> Writer<W> {
                 sum: None,
                 digest: None,
                 holds,
+                encoder,
             },
             plan,
             observer: NoObserver,
@@ -2151,9 +2160,18 @@ impl Cut<'_> {
         keep: bool,
     ) -> std::result::Result<(), Fault> {
         let length = piece.bytes().len() as u64;
-        let compressed = self
-            .compression
-            .and_then(|compression| encode(self.header, compression, piece.bytes(), output));
+        // An allocation libzstd was refused is the error, ahead of the raw fallback, which
+        // would store the subblock as if the encoder had found nothing to shrink.
+        let compressed = match self.compression {
+            Some(compression) => encode(
+                self.header,
+                &mut out.encoder,
+                compression,
+                piece.bytes(),
+                output,
+            )?,
+            None => None,
+        };
         let stored = compressed.map_or(length, |n| n as u64);
         if stored > planned {
             return Err(Fault::Check(Observed::SubblockGrowth {
@@ -2654,16 +2672,39 @@ fn positions(properties: &[StoredProperty], hdus: &[Hdu]) -> Vec<u64> {
         .collect()
 }
 
-/// `input` compressed into `out` under `compression`, or `None` for the raw fallback. `header`
-/// is what makes the unit an XISF one, which a build without `xisf` has none of.
+/// `input` compressed into `out` by the unit's `encoder` under `compression`, or `None` for the
+/// raw fallback; an allocation libzstd was refused is the error. `header` is what makes the
+/// unit an XISF one, which a build without `xisf` has none of.
 #[cfg(feature = "xisf")]
 fn encode(
     _header: &XisfHeader,
+    encoder: &mut Encoder,
     compression: Compression,
     input: &[u8],
     out: &mut [u8],
-) -> Option<usize> {
-    crate::xisf::compress::compress(compression.codec, compression.level, input, out)
+) -> io::Result<Option<usize>> {
+    encoder.compress(compression.codec, compression.level, input, out)
+}
+
+/// The encoders of `settings`' unit: libzstd's context when its blocks are compressed by zstd,
+/// at the level the plan resolved.
+#[cfg(feature = "xisf")]
+fn encoder(settings: &Settings) -> io::Result<Encoder> {
+    let zstd = settings
+        .compression
+        .filter(|c| c.codec == super::Codec::Zstd)
+        .and_then(super::plan::level);
+    Encoder::new(zstd)
+}
+
+/// A build without the `xisf` feature compresses nothing, and holds no encoder state.
+#[cfg(not(feature = "xisf"))]
+struct Encoder;
+
+/// A build without the `xisf` feature compresses nothing.
+#[cfg(not(feature = "xisf"))]
+fn encoder(_settings: &Settings) -> io::Result<Encoder> {
+    Ok(Encoder)
 }
 
 /// The length of the subblock that starts `at` bytes into `block`, cut by the subblock size
@@ -2689,10 +2730,11 @@ fn split(header: &XisfHeader, _block: Block, _at: u64) -> u64 {
 #[cfg(not(feature = "xisf"))]
 fn encode(
     header: &XisfHeader,
+    _encoder: &mut Encoder,
     _compression: Compression,
     _input: &[u8],
     _out: &mut [u8],
-) -> Option<usize> {
+) -> io::Result<Option<usize>> {
     match *header {}
 }
 
@@ -3374,6 +3416,7 @@ fn features() -> String {
         ("fits", cfg!(feature = "fits")),
         ("xisf", cfg!(feature = "xisf")),
         ("checksum", cfg!(feature = "checksum")),
+        ("libzstd", cfg!(feature = "libzstd")),
     ];
     let on: Vec<&str> = all.iter().filter(|(_, on)| *on).map(|(n, _)| *n).collect();
     if on.is_empty() {
@@ -3752,6 +3795,7 @@ mod tests {
             ("fits", cfg!(feature = "fits")),
             ("xisf", cfg!(feature = "xisf")),
             ("checksum", cfg!(feature = "checksum")),
+            ("libzstd", cfg!(feature = "libzstd")),
         ]
         .iter()
         .filter(|(_, on)| *on)
@@ -4426,6 +4470,7 @@ mod xisf_tests {
             ("fits", cfg!(feature = "fits")),
             ("xisf", cfg!(feature = "xisf")),
             ("checksum", cfg!(feature = "checksum")),
+            ("libzstd", cfg!(feature = "libzstd")),
         ]
         .iter()
         .filter(|(_, on)| *on)

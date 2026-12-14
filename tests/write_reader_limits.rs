@@ -12,8 +12,10 @@
 //! uncompressed header with attachments is shorter than its bound, and its just-over cap is one
 //! under the length the unit declares.
 //!
-//! `zstd_window_bytes` is the one cap no lane writes: a build without `libzstd` has no zstd
-//! encoder, and its note is graded on the plan in `tests/xisf_write_decisions.rs`.
+//! `zstd_window_bytes` is written only under `libzstd`, the one build with a zstd encoder: there
+//! each admitted level's window is graded both ways on a block above 8 MiB, and against the
+//! window its frame declares. Without the feature its note is graded on the plan alone, in
+//! `tests/xisf_write_decisions.rs`.
 
 #![cfg(all(feature = "write", feature = "read"))]
 #![cfg(any(feature = "fits", feature = "xisf"))]
@@ -592,4 +594,85 @@ fn an_excess_a_setting_causes_is_refused_not_noted() {
     refused(&stated, &image, "compression");
     let auto = stated.with_compression(Compression::new(Codec::Lz4));
     assert!(!auto.plan(&image).is_refused());
+}
+
+/// The window a zstd frame declares (RFC 8878 §3.1.1.1): its `Window_Descriptor`, an exponent
+/// and a mantissa in eighths. A frame of a block larger than its window is never one segment,
+/// so the descriptor is there.
+#[cfg(feature = "libzstd")]
+fn declared_window(frame: &[u8]) -> u64 {
+    assert_eq!(frame[..4], [0x28, 0xB5, 0x2F, 0xFD], "a zstd frame");
+    let descriptor = frame[4];
+    assert_eq!(
+        descriptor & 0x20,
+        0,
+        "a single-segment frame states no window"
+    );
+    let window = frame[5];
+    let base = 1u64 << (10 + (window >> 3));
+    base + base / 8 * u64::from(window & 7)
+}
+
+/// The first attached block of `bytes`, as its `location` states it.
+#[cfg(feature = "libzstd")]
+fn first_block(bytes: &[u8]) -> &[u8] {
+    let length = u32::from_le_bytes(bytes[8..12].try_into().expect("a length")) as usize;
+    let header = std::str::from_utf8(&bytes[16..16 + length]).expect("UTF-8");
+    let at = header
+        .find("location=\"attachment:")
+        .expect("an attached block");
+    let rest = &header[at + "location=\"attachment:".len()..];
+    let mut parts = rest[..rest.find('"').expect("a quote")].split(':');
+    let mut next = || {
+        parts
+            .next()
+            .expect("a part")
+            .parse::<usize>()
+            .expect("a number")
+    };
+    let (position, size) = (next(), next());
+    &bytes[position..position + size]
+}
+
+/// Criterion *No zstd frame declares a window above the reader's cap*, and the
+/// `zstd_window_bytes` row of criterion 47. Each admitted level's edge, 1, 2, 3, 9, 17 and 19,
+/// on one unsplit 9 MiB block, more than any window: the window its frame declares is the
+/// plan's table for that level, never above the default 8 MiB cap, and the plan's note is true
+/// both ways, a reader one byte under the window refusing the unit and one at it reading it.
+#[cfg(feature = "libzstd")]
+#[test]
+fn no_zstd_frame_declares_a_window_above_the_readers_cap() {
+    use astroframe::{Codec, Compression, Subblocks};
+    let cap = Limits::default().zstd_window_bytes;
+    assert_eq!(cap, 8 << 20);
+    // The plan's window table, as the levels' edges state it.
+    for (level, window) in [
+        (1, 1u64 << 19),
+        (2, 1 << 20),
+        (3, 1 << 21),
+        (9, 1 << 22),
+        (17, 1 << 23),
+        (19, 1 << 23),
+    ] {
+        let compression = Compression::new(Codec::Zstd)
+            .with_level(level)
+            .with_subblocks(Subblocks::Whole);
+        let row = Row::new(
+            "zstd_window_bytes",
+            |l, v| l.zstd_window_bytes = v,
+            Figure::Known(window),
+            options(Format::Xisf).with_compression(compression),
+            Document::from(spec(2304, 2048, 1, SampleFormat::U16)),
+        );
+        let bytes = row.written(&row.options, &format!("zstd level {level}"));
+        let block = first_block(&bytes);
+        assert!(block.len() < 9 << 20, "level {level}: the block is coded");
+        let declared = declared_window(block);
+        assert_eq!(declared, window, "level {level}: the frame and the table");
+        assert!(
+            declared <= cap,
+            "level {level}: {declared} past the default cap"
+        );
+        row.grade();
+    }
 }

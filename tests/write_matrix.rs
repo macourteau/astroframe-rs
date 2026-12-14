@@ -709,7 +709,9 @@ mod xisf {
         (Checksum::Sha3_512, "sha3-512"),
     ];
 
-    /// No compression, then each codec this build writes, with and without shuffling.
+    /// No compression, then each codec this build writes, with and without shuffling: five
+    /// spellings with "none" in a build without `libzstd`.
+    #[cfg(not(feature = "libzstd"))]
     const CODINGS: [Option<(Codec, bool)>; 5] = [
         None,
         Some((Codec::Zlib, false)),
@@ -717,6 +719,40 @@ mod xisf {
         Some((Codec::Lz4, false)),
         Some((Codec::Lz4, true)),
     ];
+
+    /// No compression, then each codec this build writes, with and without shuffling: seven
+    /// spellings with "none" under `libzstd`, whose zstd rows are reread through the reader's
+    /// `ruzstd` decoder under the default `Limits`.
+    #[cfg(feature = "libzstd")]
+    const CODINGS: [Option<(Codec, bool)>; 7] = [
+        None,
+        Some((Codec::Zlib, false)),
+        Some((Codec::Zlib, true)),
+        Some((Codec::Lz4, false)),
+        Some((Codec::Lz4, true)),
+        Some((Codec::Zstd, false)),
+        Some((Codec::Zstd, true)),
+    ];
+
+    /// The core product's units: 9,072 under `libzstd`, 6,480 without it, where the build
+    /// computes every digest; a sixth of that without `checksum`.
+    #[cfg(not(feature = "libzstd"))]
+    const CORE_UNITS: usize = 6_480;
+
+    /// The core product's units: 9,072 under `libzstd`, 6,480 without it, where the build
+    /// computes every digest; a sixth of that without `checksum`.
+    #[cfg(feature = "libzstd")]
+    const CORE_UNITS: usize = 9_072;
+
+    /// The subblock set's units: 672 under `libzstd`, 448 without it, where the build
+    /// computes SHA-1; half of that without `checksum`.
+    #[cfg(not(feature = "libzstd"))]
+    const SUBBLOCK_UNITS: usize = 448;
+
+    /// The subblock set's units: 672 under `libzstd`, 448 without it, where the build
+    /// computes SHA-1; half of that without `checksum`.
+    #[cfg(feature = "libzstd")]
+    const SUBBLOCK_UNITS: usize = 672;
 
     const FORMATS: [SampleFormat; 9] = [
         SampleFormat::U8,
@@ -1252,8 +1288,29 @@ mod xisf {
                 out
             }
             Codec::Lz4 => lz4_flex::block::decompress(piece, u as usize).expect("a bare block"),
+            Codec::Zstd => zstd_frame(piece, what),
             other => panic!("{what}: {other:?} is not written in this build"),
         }
+    }
+
+    /// One zstd frame, the whole of `piece` (§10.6.10), decoded by `ruzstd`.
+    #[cfg(feature = "libzstd")]
+    fn zstd_frame(piece: &[u8], what: &str) -> Vec<u8> {
+        use std::io::Read;
+        let mut source = piece;
+        let mut decoder =
+            ruzstd::decoding::StreamingDecoder::new(&mut source).expect("a zstd frame");
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).expect("decodes");
+        drop(decoder);
+        assert!(source.is_empty(), "{what}: one frame, whole in its piece");
+        out
+    }
+
+    /// A build without `libzstd` writes no zstd frame.
+    #[cfg(not(feature = "libzstd"))]
+    fn zstd_frame(_piece: &[u8], what: &str) -> Vec<u8> {
+        panic!("{what}: zstd is not written in this build")
     }
 
     /// The block `stored`, of the image whose stored-order bytes are `raw`, against what its
@@ -1401,8 +1458,8 @@ mod xisf {
 
     // ------------------------------------------------------------------ the sets
 
-    /// The codec set: 5 codings × 3 locations × 9 formats × 2 kinds of samples × 2 supplies,
-    /// 540 units, each a 5 × 3 image of three channels. Its named shapes are among them: a
+    /// The codec set: 5 codings (7 under `libzstd`) × 3 locations × 9 formats × 2 kinds of
+    /// samples × 2 supplies, 540 units (756), each a 5 × 3 image of three channels. Its named shapes are among them: a
     /// block in which nothing shrank (random samples, unshuffled and shuffled), and shuffling
     /// asked of one-byte samples. Every supply of one plan writes the same bytes.
     #[test]
@@ -1438,14 +1495,15 @@ mod xisf {
                 }
             }
         }
-        assert_eq!(units, 540);
+        assert_eq!(units, CODINGS.len() * 108);
         assert!(nothing_shrank > 0 && one_byte_shuffled > 0);
     }
 
-    /// The core product of § Options → The test matrix: 5 codings × 6 checksums (none and the
-    /// five algorithms, where the build computes them) × 2 byte orders × 2 pixel storages × 3
-    /// locations × 6 XISF sample formats × 3 channel counts, 6,480 units, each a 5 × 3 image on a
-    /// seekable sink, supplied whole. Every unit rereads equal and reports the storage it states,
+    /// The core product of § Options → The test matrix: 7 codings under `libzstd` and 5
+    /// without × 6 checksums (none and the five algorithms, where the build computes them) × 2
+    /// byte orders × 2 pixel storages × 3 locations × 6 XISF sample formats × 3 channel counts,
+    /// 9,072 units under `libzstd` and 6,480 without, each a 5 × 3 image on a seekable sink,
+    /// supplied whole. Every unit rereads equal and reports the storage it states,
     /// and every block is the samples this test lays out itself, in the byte order and the
     /// storage of the unit, shuffled where its spelling says so; the query and the write agree
     /// on both sink kinds.
@@ -1509,7 +1567,8 @@ mod xisf {
             }
         }
         let checksums = if cfg!(feature = "checksum") { 6 } else { 1 };
-        assert_eq!(units, 5 * checksums * 2 * 2 * 3 * 6 * 3);
+        assert_eq!(units, CORE_UNITS / 6 * checksums);
+        assert_eq!(units, CODINGS.len() * checksums * 2 * 2 * 3 * 6 * 3);
     }
 
     // ------------------------------------------------------------------ sinks and supplies
@@ -1773,9 +1832,10 @@ mod xisf {
         assert_eq!(units, rows().len() * 6);
     }
 
-    /// The subblock set: 7 values × 4 compressed spellings × 2 (no digest, SHA-1, where the
-    /// build has the `checksum` feature) × 2 (attached, Base64) × 2 sinks × 2 formats, 448
-    /// units, 224 without it, each a 12 × 11 image of one channel: `Float32`, 528 bytes, and
+    /// The subblock set: 7 values × 6 compressed spellings under `libzstd` and 4 without × 2
+    /// (no digest, SHA-1, where the build has the `checksum` feature) × 2 (attached, Base64) ×
+    /// 2 sinks × 2 formats, 672 units under `libzstd` and 448 without, half that without
+    /// `checksum`, each a 12 × 11 image of one channel: `Float32`, 528 bytes, and
     /// `UInt16`, 264. The values are `Auto`, `Whole`, and `Bytes(n)` for `n` of 7, 256 and the
     /// block's length and one either side. Criterion *A stated subblock size is honoured
     /// exactly*: the `subblocks` attribute, on `Image` attached and on `Data` embedded, matches
@@ -1884,7 +1944,8 @@ mod xisf {
                 }
             }
         }
-        assert_eq!(units, 224 * digests.len());
+        assert_eq!(units, SUBBLOCK_UNITS / 2 * digests.len());
+        assert_eq!(units, 7 * (CODINGS.len() - 1) * digests.len() * 2 * 2 * 2);
         assert!(seventy_six > 0, "the 76-subblock case is in the set");
     }
 
@@ -1970,15 +2031,54 @@ mod xisf {
     /// positions and the level's value.
     #[test]
     fn the_zlib_levels() {
+        assert_eq!(level_sweep(Codec::Zlib, &ZLIB_LEVELS), 18);
+    }
+
+    /// The `XISF:CompressionLevel` of zstd levels 1 to 19, as §11.4.2's 1 to 100 scale puts
+    /// them: a table, not the writer's formula.
+    #[cfg(feature = "libzstd")]
+    const ZSTD_LEVELS: [(i32, &str); 19] = [
+        (1, "1"),
+        (2, "6"),
+        (3, "10"),
+        (4, "15"),
+        (5, "20"),
+        (6, "25"),
+        (7, "29"),
+        (8, "34"),
+        (9, "39"),
+        (10, "43"),
+        (11, "48"),
+        (12, "53"),
+        (13, "58"),
+        (14, "62"),
+        (15, "67"),
+        (16, "72"),
+        (17, "76"),
+        (18, "81"),
+        (19, "86"),
+    ];
+
+    /// The level sweep under `libzstd`: zstd at each of its nineteen levels × 2 shapes, 38
+    /// units, as the zlib sweep is graded; each frame is reread through `ruzstd`.
+    #[cfg(feature = "libzstd")]
+    #[test]
+    fn the_zstd_levels() {
+        assert_eq!(level_sweep(Codec::Zstd, &ZSTD_LEVELS), 38);
+    }
+
+    /// `codec` at each level of `levels`, the level and the `XISF:CompressionLevel` value it
+    /// states, on a shuffled `UInt16` image and an unshuffled `Float32` one: the units swept.
+    fn level_sweep(codec: Codec, levels: &[(i32, &str)]) -> usize {
         let shapes = [(SampleFormat::U16, true), (SampleFormat::F32, false)];
         let mut units = 0;
         for (format, shuffle) in shapes {
             let document = Document::from(spec(format, 7, 5, 3));
             let images = vec![samples(format, 105, Samples::Ramp, 0)];
             let mut reference: Option<(Vec<Finding>, String)> = None;
-            for (level, stated) in ZLIB_LEVELS {
-                let what = format!("{format:?}, shuffle {shuffle}, zlib level {level}");
-                let compression = Compression::new(Codec::Zlib)
+            for &(level, stated) in levels {
+                let what = format!("{format:?}, shuffle {shuffle}, {codec:?} level {level}");
+                let compression = Compression::new(codec)
                     .with_shuffle(shuffle)
                     .with_level(level);
                 let stated_level = options().with_compression(compression);
@@ -2003,7 +2103,7 @@ mod xisf {
                 }
                 if level == 1 {
                     let unstated = options()
-                        .with_compression(Compression::new(Codec::Zlib).with_shuffle(shuffle))
+                        .with_compression(Compression::new(codec).with_shuffle(shuffle))
                         .plan(&document);
                     let (default, _) = write(unstated, Supply::Whole, &images);
                     assert!(
@@ -2011,10 +2111,22 @@ mod xisf {
                         "{what}: the default level writes otherwise"
                     );
                 }
+                let (_, blocks) = subblock_unit(
+                    &stated_level,
+                    &document,
+                    &images,
+                    Supply::Whole,
+                    false,
+                    &what,
+                );
+                assert!(
+                    blocks[0].compression.is_some(),
+                    "{what}: the block is coded"
+                );
                 units += 1;
             }
         }
-        assert_eq!(units, 18);
+        units
     }
 
     /// A swept option changes only what it owns: against the same document uncompressed, each
@@ -2059,8 +2171,8 @@ mod xisf {
             reread(&bytes, &images, &what);
         }
     }
-    /// The checksum set: 5 codings × 5 digests × 3 locations × 9 formats × 2 kinds of samples ×
-    /// 2 supplies, 2700 units, each a 5 × 3 image of three channels on a sequential sink. Every
+    /// The checksum set: 5 codings (7 under `libzstd`) × 5 digests × 3 locations × 9 formats ×
+    /// 2 kinds of samples × 2 supplies, 2700 units (3780), each a 5 × 3 image of three channels on a sequential sink. Every
     /// unit's blocks carry `name:digest` on `Image` over their stored bytes, compressed or raw,
     /// an embedded block's decoded from its text, checked in `subblock_unit` against a digest
     /// this test computes. Every supply of one plan writes the same bytes, and every digest and
@@ -2103,7 +2215,7 @@ mod xisf {
                 }
             }
         }
-        assert_eq!(units, 2700);
+        assert_eq!(units, CODINGS.len() * 540);
     }
 
     #[cfg(feature = "checksum")]

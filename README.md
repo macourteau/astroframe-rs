@@ -9,9 +9,10 @@ exposure, gain, pixel scale, pointing, timestamps — and the pixels themselves,
 file's own sample type or normalized to `f32` in `[0,1]`, row-major and channel-planar.
 Nothing in it writes a frame.
 
-It is pure Rust end to end: no C library, no `-sys` crate, and no build-time toolchain
-beyond `cargo`. The compression and hashing dependencies are Rust implementations, and the
-crate itself sets `#![forbid(unsafe_code)]`.
+Its default feature set is pure Rust end to end: no C library, no `-sys` crate, and no
+build-time toolchain beyond `cargo`. The compression and hashing dependencies are Rust
+implementations, and the crate itself sets `#![forbid(unsafe_code)]`. The one exception is
+named and off by default: the `libzstd` feature, which compiles libzstd from C to write zstd.
 
 ```toml
 [dependencies]
@@ -357,6 +358,7 @@ before touching it.
 | `fits` | yes | The FITS decoder |
 | `xisf` | yes | The XISF decoder, and with it `quick-xml`, `lz4_flex`, `flate2`, `ruzstd` and `base64` |
 | `checksum` | yes | Verification of XISF block checksums (`sha1`, `sha2`, `sha3`) |
+| `libzstd` | no | The zstd encoder of the XISF writer: libzstd through `zstd`, `zstd-safe` and `zstd-sys`, compiled from C. Reading zstd needs none of it |
 
 The **empty** feature set is a supported configuration, not an accident: with both formats off
 the crate still compiles and still exposes the header types and the normalization primitive,

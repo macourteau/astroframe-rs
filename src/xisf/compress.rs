@@ -1,11 +1,14 @@
-//! The encoders of the XISF write direction: zlib (§10.6.4) and LZ4 (§10.6.6), each called
-//! slice to slice on one subblock. The one file that names an encoder.
+//! The encoders of the XISF write direction: zlib (§10.6.4), LZ4 (§10.6.6) and, under the
+//! `libzstd` feature, zstd (§10.6.10), each called slice to slice on one subblock. The one file
+//! that names an encoder, and the one where libzstd appears.
 //!
 //! Nothing here holds a level or a subblock size: both are the plan's, resolved once per image
 //! and passed in, and the split follows the size the plan recorded. Nothing here allocates an
 //! output either: every encoder writes into the buffer the writer hands it, sized by the
-//! codec's bound. Each call is one subblock and makes one stream, with no parameter beyond the
-//! level.
+//! codec's bound. Each call is one subblock and makes one stream or frame, with no parameter
+//! beyond the level: no window is set on the zstd encoder, whose window follows the level.
+
+use std::io;
 
 use crate::write::Codec;
 
@@ -17,27 +20,52 @@ pub(crate) fn subblock(bytes: u64, size: Option<u64>, at: u64) -> u64 {
     size.map_or(left, |size| size.min(left))
 }
 
-/// `input`, one subblock, compressed under `codec` at the resolved `level` into `out`, the
-/// output buffer of the codec's bound: the compressed length, or `None` for the raw fallback
-/// of §10.6.1.
-///
-/// Empty output, output not shorter than the input, output that does not fit `out`, and an
-/// encoder error all take that one path, so no encoder outcome is an error, and a compressed
-/// subblock is never exactly as long as its input (which a reader takes for raw bytes).
-pub(crate) fn compress(
-    codec: Codec,
-    level: Option<i32>,
-    input: &[u8],
-    out: &mut [u8],
-) -> Option<usize> {
-    let length = match codec {
-        Codec::Zlib => zlib(level?, input, out)?,
-        Codec::Lz4 => lz4_flex::block::compress_into(input, out).ok()?,
-        // A build without `libzstd` refuses `Codec::Zstd` at step 2b of the plan, so no block
-        // arrives here under it; were one to, its raw bytes are a block a reader decodes.
-        Codec::Zstd => return None,
-    };
-    (length > 0 && length < input.len() && length <= out.len()).then_some(length)
+/// The encoders of one unit, with the state that outlives a subblock: libzstd's compression
+/// context, which the opener creates before it writes a byte and every zstd subblock of the
+/// unit reuses. zlib and LZ4 keep nothing between calls.
+pub(crate) struct Encoder {
+    zstd: Option<Zstd>,
+}
+
+impl Encoder {
+    /// The encoders of a unit whose blocks are compressed by zstd at `zstd_level`, or by
+    /// another codec or none for `None`. Creating libzstd's context allocates the context
+    /// alone, through the Rust global allocator; a refusal is [`io::ErrorKind::OutOfMemory`].
+    pub(crate) fn new(zstd_level: Option<i32>) -> io::Result<Encoder> {
+        let zstd = match zstd_level {
+            Some(level) => Zstd::new(level)?,
+            None => None,
+        };
+        Ok(Encoder { zstd })
+    }
+
+    /// `input`, one subblock, compressed under `codec` at the resolved `level` into `out`, the
+    /// output buffer of the codec's bound: the compressed length, or `None` for the raw
+    /// fallback of §10.6.1.
+    ///
+    /// Empty output, output not shorter than the input, output that does not fit `out`, and an
+    /// encoder error all take that one path, so no encoder outcome is an error, and a
+    /// compressed subblock is never exactly as long as its input (which a reader takes for raw
+    /// bytes). The one error is not an outcome of the data: an allocation libzstd asked for
+    /// inside the call and was refused, [`io::ErrorKind::OutOfMemory`], which no subblock
+    /// stored raw may hide.
+    pub(crate) fn compress(
+        &mut self,
+        codec: Codec,
+        level: Option<i32>,
+        input: &[u8],
+        out: &mut [u8],
+    ) -> io::Result<Option<usize>> {
+        let length = match codec {
+            Codec::Zlib => level.and_then(|level| zlib(level, input, out)),
+            Codec::Lz4 => lz4_flex::block::compress_into(input, out).ok(),
+            Codec::Zstd => match (&mut self.zstd, level) {
+                (Some(zstd), Some(level)) => zstd.compress(level, input, out)?,
+                _ => None,
+            },
+        };
+        Ok(length.filter(|&n| n > 0 && n < input.len() && n <= out.len()))
+    }
 }
 
 /// The zlib stream of §10.6.4, header and Adler-32 trailer included, from `flate2` on the
@@ -53,9 +81,84 @@ fn zlib(level: i32, input: &[u8], out: &mut [u8]) -> Option<usize> {
     }
 }
 
+/// libzstd's compression context, through the `zstd` crate. Its `with-rust-allocator` feature
+/// routes the context and the workspace through the Rust global allocator, whose refusal
+/// libzstd reports as its `memory_allocation` code and the crate as
+/// [`io::ErrorKind::OutOfMemory`].
+#[cfg(feature = "libzstd")]
+struct Zstd(zstd::bulk::Compressor<'static>);
+
+#[cfg(feature = "libzstd")]
+impl Zstd {
+    fn new(level: i32) -> io::Result<Option<Zstd>> {
+        zstd::bulk::Compressor::new(level).map(|context| Some(Zstd(context)))
+    }
+
+    /// One frame (§10.6.10) holding `input`, at `level`. libzstd allocates its workspace inside
+    /// the first call, and again when a later subblock needs a larger one: that refusal is the
+    /// error, and every other failure, a frame that does not fit `out` among them, is the raw
+    /// fallback.
+    fn compress(&mut self, level: i32, input: &[u8], out: &mut [u8]) -> io::Result<Option<usize>> {
+        use zstd::zstd_safe::CParameter;
+        let context = self.0.context_mut();
+        if context
+            .set_parameter(CParameter::CompressionLevel(level))
+            .is_err()
+        {
+            return Ok(None);
+        }
+        match self.0.compress_to_buffer(input, out) {
+            Ok(length) => Ok(Some(length)),
+            Err(error) if error.kind() == io::ErrorKind::OutOfMemory => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// A build without `libzstd` has no zstd encoder: its plan refuses `Codec::Zstd` at step 2b,
+/// so no unit of it reaches here, and were one to, its blocks would take the raw fallback, which
+/// a reader decodes.
+#[cfg(not(feature = "libzstd"))]
+enum Zstd {}
+
+#[cfg(not(feature = "libzstd"))]
+impl Zstd {
+    fn new(_level: i32) -> io::Result<Option<Zstd>> {
+        Ok(None)
+    }
+
+    fn compress(
+        &mut self,
+        _level: i32,
+        _input: &[u8],
+        _out: &mut [u8],
+    ) -> io::Result<Option<usize>> {
+        match *self {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One subblock through a unit's encoders, `zstd_level` naming the level of its zstd
+    /// context, or none.
+    fn compress_at(
+        zstd_level: Option<i32>,
+        codec: Codec,
+        level: Option<i32>,
+        input: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let mut encoder = Encoder::new(zstd_level).expect("a context");
+        encoder
+            .compress(codec, level, input, out)
+            .expect("no allocation is refused")
+    }
+
+    fn compress(codec: Codec, level: Option<i32>, input: &[u8], out: &mut [u8]) -> Option<usize> {
+        compress_at(None, codec, level, input, out)
+    }
 
     /// Bytes no encoder shrinks: a xorshift stream.
     fn random(n: usize, mut state: u64) -> Vec<u8> {
@@ -126,7 +229,8 @@ mod tests {
     }
 
     /// The raw fallback: incompressible input, a buffer too small for the stream, a level the
-    /// encoder does not take, and the zstd codec of a build without `libzstd`.
+    /// encoder does not take, and the zstd codec of a unit holding no zstd context, as a build
+    /// without `libzstd` holds none.
     #[test]
     fn every_failure_to_shrink_is_the_raw_fallback() {
         let input = random(4096, 11);
@@ -178,5 +282,44 @@ mod tests {
             .expect("an input whose stream is exactly its length");
         let mut out = vec![0; equal.len() + 64];
         assert_eq!(compress(Codec::Zlib, Some(1), &equal, &mut out), None);
+    }
+
+    /// zstd at each admitted level is one frame (§10.6.10), its magic number first, which
+    /// `ruzstd`, the reader's decoder, reads back to the input; incompressible input and an
+    /// output buffer too small for the frame take the raw fallback. One context serves every
+    /// level and every subblock.
+    #[cfg(feature = "libzstd")]
+    #[test]
+    fn zstd_writes_one_frame_per_subblock() {
+        use std::io::Read;
+        let input: Vec<u8> = (0..4096u32).flat_map(|i| (i % 7).to_le_bytes()).collect();
+        let mut encoder = Encoder::new(Some(1)).expect("a context");
+        let bound = input.len() + (input.len() >> 8) + ((128 << 10) - input.len() >> 11);
+        for level in 1..=19 {
+            let mut out = vec![0; bound];
+            let n = encoder
+                .compress(Codec::Zstd, Some(level), &input, &mut out)
+                .expect("no allocation is refused")
+                .expect("shrinks");
+            assert_eq!(out[..4], [0x28, 0xB5, 0x2F, 0xFD], "level {level}");
+            let mut back = Vec::new();
+            ruzstd::decoding::StreamingDecoder::new(&out[..n])
+                .expect("a frame")
+                .read_to_end(&mut back)
+                .expect("decodes");
+            assert_eq!(back, input, "level {level}");
+        }
+        let noise = random(4096, 11);
+        let mut out = vec![0; bound];
+        let none = encoder.compress(Codec::Zstd, Some(1), &noise, &mut out);
+        assert_eq!(none.expect("no allocation is refused"), None);
+        let mut short = vec![0; 4];
+        let none = encoder.compress(Codec::Zstd, Some(1), &input, &mut short);
+        assert_eq!(none.expect("no allocation is refused"), None);
+        let after = encoder.compress(Codec::Zstd, Some(1), &input, &mut out);
+        assert!(
+            after.expect("no allocation is refused").is_some(),
+            "the context recovers"
+        );
     }
 }

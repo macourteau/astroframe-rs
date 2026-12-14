@@ -48,6 +48,11 @@
 //! a file in a format this build lacks is refused with [`Error::Unsupported`] when it is met.
 //! With no direction a build is the shared types and the normalization primitive.
 //!
+//! `libzstd`, off by default, supplies the writer's zstd encoder, libzstd through the `zstd`
+//! crate. It is the one feature that compiles C, and the default feature set is pure Rust. It
+//! gates no public item: without it a plan asking for zstd is refused for the build. Every build
+//! with `xisf` reads zstd.
+//!
 // The reading chapter: it links to the reading API, which exists under `read` alone, and
 // rustdoc fails on a link to an item that is not compiled.
 #![cfg_attr(feature = "read", doc = include_str!("reading.md"))]

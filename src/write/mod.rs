@@ -472,8 +472,9 @@ impl Compression {
 /// An XISF compression codec the writer can produce (§10.6).
 ///
 /// Every variant exists in every build. A codec this build cannot write refuses the plan with
-/// [`Cause::Build`]: `Zstd` does, since this crate has no zstd encoder. `lz4hc` is read and
-/// never written, so it has no variant.
+/// [`Cause::Build`]: `Zstd` does in a build without the `libzstd` feature, which supplies its
+/// one encoder, libzstd, and is off by default. Every build with `xisf` reads all three. `lz4hc`
+/// is read and never written, so it has no variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {
@@ -481,7 +482,8 @@ pub enum Codec {
     Zlib,
     /// LZ4, the block format (§10.6.6).
     Lz4,
-    /// Zstandard (§10.6.10).
+    /// Zstandard (§10.6.10), one frame per subblock, written by libzstd under the `libzstd`
+    /// feature.
     Zstd,
 }
 

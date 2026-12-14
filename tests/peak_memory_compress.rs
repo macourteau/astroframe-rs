@@ -113,6 +113,44 @@ fn the_writer_holds_what_a_compressed_block_needs() {
     an_aligned_unit_allocates_within_its_residency(&noise);
     an_embedded_unit_holds_its_block_and_its_text(&noise);
     property_blocks_are_stored_one_at_a_time();
+    #[cfg(feature = "libzstd")]
+    libzstd_allocates_within_its_residency(&noise);
+}
+
+/// Under `libzstd`, the context and the workspace libzstd allocates come from the global
+/// allocator and are counted: at the first and last level of each `E` the plan states, a
+/// shuffled image supplied whole to a seekable sink, the context created by the opener and the
+/// workspace by the first compress call, peaks within what `residency` states for it. The
+/// context and its workspace stay with the writer to `finish`, `E` for every later image.
+#[cfg(feature = "libzstd")]
+fn libzstd_allocates_within_its_residency(noise: &[u16]) {
+    let ramp: Vec<u16> = (0..S / 2).map(|i| (i / 7) as u16).collect();
+    for level in [1, 2, 3, 8, 9, 16, 17, 19] {
+        for (kind, samples) in [("noise", noise), ("ramp", &ramp[..])] {
+            let what = format!("zstd level {level}, {kind}");
+            let options = options(
+                Compression::new(Codec::Zstd)
+                    .with_shuffle(true)
+                    .with_level(level),
+            );
+            let plan = options.plan(&document());
+            assert!(!plan.is_refused(), "{what}: {}", plan.report());
+            let stated = plan.residency(SinkKind::Seekable, Supply::Whole).bytes();
+            alloc::reset();
+            let mut writer = plan.seekable(Discard::default()).expect("opens");
+            writer
+                .write_image(SampleSlice::U16(samples))
+                .expect("writes");
+            let (peak, live) = (alloc::peak() as u64, alloc::live() as u64);
+            eprintln!("{what}: peak {peak}, held after {live}, stated {stated}");
+            let (sink, report) = writer.finish().expect("finishes");
+            assert_eq!(report.bytes_written(), Some(sink.end), "{what}");
+            assert!(
+                peak <= stated,
+                "{what}: a peak of {peak} bytes, above the {stated} the seekable residency states"
+            );
+        }
+    }
 }
 
 /// A seekable sink that keeps nothing: it counts the bytes it is handed and where it stands.
