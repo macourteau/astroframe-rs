@@ -207,7 +207,7 @@ release that ships the writer, and the version stays 0.4.1 until then.
   `Image` per image in a fixed attribute and child order, each attribute only off its default
   and a stated integer `bounds` always, the keywords as `FITSKeyword` elements in FITS form
   with the document's after each image's own, and the properties at their scope. Pixel blocks
-  are attached unaligned, uncompressed and little-endian, in document order, with zero bytes in
+  are attached, uncompressed and little-endian, in document order, with zero bytes in
   every gap and positions measured from where the sink stood when the writer was built, so
   `finish` writes nothing beyond the flush. The other block settings, property blocks and
   `Normal` storage are not written by this version: an opener given one returns
@@ -258,6 +258,17 @@ release that ships the writer, and the version stays 0.4.1 until then.
   stores the same blocks a sequential one does. No decoded output moves: the reader is
   unchanged, and the suite under `--all-features` and under `read,fits,xisf,checksum` passes
   as it did.
+- XISF block alignment, under `write` and `xisf`: `WriteOptions::block_alignment` of 0 to 65,535
+  in every header layout mode (a header written at open, a header held to `finish`, and a header
+  patched into its reservation). A value of 0 or 1 attaches the blocks contiguously; from 2 up,
+  and need not be a power of two, every attached block starts on a multiple of it counted from
+  the start of the unit, the zero bytes between the header and the first block and between
+  blocks making up the difference, and `XISF:BlockAlignmentSize` states the value. The
+  alignment is part of the layout's fixed point: a reservation is sized at the widest
+  positions rounded to the alignment, its first block begins where the reservation ends, and
+  each later block at the end of the one before rounded up. No decoded output moves: the reader
+  is unchanged, and the suite under `--all-features` and under `read,fits,xisf,checksum`
+  passes as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
   edits the plan's copy of the document before any rule runs, and
   `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and

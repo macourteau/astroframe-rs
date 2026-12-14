@@ -1649,4 +1649,175 @@ mod xisf {
             }
         }
     }
+
+    // ------------------------------------------------------------------ the alignment set
+
+    /// `block_alignment` values: both readings of no alignment, the least that aligns, a value
+    /// that is no power of two, a page and the greatest.
+    const ALIGNMENTS: [u16; 6] = [0, 1, 2, 3000, 4096, 65_535];
+
+    /// The three ways an XISF unit's header is laid out.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Mode {
+        /// Plain blocks, the header written first.
+        First,
+        /// Compressed blocks on a sequential sink: the header is held and written last.
+        Held,
+        /// Compressed blocks on a seekable sink: the header is patched into its reservation.
+        Reserved,
+    }
+
+    const MODES: [Mode; 3] = [Mode::First, Mode::Held, Mode::Reserved];
+
+    /// The options of `mode` at `alignment`.
+    fn aligned(mode: Mode, alignment: u16) -> WriteOptions {
+        let coding = match mode {
+            Mode::First => None,
+            _ => Some((Codec::Zlib, false)),
+        };
+        coded(coding).with_block_alignment(alignment)
+    }
+
+    /// The bytes `plan` writes on `sink`, each image supplied whole.
+    fn write_on(plan: WritePlan, sink: SinkKind, images: &[Native]) -> Vec<u8> {
+        fn feed<W: std::io::Write>(mut writer: astroframe::Writer<W>, images: &[Native]) -> W {
+            for image in images {
+                writer
+                    .write_image(image.to_samples().as_slice())
+                    .expect("writes");
+            }
+            writer.finish().expect("finishes").0
+        }
+        match sink {
+            SinkKind::Seekable => feed(
+                plan.seekable(Cursor::new(Vec::new())).expect("opens"),
+                images,
+            )
+            .into_inner(),
+            _ => feed(plan.sequential(Vec::new()).expect("opens"), images),
+        }
+    }
+
+    /// Whether `f` is the `Note` on the property `block_alignment` generates.
+    fn owned_by_alignment(f: &Finding) -> bool {
+        f.subject() == Subject::Document
+            && f.effect() == Effect::Note
+            && f.detail().contains("XISF:BlockAlignmentSize")
+    }
+
+    /// The header with the property `block_alignment` generates removed, and the values
+    /// `blanked` blanks.
+    fn without_alignment(header: &str) -> String {
+        let mut out = blanked(header);
+        let start = "<Property id=\"XISF:BlockAlignmentSize\"";
+        if let Some(at) = out.find(start) {
+            let to = at + out[at..].find("/>").expect("an end");
+            out.replace_range(at..to + 2, "");
+        }
+        out
+    }
+
+    /// One unit of the alignment set, asserted: it rereads equal on the sink `mode` writes on,
+    /// the query and the write agree on both sinks, every block starts on a multiple of the
+    /// alignment (and, from the second, at the end of the one before rounded up), every byte
+    /// between the header's end and the last block's end that is no block's is zero, the unit
+    /// ends with its last block, and `XISF:BlockAlignmentSize` is stated for 2 and more alone.
+    /// Returns the bytes.
+    fn aligned_unit(mode: Mode, alignment: u16, document: &Document, images: &[Native]) -> Vec<u8> {
+        let what = format!("{mode:?}, alignment {alignment}, {} images", images.len());
+        let options = aligned(mode, alignment);
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{what}: {}", plan.report());
+        assert_query_and_write_agree_on(&options, document, images, BOTH, &what);
+        let planned = plan.document().clone();
+        let sink = match mode {
+            Mode::Reserved => SinkKind::Seekable,
+            _ => SinkKind::Sequential,
+        };
+        let bytes = write_on(plan, sink, images);
+        assert_xisf_header_parses(&bytes, &planned, &what);
+        reread(&bytes, images, &what);
+        let text = header(&bytes);
+        let a = u64::from(alignment.max(1));
+        let mut end = 16 + text.len() as u64;
+        let mut gaps = 0;
+        let placed = blocks(text);
+        assert_eq!(placed.len(), images.len(), "{what}");
+        for (i, (_, position, size)) in placed.into_iter().enumerate() {
+            let what = format!("{what}: block {i}");
+            assert_eq!(position % a, 0, "{what}: at {position}");
+            assert!(position >= end, "{what}: overlaps");
+            // A reservation is longer than the header it holds, so its block is no nearer.
+            if i > 0 || mode != Mode::Reserved {
+                assert_eq!(position, end.next_multiple_of(a), "{what}: not the next");
+            }
+            let gap = &bytes[end as usize..position as usize];
+            assert!(
+                gap.iter().all(|&b| b == 0),
+                "{what}: a gap byte is not zero"
+            );
+            gaps += gap.len();
+            end = position + size;
+        }
+        assert_eq!(bytes.len() as u64, end, "{what}: the unit's end");
+        if alignment >= 2 {
+            assert!(gaps > 0, "{what}: no gap, so nothing was graded");
+        }
+        let stated = generated(text, "XISF:BlockAlignmentSize");
+        let want = (alignment >= 2).then(|| alignment.to_string());
+        assert_eq!(stated, want.as_deref(), "{what}: XISF:BlockAlignmentSize");
+        bytes
+    }
+
+    /// The alignment set: 6 `block_alignment` values × 3 header layout modes × 2 image counts,
+    /// 36 units, each written on a sequential sink or, for the reservation, a seekable one, and
+    /// compared on both. Against the unit of alignment 0 in the same mode, an alignment moves
+    /// only what it owns: not one byte of any block, no finding but the `Note` on its property,
+    /// and in the header only that property and the positions.
+    #[test]
+    fn the_xisf_alignments() {
+        let mut units = 0;
+        for count in [1, 2] {
+            let mut document = Document::from(spec(SampleFormat::U16, 40, 30, 1));
+            let mut images = vec![samples(SampleFormat::U16, 1200, Samples::Ramp, 1)];
+            if count == 2 {
+                document.push(spec(SampleFormat::F32, 20, 10, 1));
+                images.push(samples(SampleFormat::F32, 200, Samples::Random, 2));
+            }
+            let stored = |bytes: &[u8]| -> Vec<Vec<u8>> {
+                blocks(header(bytes))
+                    .iter()
+                    .map(|&(_, position, size)| {
+                        bytes[position as usize..(position + size) as usize].to_vec()
+                    })
+                    .collect()
+            };
+            for mode in MODES {
+                let mut base: Option<(Vec<Vec<u8>>, String, Vec<Finding>)> = None;
+                for alignment in ALIGNMENTS {
+                    let bytes = aligned_unit(mode, alignment, &document, &images);
+                    let plan = aligned(mode, alignment).plan(&document);
+                    let kept: Vec<Finding> = plan
+                        .report()
+                        .findings()
+                        .iter()
+                        .filter(|f| !owned_by_alignment(f))
+                        .cloned()
+                        .collect();
+                    let now = (stored(&bytes), without_alignment(header(&bytes)), kept);
+                    match &base {
+                        None => base = Some(now),
+                        Some(first) => {
+                            let what = format!("{mode:?}, alignment {alignment}, {count} images");
+                            assert!(first.0 == now.0, "{what}: a block moved");
+                            assert_eq!(first.1, now.1, "{what}: the header moved");
+                            assert!(first.2 == now.2, "{what}: a finding moved");
+                        }
+                    }
+                    units += 1;
+                }
+            }
+        }
+        assert_eq!(units, 36);
+    }
 }

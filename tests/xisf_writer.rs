@@ -457,6 +457,94 @@ fn the_header_length_fixed_point_converges_into_its_reservation() {
     }
 }
 
+/// The same two fixed points under a block alignment of 100, whose positions cross a power of
+/// ten only in steps of 100: a comment grows byte by byte across each power of ten of the
+/// header's length from 10^4 to 10^5 (the aligned header's own 960 bytes put 10^3 out of
+/// reach). For a header written at open, every block is at a multiple of 100 and the first is
+/// the least one at or after the header's end; the second is where the first ends rounded up.
+/// For a header written last into its reservation, the first block begins where the
+/// reservation ends, at the least fixed point over the header at its widest with every
+/// position rounded, computed here from the sequential unit's header with each stored size
+/// replaced by the uncompressed one; the header fits it, the second block is the first's end
+/// rounded up, and every gap byte is zero.
+#[test]
+fn the_aligned_header_length_fixed_point_converges_at_every_digit_boundary() {
+    const A: u64 = 100;
+    let round = |n: u64| n.next_multiple_of(A);
+    let digits = |n: u64| n.to_string().len() as u64;
+    let plain = xisf().with_block_alignment(A as u16);
+    let options = plain
+        .clone()
+        .with_compression(Compression::new(Codec::Zlib));
+    let mut document = small();
+    document.push(u16_spec(10, 10, 1));
+    let (first, second) = (vec![7u16; 15], vec![5u16; 100]);
+    let uncompressed = [30u64, 200];
+    let images = [SampleSlice::U16(&first), SampleSlice::U16(&second)];
+    let with_comment = |comment: &str| {
+        let mut probe = document.clone();
+        probe.images_mut()[0]
+            .keywords_mut()
+            .push(Keyword::literal("K", "1").with_comment(comment));
+        probe
+    };
+    let base = unit(&write(&options, &with_comment(""), &images))
+        .header
+        .len();
+    for power in [10_000usize, 100_000] {
+        let (mut below, mut above) = (false, false);
+        for header in power - 120..power + 120 {
+            let probe = with_comment(&"c".repeat(header - base));
+            let what = format!("a header of about {header} bytes");
+            // Written at open.
+            let bytes = write(&plain, &probe, &images);
+            let unit = unit(&bytes);
+            unit.assert_laid_out(&what);
+            assert!(unit.blocks.iter().all(|&(p, _)| p % A == 0), "{what}");
+            let end = 16 + unit.header.len() as u64;
+            assert_eq!(unit.blocks[0].0, round(end), "{what}: the first block");
+            assert_eq!(
+                unit.blocks[1].0,
+                round(unit.blocks[0].0 + 30),
+                "{what}: the second block"
+            );
+            // Written last, into a reservation.
+            let sequential = write(&options, &probe, &images);
+            let exact = self::unit(&sequential);
+            let mut f = exact.header.len() as u64;
+            for (&(position, size), &u) in exact.blocks.iter().zip(&uncompressed) {
+                assert!(size < u, "{what}: the block shrank");
+                f = f - digits(position) - digits(size) + digits(u);
+            }
+            let mut reserved = f + 2;
+            let first_block = loop {
+                let p1 = round(16 + reserved);
+                let next = f + digits(p1) + digits(round(p1 + uncompressed[0]));
+                if next == reserved {
+                    break p1;
+                }
+                reserved = next;
+            };
+            let bytes = write_seekable(&options, &probe, &images);
+            let unit = self::unit(&bytes);
+            unit.assert_laid_out(&what);
+            assert_eq!(unit.blocks[0].0, first_block, "{what}: the reservation");
+            assert!(16 + unit.header.len() as u64 <= first_block, "{what}");
+            assert_eq!(
+                unit.blocks[1].0,
+                round(unit.blocks[0].0 + unit.blocks[0].1),
+                "{what}: the second block"
+            );
+            for i in 0..2 {
+                assert_eq!(unit.block(i), exact.block(i), "{what}: block {i}");
+            }
+            below |= first_block < power as u64;
+            above |= first_block >= power as u64;
+        }
+        assert!(below && above, "the first block crosses {power}");
+    }
+}
+
 // ------------------------------------------------------------------ the two sink kinds
 
 /// The header is whole in the sink when the opener returns, every block's position resolved,
@@ -783,7 +871,6 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
     normal.pixel_storage = Some(PixelStorage::Normal);
     let cases = [
         (xisf().with_location(BlockLocation::EmbeddedBase64), small()),
-        (xisf().with_block_alignment(4096), small()),
         (xisf().with_byte_order(ByteOrder::Big), small()),
         (xisf(), Document::from(normal)),
         (xisf(), block),

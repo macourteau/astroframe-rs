@@ -197,11 +197,11 @@ impl WritePlan {
             return Err(error);
         }
         match &self.xisf {
-            Some(header) => match unwritten(header, &self.settings) {
+            Some(header) => match unwritten(header) {
                 None => Ok(()),
                 Some(what) => Err(Error::Unsupported(format!(
                     "cannot write XISF {what}: this version of astroframe writes XISF blocks \
-                     attached unaligned, in the little-endian byte order and the Planar storage"
+                     attached, in the little-endian byte order and the Planar storage"
                 ))),
             },
             None => Ok(()),
@@ -1964,14 +1964,11 @@ fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
 /// open, over uncompressed blocks, or it is written last, over blocks compressed, split as the
 /// plan recorded, or digested.
 #[cfg(feature = "xisf")]
-fn unwritten(header: &XisfHeader, settings: &Settings) -> Option<&'static str> {
+fn unwritten(header: &XisfHeader) -> Option<&'static str> {
     use crate::xisf::encode::Location;
     let blocks = || header.images.iter().map(|image| &image.block);
     if blocks().any(|b| !matches!(b.location, Location::Attachment)) {
         return Some("with an embedded block");
-    }
-    if settings.block_alignment > 1 {
-        return Some("with a block alignment");
     }
     if header
         .images
@@ -1995,7 +1992,7 @@ fn unwritten(header: &XisfHeader, settings: &Settings) -> Option<&'static str> {
 
 /// A build without the `xisf` feature resolves no XISF header.
 #[cfg(not(feature = "xisf"))]
-fn unwritten(header: &XisfHeader, _settings: &Settings) -> Option<&'static str> {
+fn unwritten(header: &XisfHeader) -> Option<&'static str> {
     match *header {}
 }
 
