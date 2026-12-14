@@ -330,6 +330,99 @@ fn the_usage_sketches_work() -> astroframe::Result<()> {
     Ok(())
 }
 
+/// Sketches (f) and (c) as written: images from scratch with document-scope metadata and
+/// opaque caller data, written to a file; then a streamed same-format copy of that file, its
+/// property blocks fetched first. The copy rereads with the block's bytes and every sample.
+#[cfg(all(feature = "xisf", feature = "read"))]
+#[test]
+fn the_xisf_usage_sketches_work() -> astroframe::Result<()> {
+    use astroframe::{
+        BlockBytes, BlockDimensions, ByteOrder, Conformance, Property, PropertyType, Reader,
+        Samples,
+    };
+    struct Frame {
+        spec: ImageSpec,
+        samples: Samples,
+    }
+    let scratch = Scratch::new("xisf-sketches");
+    let (path, src, dst) = (
+        scratch.path("frames.xisf"),
+        scratch.path("frames.xisf"),
+        scratch.path("copy.xisf"),
+    );
+    let frames = [
+        Frame {
+            spec: ImageSpec::new(5, 3, 1, SampleFormat::U16)?,
+            samples: Samples::U16(ramp(15)),
+        },
+        Frame {
+            spec: ImageSpec::new(4, 2, 1, SampleFormat::U16)?,
+            samples: Samples::U16((0..8).map(|v| v * 1000).collect()),
+        },
+    ];
+    let blob: Vec<u8> = (0..40).collect();
+    let length = blob.len() as u64;
+    // (f)
+    let mut document = Document::new();
+    document
+        .keywords_mut()
+        .push(Keyword::string("OBSERVER", "..."));
+    frames
+        .iter()
+        .for_each(|frame| document.push(frame.spec.clone()));
+    let state = BlockBytes::new(blob, BlockDimensions::Vector { length }, ByteOrder::Little);
+    document.images_mut()[0]
+        .properties_mut()
+        .push(Property::block(
+            "Pipeline:State",
+            PropertyType::UI8Vector,
+            state.clone(),
+        ));
+    let mut writer = WriteOptions::new(Format::Xisf)
+        .plan(&document)
+        .create(&path)?;
+    for frame in &frames {
+        writer.write_image(frame.samples.as_slice())?;
+    }
+    writer.finish()?;
+    // (c)
+    let (mut headers, mut document) = (Reader::open(&src)?, Document::new());
+    while headers.next_image()? {
+        document.push_header(&headers.current_header()?)?;
+    }
+    headers.read_property_blocks(document.properties_mut())?;
+    for image in document.images_mut() {
+        headers.read_property_blocks(image.properties_mut())?;
+    }
+    let options = WriteOptions::new(Format::Xisf).with_conformance(Conformance::Lenient);
+    let (mut reader, mut writer) = (Reader::open(&src)?, options.plan(&document).create(&dst)?);
+    while reader.next_image()? {
+        let mut chunks = reader.chunks();
+        while let Some(chunk) = chunks.next_chunk()? {
+            writer.write_at(chunk.range().start, chunk.samples())?;
+        }
+    }
+    writer.finish()?.0.sync_all()?;
+    // Each file rereads as the frames, the block by its bytes.
+    for path in [&src, &dst] {
+        let mut copy = Reader::open(path)?;
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(copy.next_image()?, "image {i}");
+            let header = copy.current_header()?;
+            let mut list: Vec<_> = header.properties().iter().cloned().collect();
+            copy.read_property_blocks(&mut list)?;
+            let fetched: Vec<_> = list.iter().filter_map(|p| p.value().as_bytes()).collect();
+            match i {
+                0 => assert_eq!(fetched, [&state], "{}", path.display()),
+                _ => assert!(fetched.is_empty()),
+            }
+            assert!(copy.read_samples()? == frame.samples, "image {i}");
+        }
+        assert!(!copy.next_image()?);
+    }
+    Ok(())
+}
+
 fn send_sync<T: Send + Sync>() {}
 
 /// The write types cross threads, and a writer is exactly as `Send` and `Sync` as its sink.
