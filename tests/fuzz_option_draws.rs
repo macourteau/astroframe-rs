@@ -207,3 +207,69 @@ fn the_option_draws_reach_every_setting() {
         }
     }
 }
+
+/// `write_structured` feeds every surface caller text reaches: FITS cards and XML attributes
+/// through keywords at both scopes and image attributes holding text, XML character data
+/// through `String` properties, and the XML document's own structure through properties at
+/// both scopes and several images.
+#[test]
+fn the_document_draw_reaches_every_surface() {
+    use astroframe::PropertyType;
+    use input::{Input, document};
+    use std::collections::BTreeSet;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as u8
+    };
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for _ in 0..20_000 {
+        let bytes: Vec<u8> = (0..256).map(|_| next()).collect();
+        let d = document(&mut Input::new(&bytes));
+        if !d.keywords().is_empty() {
+            seen.insert("document keyword");
+        }
+        if !d.properties().is_empty() {
+            seen.insert("document property");
+        }
+        if d.images().len() > 1 {
+            seen.insert("several images");
+        }
+        let properties = d
+            .properties()
+            .iter()
+            .chain(d.images().iter().flat_map(|i| i.properties()));
+        for p in properties {
+            if *p.property_type() == PropertyType::String {
+                seen.insert("string property");
+            }
+        }
+        for image in d.images() {
+            if !image.keywords().is_empty() {
+                seen.insert("image keyword");
+            }
+            if !image.properties().is_empty() {
+                seen.insert("image property");
+            }
+            if image.id.is_some() {
+                seen.insert("attribute text");
+            }
+        }
+    }
+    let want = [
+        "document keyword",
+        "document property",
+        "several images",
+        "string property",
+        "image keyword",
+        "image property",
+        "attribute text",
+    ];
+    let missing: Vec<&&str> = want.iter().filter(|w| !seen.contains(**w)).collect();
+    assert!(
+        missing.is_empty(),
+        "the document draw never reaches {missing:?}"
+    );
+}

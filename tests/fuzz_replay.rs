@@ -1454,6 +1454,7 @@ struct Tally {
     with_blocks: usize,
     non_char: usize,
     zstd_draw: usize,
+    transcoded: usize,
     past_limits: usize,
     lenient: std::collections::BTreeSet<String>,
     written: usize,
@@ -1479,7 +1480,11 @@ fn write_lane(target: &str, name: &str, data: &[u8], tally: &mut Tally) {
     };
     let written = |report: &WriteReport| -> bool { !report.is_refused() };
     match target {
-        "transcode" => tally.written += write::transcode(data),
+        "transcode" => {
+            let written = write::transcode(data);
+            tally.transcoded += written;
+            tally.written += written;
+        }
         "write_structured" => {
             let report = write::write_structured(data);
             if name.ends_with("xisf-header-past-a-small-cap") {
@@ -1659,6 +1664,13 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
         );
         assert_eq!(tally.zstd_draw, 1, "the zstd-draw copy seed was not graded");
         assert!(tally.past_limits > 0, "the small-cap seed was not graded");
+        // Each copy seed is a whole file from its first byte, written to both targets.
+        assert!(
+            tally.transcoded >= tally.copy_seeds,
+            "transcode wrote {} plans from {} copy seeds",
+            tally.transcoded,
+            tally.copy_seeds
+        );
     }
 }
 
@@ -1797,6 +1809,28 @@ fn plumbing() {
         assert!(
             line.starts_with("use astroframe") || line.starts_with("use std"),
             "the input decoder names more than the crate and std: {line}"
+        );
+    }
+    // One file, compiled by both crates: the fuzz crate as its `input` module, this file by
+    // path; and it holds the allocation bounds and the fuzz `Limits`.
+    assert!(
+        read("fuzz/src/lib.rs")
+            .lines()
+            .any(|l| l == "pub mod input;"),
+        "the fuzz crate does not compile fuzz/src/input.rs"
+    );
+    assert!(
+        read("tests/fuzz_replay.rs").contains("#[path = \"../fuzz/src/input.rs\"]"),
+        "the replay does not include fuzz/src/input.rs"
+    );
+    for item in [
+        "pub const ALLOC_MULTIPLE",
+        "pub const WRITE_MULTIPLE",
+        "pub fn limits()",
+    ] {
+        assert!(
+            decoder.contains(item),
+            "fuzz/src/input.rs does not hold `{item}`"
         );
     }
     let cargo = read("Cargo.toml");
