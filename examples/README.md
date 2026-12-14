@@ -71,10 +71,9 @@ slowly enough to be misleading about this crate's speed.
 
 ## CI, and what is not in it
 
-CI compiles them with `-D warnings` on every push. That is a compile-time
-contract on the public surface: nothing else in the pipeline fails when an API an example
-demonstrates gets renamed, because `cargo test` does not build examples and a doc comment
-cannot call a method.
+CI compiles them with `-D warnings` on every push, and `cargo test` builds every example
+whose features are on. That is a compile-time contract on the public surface: a doc comment
+cannot call a method, so an example is where renaming an API it demonstrates fails.
 
 CI does not *run* the reading examples, because running them needs a frame, and real frames
 are not in the repository. The writing examples that build what they write need none, and
