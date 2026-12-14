@@ -1542,7 +1542,7 @@ fn write_lane(target: &str, name: &str, data: &[u8], tally: &mut Tally) {
             if let Some(holds) = expected {
                 assert!(
                     holds,
-                    "{name}: the expected outcome does not hold\nFITS:\n{fits}\nXISF:\n{xisf}"
+                    "{name}: the expected outcome does not hold\nthe FITS report:\n{fits}\nthe XISF report:\n{xisf}"
                 );
                 tally.lenient.insert(seed.to_owned());
             }
