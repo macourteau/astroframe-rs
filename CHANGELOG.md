@@ -220,8 +220,7 @@ release that ships the writer, and the version stays 0.4.1 until then.
   stored. A shuffled image supplied whole with no converter is gathered into its shuffled
   block from the caller's samples; in runs or converted it is accumulated first. A block no
   encoder shrinks is stored as its own bytes, plain when unshuffled and shuffled under its
-  `+sh` spelling when shuffled, with a `Note` on its image from `finish`. Compression on a
-  seekable sink is not written by this version: an opener given one returns `Unsupported`. A
+  `+sh` spelling when shuffled, with a `Note` on its image from `finish`. A
   stored segment longer than its input is the failed internal check `subblock-growth`. No
   decoded output moves: the reader's files are unchanged, and the suite under
   `--all-features` and under `read,fits,xisf,checksum` passes as it did.
@@ -240,11 +239,25 @@ release that ships the writer, and the version stays 0.4.1 until then.
   with the digest in lowercase Base16, and `XISF:ChecksumAlgorithms` states the name. A
   digested unit is held to `finish` on a sequential sink, compressed or not, since the header
   states each digest and a checksum without compression is not special-cased to stream after a
-  hashing pass. A digest on a seekable sink, and on a property block, is not written by this
-  version: an opener given the first returns `Unsupported`, and property blocks are not yet
-  written. Without the `checksum` feature a plan that asks for a digest is `Refused`, `Build`.
+  hashing pass. A digest on a property block is not written by this version, which writes no
+  property blocks. Without the `checksum` feature a plan that asks for a digest is `Refused`, `Build`.
   No decoded output moves: the reader is unchanged, and the suite under `--all-features` and
   under `read,fits,xisf,checksum` passes as it did.
+- The XISF header reservation, under `write` and `xisf`: a compressed or checksummed unit on
+  a seekable sink is not held. The opener writes a reservation of zero bytes, its length the
+  least fixed point of the layout over the header with every value the stored bytes decide at
+  its widest; each block streams as its image completes, at the end of the one before; and
+  `finish` renders the header with the stored sizes, positions and digests, compares it with
+  the reservation, and writes the signature and the header into it, at where the sink stood
+  when the writer was built, then seeks back to the unit's end and checks the sink stands
+  there. Until `finish` the unit's first sixteen bytes are zero, so an abandoned write is not
+  an XISF file. The space a header leaves unused is zero bytes, and no number is padded to
+  fill it. A rendered header longer than its reservation is the failed internal check
+  `xisf-header-reservation`, an `Io` raised before the seek; a sink that does not stand at the
+  unit's end after the write, as one opened for appending does not, is `Io`. A seekable sink
+  stores the same blocks a sequential one does. No decoded output moves: the reader is
+  unchanged, and the suite under `--all-features` and under `read,fits,xisf,checksum` passes
+  as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
   edits the plan's copy of the document before any rule runs, and
   `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and
