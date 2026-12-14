@@ -2,8 +2,9 @@
 //! exceptions*, for a FITS or an XISF input.
 //!
 //! Every position the reader accepts is described with `Document::push_header` and copied to
-//! its own format under `Conformance::Lenient`, with no converter and the default write limits,
-//! which admit any image the fuzz reader's limits let through. The plan must not be refused,
+//! its own format under `Conformance::Lenient`, with no converter, the fuzz `Limits` as
+//! `WriteOptions::limits`, and every other setting drawn from the bytes before the last, read
+//! from the end, so nothing is taken off the format signature. The plan must not be refused,
 //! every `NotWritten` or `Altered` finding must be one of the "still not carried" cases with the
 //! effect and cause the case gives, and the copy must reread as the document: every sample and
 //! the scaling pair by bits, every keyword the writer does not own and no finding names, as the
@@ -15,17 +16,27 @@
 //! order. A block the reader does not hand over stays a description, which the plan reports
 //! `NotWritten`, `ValueUnavailable`, a listed case.
 //!
-//! It names only the crate's public API, so `tests/copy_lenient_replay.rs` includes this file
-//! by path and replays the committed corpus through it on stable.
+//! Allocation is bounded for each half: the read half, the walk and the fetches, by the
+//! property-block bound plus the destination each read of samples sizes from its geometry; the
+//! write half by `WRITE_MULTIPLE` against the plan's predicted output.
+//!
+//! The copy rereads under the fuzz `Limits` unless the plan carries a `ReaderLimits` finding,
+//! which says the output is past them, and then under limits that admit it.
+//!
+//! It names only the crate's public API and the `crate::input`, `crate::write` and
+//! `crate::alloc` modules each including crate provides, so `tests/fuzz_replay.rs` includes
+//! this file by path and replays the committed corpus through it on stable.
 
 use std::io::Cursor;
-use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
-    Cause, Conformance, DecodeOptions, Document, Effect, Finding, Format, Header, ImageSpec,
-    Keyword, Property, PropertyValue, Reader, Samples, Scaling, Seekable, Subject, ValueKind,
-    WriteOptions,
+    Cause, DecodeOptions, Document, Effect, Finding, Format, Header, ImageSpec, Keyword, Limits,
+    Property, PropertyValue, Reader, Samples, Scaling, Seekable, Subject, ValueKind,
 };
+
+use crate::alloc;
+use crate::input::{Input, accumulate_implied, copy_options, property_blocks_bound, write_bound};
+use crate::write::{measured_write, predicted_output};
 
 /// What [`check`] did with an input.
 #[derive(Debug, PartialEq, Eq)]
@@ -304,8 +315,13 @@ type Walked<'a> = Option<Reader<Seekable<Cursor<&'a [u8]>>>>;
 
 /// Every position of `data` the reader accepts, as `options` reads it: its header and samples,
 /// and the reader. A position it declines, or whose samples it refuses, is not accepted; an
-/// error walking the file ends the walk.
-fn accepted(data: &[u8], options: DecodeOptions) -> (Vec<(Header, Samples)>, Walked<'_>) {
+/// error walking the file ends the walk. `implied` gathers the destination each read of samples
+/// sizes from its geometry.
+fn accepted<'a>(
+    data: &'a [u8],
+    options: DecodeOptions,
+    implied: &mut usize,
+) -> (Vec<(Header, Samples)>, Walked<'a>) {
     let Ok(mut reader) = options.seekable(Cursor::new(data)) else {
         return (Vec::new(), None);
     };
@@ -322,6 +338,14 @@ fn accepted(data: &[u8], options: DecodeOptions) -> (Vec<(Header, Samples)>, Wal
         }
         if header.decline_reason().is_some() {
             continue;
+        }
+        if let (Some(w), Some(h), Some(c), Some(f)) = (
+            header.width(),
+            header.height(),
+            header.channels(),
+            header.sample_format(),
+        ) {
+            *implied = accumulate_implied(*implied, w, h, c, f.bytes());
         }
         if let Ok(samples) = reader.read_samples() {
             out.push((header, samples));
@@ -349,9 +373,37 @@ fn fetched(reader: &mut Walked<'_>, document: &mut Document) {
     }
 }
 
+/// Limits that admit any output the copy can write: every cap at its largest.
+fn unlimited() -> Limits {
+    let mut l = Limits::default();
+    l.xml_header_bytes = u64::MAX;
+    l.xml_depth = u32::MAX;
+    l.xml_elements = u64::MAX;
+    l.subblock_count = u32::MAX;
+    l.attributes_per_element = u32::MAX;
+    l.attribute_value_bytes = u64::MAX;
+    l.keyword_value_bytes = u64::MAX;
+    l.stored_block_multiple = u64::MAX;
+    l.stored_block_floor_bytes = u64::MAX;
+    l.zstd_window_bytes = u64::MAX;
+    l.property_block_bytes = u64::MAX;
+    l.property_blocks_total_bytes = u64::MAX;
+    l.fits_header_bytes = u64::MAX;
+    l.fits_header_cards = u32::MAX;
+    l.hdus_per_advance = u32::MAX;
+    l.total_samples = u64::MAX;
+    l.decoded_output_bytes = u64::MAX;
+    l.materialized_bytes = u64::MAX;
+    l.skipped_block_bytes = u64::MAX;
+    l.images_per_source = u32::MAX;
+    l
+}
+
 /// The oracle. Panics, naming the broken clause, when the copy of `data` breaks criterion 58.
 pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
-    let (positions, mut source) = accepted(data, *options);
+    alloc::reset();
+    let mut implied = 0;
+    let (positions, mut source) = accepted(data, *options, &mut implied);
     if positions.is_empty() {
         return Copied::Nothing;
     }
@@ -362,16 +414,42 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         }
     }
     fetched(&mut source, &mut document);
+    drop(source);
+    let read = alloc::total();
+    let read_bound = property_blocks_bound(data.len()).saturating_add(implied);
+    assert!(
+        read <= read_bound,
+        "copy_lenient: the read half allocated {read} bytes from a {}-byte input, above the \
+         {read_bound} byte bound. Presume this is a bug in the allocation, not a bad bound: name \
+         the buffer that allocated and show why it is legitimate before touching ALLOC_MULTIPLE.",
+        data.len()
+    );
     let blocks = std::iter::once(document.properties())
         .chain(document.images().iter().map(|s| s.properties()))
         .flatten()
         .filter(|p| p.value().as_bytes().is_some())
         .count();
     let format = positions[0].0.format();
-    let write = WriteOptions::new(format)
-        .with_conformance(Conformance::Lenient)
-        .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
-    let plan = write.plan(&document);
+    let tail: Vec<u8> = data[..data.len().saturating_sub(1)]
+        .iter()
+        .rev()
+        .copied()
+        .collect();
+    let write = copy_options(&mut Input::new(&tail), format);
+    let supplied: Vec<Samples> = positions.iter().map(|(_, s)| s.clone()).collect();
+    let (plan, _, total) = measured_write(&write, &document, &supplied, "copy_lenient");
+    drop(supplied);
+    if !plan.is_refused() {
+        let predicted = predicted_output(&plan);
+        assert!(
+            total <= write_bound(predicted),
+            "copy_lenient: the write allocated {total} bytes for a predicted output of \
+             {predicted}, above the {} byte bound. Presume this is a bug in the writer's \
+             allocation: name the buffer and show why it is legitimate before touching \
+             WRITE_MULTIPLE.",
+            write_bound(predicted)
+        );
+    }
     if plan.is_refused() && format == Format::Xisf {
         // The one refusal a Lenient same-format copy meets: an image attribute holding a
         // character outside `Char`, each refusal `TargetFormat` on such an attribute.
@@ -461,6 +539,11 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         }
     }
 
+    let past_limits = plan
+        .report()
+        .findings()
+        .iter()
+        .any(|f| f.cause() == Some(Cause::ReaderLimits));
     let mut writer = match plan.sequential(Vec::new()) {
         Ok(writer) => writer,
         Err(error) => panic!("a plan not refused does not open: {error}"),
@@ -475,7 +558,13 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         Err(error) => panic!("finish fails: {error}"),
     };
 
-    let (reread, mut copy) = accepted(&bytes, *options);
+    // Past the fuzz limits, by the plan's own note, the copy rereads under limits that admit it.
+    let reread_options = if past_limits {
+        DecodeOptions::from(unlimited()).with_equal_length_subblocks(options.equal_length_subblocks)
+    } else {
+        *options
+    };
+    let (reread, mut copy) = accepted(&bytes, reread_options, &mut 0);
     assert_eq!(reread.len(), positions.len(), "the copy's positions");
     let mut again = Document::new();
     for (i, ((h0, s0), (h1, s1))) in positions.iter().zip(&reread).enumerate() {
