@@ -2792,7 +2792,7 @@ settles, by existing, that the format can hold the item.
 | XISF: the generated `Metadata` properties | `Note`, `WriterOwned`. They describe this header, and the source's describe another |
 | XISF: a property whose value the reader could not hand over: a `url(...)` or `path(...)` location, a block declaration the reader cannot read, a block past its cap, a block already passed on a sequential source | `NotWritten`, `ValueUnavailable`: there are no bytes to write. A seekable source under limits that admit the blocks has only the first two cases |
 | XISF: a declared `bounds` the reader could not use, on an integer image | `NotWritten`, `ValueUnavailable`. The header does not carry the declared text |
-| XISF: text holding a character outside the XML 1.0 `Char` production, which the reader accepted from a header that is not well-formed XML | `NotWritten`, `TargetFormat`. No XML document holds the character, not even as a reference, so the source's existence settles nothing here. The reader reports what it accepted, and only the item holding the character is left out |
+| XISF: text holding a character outside the XML 1.0 `Char` production, which the reader accepted from a header that is not well-formed XML | `NotWritten`, `TargetFormat`. No XML document holds the character, not even as a reference, so the source's existence settles nothing here. The reader reports what it accepted, and only the item holding the character is left out. In an attribute of the image the plan is `Refused`, `TargetFormat` instead, as § Rules the setting does not move has it, and the copy is not written |
 | Either: what the reader never surfaces | No finding. § Format support matrix lists the set. The writer is never handed it |
 
 ### Errors
