@@ -521,4 +521,36 @@ mod over_a_frame {
         assert!(with.contains("refused false"), "{out}");
         assert!(without.contains("refused true"), "{out}");
     }
+
+    /// A frame whose only position the reader declines has nothing to copy or to plan: both
+    /// programs say so on stderr and exit 1, the status of a frame they cannot take, and
+    /// neither makes a plan of a document with no image.
+    #[test]
+    fn a_frame_whose_only_position_is_declined_is_refused_without_a_plan() {
+        let frame = scratch("declined.xisf");
+        // `CIELab` is recognized and declined: the position exists and cannot be read.
+        let unit = Unit::new()
+            .attached(
+                r#"<Image geometry="4:3:3" sampleFormat="UInt16" colorSpace="CIELab" {loc}/>"#,
+                le_u16(&[0; 36]),
+            )
+            .build();
+        std::fs::write(&frame, unit).expect("writes");
+        for name in ["10_streamed_copy", "11_converters"] {
+            let run = Command::new(example(name))
+                .arg(&frame)
+                .output()
+                .expect("runs");
+            let (out, err) = (
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+            );
+            assert_eq!(run.status.code(), Some(1), "{name}: {out}{err}");
+            assert!(err.contains("no position"), "{name}: {err}");
+            assert!(
+                !out.contains("residency") && !err.contains("InvalidRequest"),
+                "{name}: {out}{err}"
+            );
+        }
+    }
 }

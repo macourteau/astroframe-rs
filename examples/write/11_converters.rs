@@ -99,12 +99,18 @@ fn main() -> astroframe::Result<()> {
     };
 
     let mut reader = Reader::open(&frame)?;
+    let frame_kind = reader.format();
     let mut document = Document::new();
     while reader.next_image()? {
         let header = reader.current_header()?;
         if header.decline_reason().is_none() {
             document.push_header(&header)?;
         }
+    }
+    // A frame whose every position is declined has nothing to plan: an outcome, not a call.
+    if document.images().is_empty() {
+        eprintln!("no position of {frame_kind} can be read, so there is nothing to plan");
+        std::process::exit(1);
     }
     println!("{} images described", document.images().len());
 

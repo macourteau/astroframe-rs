@@ -48,6 +48,12 @@ fn main() -> astroframe::Result<()> {
         }
         document.push_header(&reader.current_header()?)?;
     }
+    // A frame whose every position is declined is a frame this version cannot copy, which is
+    // an outcome and not a call to refuse: there is no document to plan.
+    if document.images().is_empty() {
+        eprintln!("{format}: no position of {positions} can be read, so there is nothing to copy");
+        std::process::exit(1);
+    }
     reader.read_property_blocks(document.properties_mut())?;
     for image in document.images_mut() {
         reader.read_property_blocks(image.properties_mut())?;
