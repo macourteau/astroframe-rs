@@ -111,6 +111,13 @@ jobs:
           cargo test --locked --no-default-features --features read,write \
             --test build_without_a_format --test shared_types --test normalization \
             --test write_validation
+      # An example built without a format prints the `Cause::Build` finding and goes on, and
+      # `tests/write_examples.rs` runs it only in this set. A full-test lane here is no option:
+      # the fits fixtures of `tests/decode_options.rs` are ungated.
+      - name: An example built without a format
+        run: |
+          cargo build --locked --examples --no-default-features --features read,write,xisf
+          cargo test --locked --no-default-features --features read,write,xisf --test write_examples
       # Two checks no test makes. Documentation on an always-compiled item may link only to
       # always-compiled items, and such a link breaks only with a direction off.
       - name: Documentation with each direction off

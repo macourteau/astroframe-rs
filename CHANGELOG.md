@@ -333,10 +333,10 @@ release that ships the writer, and the version stays 0.4.1 until then.
   reads zstd through `ruzstd`. No decoded output moves: the reader is unchanged, and the suite
   under the default set, under `--features libzstd` and under `read,fits,xisf,checksum` passes
   as it did, with libzstd's frames reread through `ruzstd`.
-- The writing examples, in `examples/write/` and declared in `Cargo.toml` with `read` and
-  `write` as their required features, never a format: `08_write_image`, `09_lossless_query`,
-  `10_streamed_copy`, `11_converters`, `12_multi_image`, `13_xisf_codecs` and
-  `14_sample_hooks`. An example run on a build that lacks a format prints the `Cause::Build`
+- The writing examples, in `examples/write/` and declared in `Cargo.toml`, each with directions
+  as its required features and never a format: `10_streamed_copy` and `11_converters` need
+  `read` and `write`; `08_write_image`, `09_lossless_query`, `12_multi_image`, `13_xisf_codecs`
+  and `14_sample_hooks` need `write` only. An example run on a build that lacks a format prints the `Cause::Build`
   finding for it and carries on with the format that is built.
 - The converter tool, `examples/write/convert.rs`: `cargo run --example convert` copies frames
   between FITS and XISF through one `WriteOptions`, with no dependency of its own.

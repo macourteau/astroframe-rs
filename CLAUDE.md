@@ -75,6 +75,13 @@ cargo test --locked --no-default-features --features read,write \
   --test build_without_a_format --test shared_types --test normalization \
   --test write_validation
 
+# An example built with a format off prints the `Cause::Build` finding and goes on, and
+# `tests/write_examples.rs` runs it only in this set. Build the examples first: the test runs
+# the binaries beside its own. No full-test lane fits here, since `tests/decode_options.rs`
+# has ungated fits fixtures.
+cargo build --locked --examples --no-default-features --features read,write,xisf
+cargo test --locked --no-default-features --features read,write,xisf --test write_examples
+
 # `missing_docs` and broken intra-doc links are both errors in CI, and neither clippy nor the
 # doctests reach them — only rustdoc does. Specification citations are what break this: a
 # reference written `[23]` reads to rustdoc as a link to an item named `23`.
