@@ -744,7 +744,10 @@ mod diff {
             _ => xisf_keywords(planned, reports, &reread, &mut push),
         }
         properties(None, planned.properties(), reread.properties(), &mut push);
-        let both = !planned.properties().is_empty()
+        // A copy of a generated property is not written, and the writer's own takes its place,
+        // which the generated rule below grades: it puts no stated property in `Metadata`.
+        let stated = |p: &Property| !GENERATED.contains(&p.id());
+        let both = planned.properties().iter().any(stated)
             && planned.images().iter().any(|s| !s.properties().is_empty());
         if target == Format::Xisf && both {
             // The reader merges the two scopes in element order, and the writer puts

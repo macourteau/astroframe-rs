@@ -2365,4 +2365,631 @@ mod xisf {
         }
         assert_eq!(units, 36);
     }
+
+    // ------------------------------------------------------------------ property blocks
+
+    /// Criterion 46, *Block values follow the table*, and the inline threshold set of § Options →
+    /// The test matrix: block-valued properties written from `BlockBytes`, reread and fetched.
+    mod property_blocks {
+        use super::*;
+        use astroframe::{
+            BlockBytes, BlockDimensions, Cause, Conformance, Property, PropertyType, Reader,
+        };
+
+        /// The thresholds and block lengths of the set (B-2839).
+        const THRESHOLDS: [u16; 3] = [0, 16, 65_535];
+        const LENGTHS: [usize; 5] = [0, 15, 16, 17, 65_536];
+
+        /// `n` bytes that every codec shrinks, distinct per `seed`.
+        fn ramp(n: usize, seed: u8) -> Vec<u8> {
+            (0..n).map(|i| (i / 8) as u8 ^ seed).collect()
+        }
+
+        /// A one-byte vector block of `bytes`, little-endian.
+        fn vector(bytes: Vec<u8>) -> BlockBytes {
+            let length = bytes.len() as u64;
+            BlockBytes::new(bytes, BlockDimensions::Vector { length }, ByteOrder::Little)
+        }
+
+        /// The 5 × 3 image every unit of these sets holds, and its samples.
+        fn image() -> (ImageSpec, Native) {
+            (
+                spec(SampleFormat::U16, 5, 3, 1),
+                samples(SampleFormat::U16, 15, Samples::Ramp, 1),
+            )
+        }
+
+        /// The element of the property `id` in `header`, start tag to end.
+        fn element<'a>(header: &'a str, id: &str) -> Option<&'a str> {
+            let at = header.find(&format!("<Property id=\"{id}\""))?;
+            let rest = &header[at..];
+            let tag = rest.find('>').expect("a start tag");
+            let end = match rest[..tag].ends_with('/') {
+                true => tag + 1,
+                false => tag + rest[tag..].find("</Property>").expect("an end tag") + 11,
+            };
+            Some(&rest[..end])
+        }
+
+        /// Every property of every scope of `bytes`, its blocks fetched by the reader that
+        /// described them: the document's, then each image's.
+        fn reread_properties(bytes: &[u8]) -> (Vec<Property>, Vec<Vec<Property>>) {
+            let mut reader = Reader::seekable(Cursor::new(bytes)).expect("reads");
+            let mut document = Document::new();
+            while reader.next_image().expect("walks") {
+                let header = reader.current_header().expect("a header");
+                document.push_header(&header).expect("describes");
+            }
+            reader
+                .read_property_blocks(document.properties_mut())
+                .expect("fetches");
+            for image in document.images_mut() {
+                reader
+                    .read_property_blocks(image.properties_mut())
+                    .expect("fetches");
+            }
+            let images = document.images().iter().map(|s| s.properties().to_vec());
+            (document.properties().to_vec(), images.collect())
+        }
+
+        /// The property-blocks design's lossless copy (A-139, B-2848): `got` has `want`'s
+        /// identifier, classified type, `format` and `comment`, and bytes of the same
+        /// dimensions, byte order and contents.
+        fn assert_lossless(got: &Property, want: &Property, what: &str) {
+            let classified = |p: &Property| PropertyType::classify(p.property_type().as_str());
+            assert_eq!(got.id(), want.id(), "{what}");
+            assert_eq!(classified(got), classified(want), "{what}");
+            assert_eq!(got.format(), want.format(), "{what}");
+            assert_eq!(got.comment(), want.comment(), "{what}");
+            let (Some(a), Some(b)) = (got.value().as_bytes(), want.value().as_bytes()) else {
+                panic!("{what}: {:?} rereads as {:?}", want.value(), got.value());
+            };
+            assert_eq!(a.dimensions(), b.dimensions(), "{what}");
+            assert_eq!(a.byte_order(), b.byte_order(), "{what}");
+            assert!(
+                a.as_slice() == b.as_slice(),
+                "{what}: the bytes reread otherwise"
+            );
+        }
+
+        /// The inline threshold set: three thresholds against five block lengths, in each
+        /// location, with compression on (zlib, shuffle asked) and off, 90 units. Each is the
+        /// criterion 27 check on both sinks, and its block rereads by its bytes: inline when it
+        /// is empty or within the threshold measured before compression (B-1443), empty with
+        /// nothing between its tags (B-1445), never shuffled (B-1442), and otherwise where
+        /// `location` puts the pixel block, attached ahead of it (B-930).
+        #[test]
+        fn the_inline_threshold_set() {
+            let mut units = 0;
+            for threshold in THRESHOLDS {
+                for length in LENGTHS {
+                    for location in LOCATIONS {
+                        for compressed in [false, true] {
+                            let what = format!(
+                                "threshold {threshold}, {length} bytes, {location:?}, \
+                                 compressed {compressed}"
+                            );
+                            let block = vector(ramp(length, 3));
+                            let (spec, pixels) = image();
+                            let mut document = Document::from(spec);
+                            document.images_mut()[0]
+                                .properties_mut()
+                                .push(Property::block(
+                                    "Pipeline:State",
+                                    PropertyType::UI8Vector,
+                                    block.clone(),
+                                ));
+                            let mut options = options()
+                                .with_location(location)
+                                .with_max_inline_block_bytes(threshold);
+                            if compressed {
+                                let zlib = Compression::new(Codec::Zlib).with_shuffle(true);
+                                options = options.with_compression(zlib);
+                            }
+                            let samples = std::slice::from_ref(&pixels);
+                            let bytes = assert_query_and_write_agree_on(
+                                &options, &document, samples, BOTH, &what,
+                            );
+                            let text = header(&bytes);
+                            let element = element(text, "Pipeline:State").expect("written");
+                            let inline = length == 0 || length <= usize::from(threshold);
+                            let hex = location == BlockLocation::EmbeddedBase16;
+                            let at = match (inline, location) {
+                                (true, _) if hex => "location=\"inline:hex\"",
+                                (true, _) => "location=\"inline:base64\"",
+                                (false, BlockLocation::Attachment) => "location=\"attachment:",
+                                (false, _) => "location=\"embedded\"",
+                            };
+                            assert!(element.contains(at), "{what}: {element}");
+                            assert!(!element.contains("+sh"), "{what}: {element}");
+                            assert!(!element.contains("value="), "{what}: {element}");
+                            if length == 0 {
+                                assert!(element.ends_with("\"></Property>"), "{what}: {element}");
+                                assert!(!element.contains("compression"), "{what}: {element}");
+                            }
+                            if compressed && length == 65_536 {
+                                let coded = format!("compression=\"zlib:{length}\"");
+                                assert!(element.contains(&coded), "{what}: {element}");
+                                assert!(text.contains("zlib+sh:30:2"), "{what}: the image's");
+                            }
+                            if !inline && location == BlockLocation::Attachment {
+                                let property = element
+                                    .split("location=\"attachment:")
+                                    .nth(1)
+                                    .and_then(|l| l.split(':').next())
+                                    .and_then(|p| p.parse::<u64>().ok())
+                                    .expect("a position");
+                                let (_, pixel, _) = blocks(text)[0];
+                                assert!(property < pixel, "{what}: the property block follows");
+                            }
+                            let (_, images) = reread_properties(&bytes);
+                            let got = images[0]
+                                .iter()
+                                .find(|p| p.id() == "Pipeline:State")
+                                .expect("reread");
+                            assert_lossless(got, &document.images()[0].properties()[0], &what);
+                            reread(&bytes, samples, &what);
+                            units += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(units, 90);
+        }
+
+        /// What a row of the block-value table gives under one setting.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Outcome {
+            /// Written as a block, with no finding.
+            Written,
+            /// Written as given, `NonConforming`, `Conformance`.
+            NonConforming,
+            /// `NotWritten`, with this cause.
+            Lost(Cause),
+        }
+
+        /// One case of the block-value test: its row, the property, what `Strict` and `Lenient`
+        /// give, and the attributes its element states when it is written.
+        struct Case {
+            row: &'static str,
+            property: Property,
+            strict: Outcome,
+            lenient: Outcome,
+            attributes: &'static [&'static str],
+            absent: &'static [&'static str],
+        }
+
+        fn bytes(data: &[u8], dimensions: BlockDimensions, order: ByteOrder) -> BlockBytes {
+            BlockBytes::new(data.to_vec(), dimensions, order)
+        }
+
+        fn cases() -> Vec<Case> {
+            use BlockDimensions::{Matrix, Unspecified, Vector};
+            use ByteOrder::{Big, Little};
+            use Outcome::{Lost, NonConforming, Written};
+            let block = |id: &str, ty: PropertyType, b: BlockBytes| Property::block(id, ty, b);
+            let f64s: Vec<u8> = [1.5f64, -2.0, 0.25]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            vec![
+                Case {
+                    row: "a vector of its dimensions",
+                    property: block(
+                        "P:Vector",
+                        PropertyType::F64Vector,
+                        bytes(&f64s, Vector { length: 3 }, Little),
+                    )
+                    .with_format("%.3f")
+                    .with_comment("three"),
+                    strict: Written,
+                    lenient: Written,
+                    attributes: &["type=\"F64Vector\"", "length=\"3\""],
+                    absent: &["byteOrder", "rows="],
+                },
+                Case {
+                    row: "a matrix of its dimensions",
+                    property: block(
+                        "P:Matrix",
+                        PropertyType::UI16Matrix,
+                        bytes(
+                            &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0],
+                            Matrix {
+                                rows: 2,
+                                columns: 3,
+                            },
+                            Little,
+                        ),
+                    ),
+                    strict: Written,
+                    lenient: Written,
+                    attributes: &["type=\"UI16Matrix\"", "rows=\"2\"", "columns=\"3\""],
+                    absent: &["length="],
+                },
+                Case {
+                    // B-2239: a `String` holding raw bytes is a data block.
+                    row: "a String block in UTF-8",
+                    property: block(
+                        "P:String",
+                        PropertyType::String,
+                        bytes("M 31 \u{e9}".as_bytes(), Unspecified, Little),
+                    ),
+                    strict: Written,
+                    lenient: Written,
+                    attributes: &["type=\"String\""],
+                    absent: &["length=", "rows="],
+                },
+                Case {
+                    // B-2846: an `Other` the specification defines is that type.
+                    row: "Other(\"F64Vector\")",
+                    property: block(
+                        "P:Other64",
+                        PropertyType::Other("F64Vector".into()),
+                        bytes(&f64s, Vector { length: 3 }, Little),
+                    ),
+                    strict: Written,
+                    lenient: Written,
+                    attributes: &["type=\"F64Vector\"", "length=\"3\""],
+                    absent: &[],
+                },
+                Case {
+                    // B-2847, B-2236: big-endian single bytes state their byte order.
+                    row: "byteOrder=\"big\" on single bytes",
+                    property: block(
+                        "P:Bytes",
+                        PropertyType::UI8Vector,
+                        bytes(&[9, 8, 7], Vector { length: 3 }, Big),
+                    ),
+                    strict: Written,
+                    lenient: Written,
+                    attributes: &["byteOrder=\"big\"", "length=\"3\""],
+                    absent: &[],
+                },
+                Case {
+                    // B-2840: a big-endian block is written unswapped.
+                    row: "a big-endian vector",
+                    property: block(
+                        "P:Big",
+                        PropertyType::UI16Vector,
+                        bytes(&[1, 2, 3, 4], Vector { length: 2 }, Big),
+                    ),
+                    strict: Written,
+                    lenient: Written,
+                    attributes: &["byteOrder=\"big\"", "length=\"2\""],
+                    absent: &[],
+                },
+                Case {
+                    // B-2843.
+                    row: "a scalar type with Vector dimensions",
+                    property: block(
+                        "P:Scalar",
+                        PropertyType::Int32,
+                        bytes(&[1, 2, 3, 4], Vector { length: 1 }, Little),
+                    ),
+                    strict: Lost(Cause::Invalid),
+                    lenient: Lost(Cause::Invalid),
+                    attributes: &[],
+                    absent: &[],
+                },
+                Case {
+                    row: "a vector whose length contradicts its dimensions",
+                    property: block(
+                        "P:Short",
+                        PropertyType::UI16Vector,
+                        bytes(&[1, 2, 3], Vector { length: 2 }, Little),
+                    ),
+                    strict: Lost(Cause::Invalid),
+                    lenient: Lost(Cause::Invalid),
+                    attributes: &[],
+                    absent: &[],
+                },
+                Case {
+                    // B-2844, B-1426.
+                    row: "String bytes that are not UTF-8",
+                    property: block(
+                        "P:Latin",
+                        PropertyType::String,
+                        bytes(&[0x63, 0x61, 0x66, 0xe9], Unspecified, Little),
+                    ),
+                    strict: Lost(Cause::Conformance),
+                    lenient: NonConforming,
+                    attributes: &["type=\"String\""],
+                    absent: &["length="],
+                },
+                Case {
+                    row: "String bytes holding 0x00",
+                    property: block(
+                        "P:Nul",
+                        PropertyType::String,
+                        bytes(&[0x61, 0x00, 0x62], Unspecified, Little),
+                    ),
+                    strict: Lost(Cause::Conformance),
+                    lenient: NonConforming,
+                    attributes: &["type=\"String\""],
+                    absent: &[],
+                },
+                Case {
+                    // B-2845, B-1428: the empty inline block, never an empty attachment.
+                    row: "a zero-length block under String",
+                    property: block(
+                        "P:Empty",
+                        PropertyType::String,
+                        bytes(&[], Unspecified, Little),
+                    ),
+                    strict: Lost(Cause::Conformance),
+                    lenient: NonConforming,
+                    attributes: &["location=\"inline:base64\"></Property>"],
+                    absent: &["attachment", "compression"],
+                },
+                Case {
+                    // B-1430.
+                    row: "a scalar, complex or TimePoint type",
+                    property: block(
+                        "P:Float",
+                        PropertyType::Float64,
+                        bytes(&1.25f64.to_le_bytes(), Unspecified, Little),
+                    ),
+                    strict: Lost(Cause::Conformance),
+                    lenient: NonConforming,
+                    attributes: &["type=\"Float64\""],
+                    absent: &["length=", "rows=", "value="],
+                },
+                Case {
+                    row: "a complex type",
+                    property: block(
+                        "P:Complex",
+                        PropertyType::Complex32,
+                        bytes(&[0; 8], Unspecified, Little),
+                    ),
+                    strict: Lost(Cause::Conformance),
+                    lenient: NonConforming,
+                    attributes: &["type=\"Complex32\""],
+                    absent: &["length=", "value="],
+                },
+                Case {
+                    row: "a TimePoint type",
+                    property: block(
+                        "P:Time",
+                        PropertyType::TimePoint,
+                        bytes(b"2026", Unspecified, Little),
+                    ),
+                    strict: Lost(Cause::Conformance),
+                    lenient: NonConforming,
+                    attributes: &["type=\"TimePoint\""],
+                    absent: &["length=", "value="],
+                },
+                Case {
+                    // B-1432, B-1654: the name verbatim, the dimensions as stated.
+                    row: "an Other type",
+                    property: block(
+                        "P:Custom",
+                        PropertyType::Other("Custom".into()),
+                        bytes(
+                            &[1, 2, 3, 4, 5, 6],
+                            Matrix {
+                                rows: 2,
+                                columns: 3,
+                            },
+                            Little,
+                        ),
+                    ),
+                    strict: Lost(Cause::Conformance),
+                    lenient: NonConforming,
+                    attributes: &["type=\"Custom\"", "rows=\"2\"", "columns=\"3\""],
+                    absent: &[],
+                },
+            ]
+        }
+
+        /// The plan's findings on the one property of image 0.
+        fn shapes(plan: &WritePlan) -> Vec<(Effect, Option<Cause>)> {
+            plan.report()
+                .findings()
+                .iter()
+                .filter(|f| f.image() == Some(0) && matches!(f.subject(), Subject::Property(_)))
+                .map(|f| (f.effect(), f.cause()))
+                .collect()
+        }
+
+        /// Criterion 46: one case per row of the block-value table of § Writing XISF →
+        /// Properties, and the named cases, under each setting (B-2838). Each plan raises what
+        /// the row gives; the unit is the criterion 27 check on both sinks; a block written
+        /// rereads as the property-blocks design's lossless copy, its element stating the
+        /// dimensions and byte order the row gives and no `value` (B-1439, B-1440), its bytes
+        /// the caller's, never swapped (B-045, B-986, B-2840); and one not written is absent.
+        /// The rows of an unfetched or unavailable value are graded on a unit a reader
+        /// described, in `tests/xisf_write_decisions.rs`.
+        #[test]
+        fn block_values_follow_the_table() {
+            let mut graded = 0;
+            for case in cases() {
+                for conformance in [Conformance::Strict, Conformance::Lenient] {
+                    let what = format!("{}, {conformance:?}", case.row);
+                    let (spec, pixels) = image();
+                    let mut document = Document::from(spec);
+                    document.images_mut()[0]
+                        .properties_mut()
+                        .push(case.property.clone());
+                    let options = options().with_conformance(conformance);
+                    let plan = options.plan(&document);
+                    assert!(!plan.is_refused(), "{what}: {}", plan.report());
+                    let outcome = match conformance {
+                        Conformance::Strict => case.strict,
+                        _ => case.lenient,
+                    };
+                    let want = match outcome {
+                        Outcome::Written => vec![],
+                        Outcome::NonConforming => {
+                            vec![(Effect::NonConforming, Some(Cause::Conformance))]
+                        }
+                        Outcome::Lost(cause) => vec![(Effect::NotWritten, Some(cause))],
+                    };
+                    assert_eq!(shapes(&plan), want, "{what}: {}", plan.report());
+                    let samples = std::slice::from_ref(&pixels);
+                    let bytes =
+                        assert_query_and_write_agree_on(&options, &document, samples, BOTH, &what);
+                    let text = header(&bytes);
+                    let (_, images) = reread_properties(&bytes);
+                    let id = case.property.id();
+                    let got = images[0].iter().find(|p| p.id() == id);
+                    match outcome {
+                        Outcome::Lost(_) => {
+                            assert!(got.is_none(), "{what}: written");
+                            assert!(element(text, id).is_none(), "{what}");
+                        }
+                        _ => {
+                            let element = element(text, id).expect("written");
+                            for attribute in case.attributes {
+                                assert!(element.contains(attribute), "{what}: {element}");
+                            }
+                            for attribute in case.absent {
+                                assert!(!element.contains(attribute), "{what}: {element}");
+                            }
+                            assert!(!element.contains("value="), "{what}: {element}");
+                            assert_lossless(got.expect("reread"), &case.property, &what);
+                        }
+                    }
+                    graded += 1;
+                }
+            }
+            assert_eq!(graded, 2 * cases().len());
+        }
+
+        /// Criterion 46 (B-2842, B-961, B-2408): attached property blocks precede the pixel
+        /// blocks, shown by a forward-only copy of each written unit that fetches every
+        /// property block, those of `Metadata` first and then each image's, and then reads
+        /// every image's samples, never seeking back. The copy is written and rereads equal.
+        #[test]
+        fn a_forward_only_copy_fetches_every_block_then_the_pixels() {
+            let mut document = Document::from(spec(SampleFormat::U16, 5, 3, 1));
+            document.push(spec(SampleFormat::U8, 4, 2, 1));
+            document.properties_mut().push(Property::block(
+                "XISF:Thumbnail",
+                PropertyType::UI8Vector,
+                vector(ramp(40, 1)),
+            ));
+            document.images_mut()[0]
+                .properties_mut()
+                .push(Property::block(
+                    "Pipeline:First",
+                    PropertyType::UI8Vector,
+                    vector(ramp(50, 2)),
+                ));
+            document.images_mut()[1]
+                .properties_mut()
+                .push(Property::block(
+                    "Pipeline:Second",
+                    PropertyType::UI8Vector,
+                    vector(ramp(60, 4)),
+                ));
+            let images = [
+                samples(SampleFormat::U16, 15, Samples::Ramp, 1),
+                samples(SampleFormat::U8, 8, Samples::Random, 2),
+            ];
+            let lenient = options().with_conformance(Conformance::Lenient);
+            let modes = [
+                lenient.clone(),
+                lenient.clone().with_checksum(Checksum::Sha1),
+                lenient
+                    .clone()
+                    .with_compression(Compression::new(Codec::Lz4))
+                    .with_block_alignment(64),
+            ];
+            for (m, options) in modes.iter().enumerate() {
+                for sink in BOTH.iter().copied() {
+                    let what = format!("mode {m}, {sink:?}");
+                    let plan = options.plan(&document);
+                    assert!(!plan.is_refused(), "{what}: {}", plan.report());
+                    let (bytes, _) = write_to(plan, sink, Supply::Whole, &images);
+                    // Sketch (c) on forward-only sources: one reader describes and fetches, in
+                    // the order the lists are taken, and a second reads the pixels.
+                    let mut headers = Reader::sequential(Cursor::new(&bytes)).expect("reads");
+                    let mut copy = Document::new();
+                    while headers.next_image().expect("walks") {
+                        copy.push_header(&headers.current_header().expect("a header"))
+                            .expect("describes");
+                    }
+                    headers
+                        .read_property_blocks(copy.properties_mut())
+                        .unwrap_or_else(|e| panic!("{what}: the Metadata block: {e}"));
+                    for image in copy.images_mut() {
+                        headers
+                            .read_property_blocks(image.properties_mut())
+                            .unwrap_or_else(|e| panic!("{what}: an image's block: {e}"));
+                    }
+                    let mut reader = Reader::sequential(Cursor::new(&bytes)).expect("reads");
+                    let mut read = Vec::new();
+                    while reader.next_image().expect("walks") {
+                        read.push(Native::from(reader.read_samples().expect("samples")));
+                    }
+                    assert_eq!(read.len(), images.len(), "{what}");
+                    for (got, want) in read.iter().zip(&images) {
+                        assert_same_samples(got.to_samples(), reread_as(want), &what);
+                    }
+                    let copied = options.plan(&copy);
+                    assert!(!copied.is_refused(), "{what}: {}", copied.report());
+                    let (again, _) = write_to(copied, sink, Supply::Whole, &read);
+                    let (meta, scopes) = reread_properties(&again);
+                    let meta = meta.iter().find(|p| p.id() == "XISF:Thumbnail");
+                    assert_lossless(meta.expect("reread"), &document.properties()[0], &what);
+                    for (i, list) in scopes.iter().enumerate() {
+                        let want = &document.images()[i].properties()[0];
+                        let got = list.iter().find(|p| p.id() == want.id()).expect("reread");
+                        assert_lossless(got, want, &what);
+                    }
+                }
+            }
+        }
+
+        /// B-784: a default copy, threshold 0, moves a source's inline property blocks out of
+        /// the header into attachments, and the reread is equal either way: the reader
+        /// reports no location. Under a threshold that holds them, they stay inline.
+        #[test]
+        fn a_default_copy_moves_inline_blocks_out_of_the_header() {
+            let (spec, pixels) = image();
+            let mut source = Document::from(spec);
+            source.images_mut()[0]
+                .properties_mut()
+                .push(Property::block(
+                    "Pipeline:State",
+                    PropertyType::UI8Vector,
+                    vector(ramp(12, 5)),
+                ));
+            let inline = options().with_max_inline_block_bytes(16);
+            let samples = std::slice::from_ref(&pixels);
+            let written =
+                assert_query_and_write_agree_on(&inline, &source, samples, BOTH, "source");
+            assert!(header(&written).contains("location=\"inline:base64\""));
+            let mut reader = Reader::seekable(Cursor::new(&written)).expect("reads");
+            assert!(reader.next_image().expect("walks"));
+            let mut copy = Document::new();
+            copy.push_header(&reader.current_header().expect("a header"))
+                .expect("describes");
+            reader
+                .read_property_blocks(copy.images_mut()[0].properties_mut())
+                .expect("fetches");
+            let read = Native::from(reader.read_samples().expect("samples"));
+            for (options, at) in [
+                (options(), "location=\"attachment:"),
+                (inline, "location=\"inline:base64\""),
+            ] {
+                let bytes = assert_query_and_write_agree_on(
+                    &options,
+                    &copy,
+                    std::slice::from_ref(&read),
+                    BOTH,
+                    at,
+                );
+                let element = element(header(&bytes), "Pipeline:State").expect("written");
+                assert!(element.contains(at), "{element}");
+                let (_, images) = reread_properties(&bytes);
+                let got = images[0].iter().find(|p| p.id() == "Pipeline:State");
+                assert_lossless(
+                    got.expect("reread"),
+                    &source.images()[0].properties()[0],
+                    at,
+                );
+            }
+        }
+    }
 }

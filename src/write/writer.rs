@@ -4395,11 +4395,13 @@ mod xisf_tests {
             PropertyType::UI8Vector,
             block(attached),
         ));
-        document.images_mut()[0].properties_mut().push(Property::block(
-            "Observation:Object:Name",
-            PropertyType::UI8Vector,
-            block(SENTINEL.as_bytes().to_vec()),
-        ));
+        document.images_mut()[0]
+            .properties_mut()
+            .push(Property::block(
+                "Observation:Object:Name",
+                PropertyType::UI8Vector,
+                block(SENTINEL.as_bytes().to_vec()),
+            ));
         document
     }
 
