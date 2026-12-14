@@ -528,6 +528,18 @@ allocation and which reaches the first block. `residency` counts it there, at it
 byte fewer than the alignment. The 16-byte preamble is allocated with every XISF header, so it
 is counted with `H` on every XISF unit.
 
+### An embedded unit keeps its stored blocks until its header is rendered
+
+§ Streaming and memory gives an embedded unit the `Sequential` column "with every block also in
+`H` as text", and its peak-memory row grades a 1 MP Base64 image at 2.6 `S`: the block once, as
+stored, beside its text, with the usual margin. The writer holds exactly that. Every embedded
+block, plain ones included, is stored through the held unit's subblock path and kept as segments
+to `finish`, where the header is rendered once into one fallibly reserved buffer, each block's
+text encoded straight from its segments, and handed to the sink in one write. `residency`
+therefore counts `ΣS` for every embedded unit, as it does for a held compressed or digested one.
+Rendering a plain block's text as its samples arrive would save `S`, but would fix the header
+before the stored bytes exist and give the plain case a path of its own.
+
 ## Dependency policy: one reviewed exception
 
 § Dependencies of the design assumes the runtime graph is clean of the banned numeric helpers.
