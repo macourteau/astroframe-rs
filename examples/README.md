@@ -2,7 +2,9 @@
 
 Two ladders, simplest first. The reading programs each take a frame path on the command line
 and work on both FITS and XISF — that is the point of most of them. The writing programs
-continue the numbering; `09_lossless_query` takes no argument and writes nothing.
+continue the numbering at `08`. Two of them take a frame, and those are the ones that connect
+the halves: `10_streamed_copy` copies it and `11_converters` plans writes of it. The rest build
+what they write and need no frame; `09_lossless_query` writes nothing at all.
 
 ```sh
 cargo run --release --example 01_header -- /path/to/frame.fits
@@ -11,7 +13,8 @@ cargo run --release --example 01_header -- /path/to/frame.fits
 The files are in `examples/read/` and `examples/write/`, one program each. Cargo discovers
 examples in `examples/` itself and not a level down, so every file has an `[[example]]` table in
 `Cargo.toml` naming its path and the direction it needs: `read` for `01` to `07`, `write` for
-`09`. A table names a direction and never a format: with a format compiled out, a plan for it is
+`08`, `09` and `12` to `14`, and both for `10` and `11`, which read a frame and write one. A
+table names a direction and never a format: with a format compiled out, a plan for it is
 refused with `Cause::Build`, and the example prints that finding and stops. A file with no table
 would never be built, and a check fails on one.
 
@@ -27,7 +30,13 @@ slowly enough to be misleading about this crate's speed.
 | `05_streaming` | Tier 3: chunked delivery, `Reader::normalizer` plus `Chunk::normalize_into` to assemble normalized `f32` from chunks, and `Reader::sequential` over a pipe. Reads `granularity()` first to decide whether streaming buys anything, and on a file checks the assembled buffer against `read_image_into` bit for bit. |
 | `06_untrusted` | `Limits` through `DecodeOptions`, and the error classes — the shape to use for input you did not produce. |
 | `07_channels_and_bounds` | `select_channel`, and `set_bounds` as the escape hatch for a frame whose range the file does not state. |
+| `08_write_image` | **Start here for writing.** One `ImageSpec` built by hand, a `Document` from it with `From`, the three kinds of keyword, and `write_file` to FITS and XISF from the one description. Each `WriteReport` is printed, and the `U16` image goes to FITS as `BITPIX = 16` under the sign flip without being asked. Takes an optional output stem. |
 | `09_lossless_query` | Ask before writing, with no sink in the file: a float image for XISF with no `bounds` (refused, and the finding names both corrections), the same with `bounds`, and an image with properties for FITS (not refused, not metadata-lossless, each loss listed). Then the four losslessness predicates, `require_lossless` turning the third into an error, and `residency` for both sink kinds. |
+| `10_streamed_copy` | A same-format copy that holds no image: headers into a `Document`, property blocks fetched with `read_property_blocks` over each list, then a second reader whose chunks go to `write_at`. Prints the `residency` the plan promised for each kind of sink and writes to a discarding sink unless given a path. |
+| `11_converters` | Policy lives in a converter. Three metadata converters on one options value per target: a property-to-keyword mapper, a supplier of `bounds` for a float image, and an `IMAGETYP` to `image_type` mapper. Prints the `Converted` findings with the converter behind each, a counter showing each ran once per plan, then the same plans with none attached. |
+| `12_multi_image` | Images of different geometry and sample format in one `Document`, with keywords and properties of its own. `Writer::image_index` and `remaining` drive the loop. The FITS layout that follows from the document, and the same document under `FitsLayout::Extensions`. |
+| `13_xisf_codecs` | The XISF options as a table: each codec with and without shuffling, a level, a subblock size, a checksum, big-endian, `Normal` storage and an embedded block. Prints `ImageReport::compression()` and `stored_bytes()` for a smooth image and for noise that no codec shortens. With `libzstd` off the zstd rows print the `Cause::Build` refusal. |
+| `14_sample_hooks` | `SampleConverter::normalize()` on a synthetic image, with a `SampleObserver` that reports the extent of the samples before and after and is read once `finish` has returned. The report shows the image as converted and not sample-lossless. |
 
 ## What they are trying to teach
 
@@ -50,8 +59,13 @@ slowly enough to be misleading about this crate's speed.
 - **`Limits` is the knob for hostile input.** The defaults are sized for frames you produced.
   `06` shows which ones matter and why.
 - **The writer writes what the caller states, and says what it cannot.** `plan` answers before
-  a file exists, and every loss is listed with its item and its cause. `residency` is to a
-  writer what `granularity()` is to a reader: what the write holds, asked first.
+  a file exists, and a loss is listed with its item and its cause. `residency` is to a writer
+  what `granularity()` is to a reader: what the write holds, asked first.
+- **Policy is the caller's, and it lives in a converter.** Deciding what a property FITS cannot
+  hold should become, or what range a float image has, is a statement about the caller's data.
+  `11` attaches it as a named closure, and the plan reports each change with the name.
+- **A copy is three calls, in order.** The description, then the block values, then the
+  samples: the document is complete before the first byte is written, and `10` shows it.
 
 ## CI, and what is not in it
 
@@ -61,17 +75,18 @@ demonstrates gets renamed, because `cargo test` does not build examples and a do
 cannot call a method.
 
 CI does not *run* the reading examples, because running them needs a frame, and real frames
-are not in the repository. `09_lossless_query` needs none and takes no argument, so the corpus
-sweep below leaves it out; it runs as `cargo run --example 09_lossless_query`. So a reading
-example can compile and still be wrong the moment it meets a file, and the half of the contract
-that catches that is maintainer-local:
+are not in the repository. The writing examples that build what they write need none, and
+`cargo test` runs them (`tests/write_examples.rs`), and runs `10` and `11` over a frame it
+builds. So a reading example can compile and still be wrong the moment it meets a real file,
+and the half of the contract that catches that is maintainer-local:
 
 ```sh
 ASTROFRAME_CORPUS=/path/to/corpus tools/run-examples.sh
 ```
 
-It builds the examples, picks a spread of frames from the corpus, runs every example over all
-of them, and grades the exit status. With the variable unset it skips and exits 0, which is the
+It builds the examples, picks a spread of frames from the corpus, runs every example that takes
+a frame over all of them, runs each that does not once with its output in a temporary
+directory, and grades the exit status. With the variable unset it skips and exits 0, which is the
 same arrangement the `#[ignore]`d tests in `tests/corpus.rs` use — and, for the same reason, no
 CI lane may set it.
 

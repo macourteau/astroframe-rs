@@ -130,8 +130,38 @@ path = "examples/read/07_channels_and_bounds.rs"
 required-features = ["read"]
 
 [[example]]
+name = "08_write_image"
+path = "examples/write/08_write_image.rs"
+required-features = ["write"]
+
+[[example]]
 name = "09_lossless_query"
 path = "examples/write/09_lossless_query.rs"
+required-features = ["write"]
+
+[[example]]
+name = "10_streamed_copy"
+path = "examples/write/10_streamed_copy.rs"
+required-features = ["read", "write"]
+
+[[example]]
+name = "11_converters"
+path = "examples/write/11_converters.rs"
+required-features = ["read", "write"]
+
+[[example]]
+name = "12_multi_image"
+path = "examples/write/12_multi_image.rs"
+required-features = ["write"]
+
+[[example]]
+name = "13_xisf_codecs"
+path = "examples/write/13_xisf_codecs.rs"
+required-features = ["write"]
+
+[[example]]
+name = "14_sample_hooks"
+path = "examples/write/14_sample_hooks.rs"
 required-features = ["write"]
 
 [profile.test]

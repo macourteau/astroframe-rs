@@ -59,7 +59,9 @@ examples="${CARGO_TARGET_DIR:-$root/target}/release/examples"
 cargo build --release --locked --examples --manifest-path "$root/Cargo.toml"
 
 list="$(mktemp)"
-trap 'rm -f "$list"' EXIT
+# Where the examples that write put their output. Removed with the list, on any way out.
+scratch="$(mktemp -d)"
+trap 'rm -rf "$list" "$scratch"' EXIT
 # A directory named `negative/` holds files broken on purpose, and their whole value is that
 # the decoder rejects them — so every example would refuse every one of them, every run, and
 # the report would say nothing. Pruned by name, as the corpus-backed tests prune it.
@@ -122,7 +124,7 @@ tally() {
     broke=0
 }
 
-# One example over the whole pool. Every one of them takes the frame first, so anything passed
+# One example over the whole pool. Every one swept here takes the frame first, so anything passed
 # here follows it.
 sweep() {
     local label="$1" example="$2"
@@ -135,6 +137,19 @@ sweep() {
         output="$("$examples/$example" "$frame" "$@" 2>&1 </dev/null)" || status=$?
         record "$status" "$label" "$frame" "$output"
     done <<<"$pool"
+    tally "$label"
+}
+
+# An example that builds what it writes takes no frame, and its first argument is an output
+# stem, which a corpus path must never be: the sweep above would write beside the frame. It runs
+# once, into the scratch directory. A refusal is no pass here, since nothing in it is a frame
+# that could be refused: the row fails unless the exit status is 0.
+run_alone() {
+    local label="$1" example="$2"
+    shift 2
+    local status=0 output
+    output="$("$examples/$example" "$@" 2>&1 </dev/null)" || status=$?
+    record "$status" "$label" "$scratch" "$output"
     tally "$label"
 }
 
@@ -165,6 +180,15 @@ sweep "07_channels_and_bounds" 07_channels_and_bounds
 # Channel 0 exists in every frame, so `select_channel` is exercised over the whole pool rather
 # than only over the colour frames in it.
 sweep "07_channels_and_bounds 0" 07_channels_and_bounds 0
+# The copy to a discarding sink, and to a file: a seekable sink is a different writer.
+sweep "10_streamed_copy" 10_streamed_copy
+sweep "10_streamed_copy OUT" 10_streamed_copy "$scratch/copy"
+sweep "11_converters" 11_converters
+run_alone "08_write_image" 08_write_image "$scratch/08"
+run_alone "09_lossless_query" 09_lossless_query
+run_alone "12_multi_image" 12_multi_image "$scratch/12"
+run_alone "13_xisf_codecs" 13_xisf_codecs "$scratch/13"
+run_alone "14_sample_hooks" 14_sample_hooks
 
 echo
 if [ "$failures" -eq 0 ]; then
