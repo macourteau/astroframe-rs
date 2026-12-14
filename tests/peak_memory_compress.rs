@@ -25,6 +25,9 @@
 //! - A digest is computed as each subblock is stored: a block asked to be checksummed and not
 //!   compressed is held once, whole, and hashed where it lies, and a compressed one allocates
 //!   what it does without a digest.
+//! - An embedded unit is held on either sink: its block once, as stored, and the header that
+//!   carries it as text, encoded from the stored block into the one buffer the header is
+//!   written from. The peak is what `residency` states, and for Base64 within 2.6 `S`.
 //!
 //! One test, since the counter is the process's and the harness runs tests on parallel threads.
 
@@ -97,6 +100,7 @@ fn the_writer_holds_what_a_compressed_block_needs() {
     a_digest_is_computed_as_the_block_is_stored(&noise);
     a_seekable_sink_holds_no_stored_block(&noise);
     an_aligned_unit_allocates_within_its_residency(&noise);
+    an_embedded_unit_holds_its_block_and_its_text(&noise);
 }
 
 /// A seekable sink that keeps nothing: it counts the bytes it is handed and where it stands.
@@ -291,6 +295,79 @@ fn an_aligned_unit_allocates_within_its_residency(noise: &[u16]) {
                 "{what}, {sink:?}: the alignment adds {added} bytes to what is allocated and \
                  {stated_added} to the residency: a gap is held in a buffer of its size"
             );
+        }
+    }
+}
+
+/// An embedded 1 MP `UInt16` image, supplied whole, on either sink, is a `Unit`: the writer
+/// holds the stored block and the header that carries it as text, `H` about 1.34 `S` in Base64
+/// and 2 `S` in Base16, and no second copy of either. The peak, measured to the end of
+/// `finish`, is within what `residency` states, and that is within 2.6 `S` for Base64 (§ Peak
+/// write memory). The header is written in one piece, so each sink is handed the whole unit.
+fn an_embedded_unit_holds_its_block_and_its_text(noise: &[u16]) {
+    /// What `residency` names no buffer for: the header measured without its text, the
+    /// positions and the report, a few KiB for one image.
+    const LAYOUT: u64 = 4 << 10;
+    let side = 1024;
+    let samples = &noise[..side * side];
+    let s = 2 * (side * side) as u64;
+    let document = Document::from(
+        ImageSpec::new(side as u32, side as u32, 1, SampleFormat::U16).expect("sizes"),
+    );
+    let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (location, text) in [
+        (astroframe::BlockLocation::EmbeddedBase64, s.div_ceil(3) * 4),
+        (astroframe::BlockLocation::EmbeddedBase16, 2 * s),
+    ] {
+        for sink in [SinkKind::Seekable, SinkKind::Sequential] {
+            let what = format!("{location:?}, {sink:?}");
+            let options = WriteOptions::new(Format::Xisf)
+                .with_creation_time(time)
+                .with_location(location);
+            let plan = options.plan(&document);
+            assert!(!plan.is_refused(), "{what}: {}", plan.report());
+            let residency = plan.residency(sink, Supply::Whole);
+            assert!(
+                matches!(residency, astroframe::Residency::Unit { .. }),
+                "{what}: {residency:?}"
+            );
+            let stated = residency.bytes();
+            alloc::reset();
+            let written = if sink == SinkKind::Seekable {
+                let mut writer = plan.seekable(Discard::default()).expect("opens");
+                writer
+                    .write_image(SampleSlice::U16(samples))
+                    .expect("writes");
+                let (discard, report) = writer.finish().expect("finishes");
+                assert_eq!(report.bytes_written(), Some(discard.end), "{what}");
+                discard.end
+            } else {
+                let mut writer = plan.sequential(std::io::sink()).expect("opens");
+                writer
+                    .write_image(SampleSlice::U16(samples))
+                    .expect("writes");
+                let (_, report) = writer.finish().expect("finishes");
+                report.bytes_written().expect("a length")
+            };
+            let peak = alloc::peak() as u64;
+            assert!(
+                written > text,
+                "{what}: the unit of {written} bytes holds the text"
+            );
+            assert!(
+                peak >= s + text,
+                "{what}: a peak of {peak} bytes, below the block and its text"
+            );
+            assert!(
+                peak <= stated + LAYOUT,
+                "{what}: a peak of {peak} bytes, above the {stated} the residency states"
+            );
+            if location == astroframe::BlockLocation::EmbeddedBase64 {
+                assert!(
+                    10 * stated <= 26 * s,
+                    "{what}: a residency of {stated} bytes, above 2.6 S of {s}"
+                );
+            }
         }
     }
 }
