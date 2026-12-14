@@ -1978,11 +1978,12 @@ fn plan_with_window(level: i32, window: u64) -> WritePlan {
     )
 }
 
-/// `attribute_value_bytes` measures each value after escaping: one `"` is six bytes there.
+/// `attribute_value_bytes` measures each value after escaping: one `"` is six bytes there. The
+/// cap stands above the root's schema location, 70 bytes, the widest value the writer states.
 #[test]
 fn attribute_values_are_measured_escaped() {
     let limits = limits(|l| {
-        l.attribute_value_bytes = 25;
+        l.attribute_value_bytes = 80;
     });
     let with = |value: &str| {
         let mut spec = u8_image();
@@ -1994,9 +1995,29 @@ fn attribute_values_are_measured_escaped() {
             .find(|f| f.detail().contains("`Limits::attribute_value_bytes`"))
             .map(|f| reached(f.detail()))
     };
-    // Six bytes raw, `'abcd'`; and `'""""'`, six raw and 26 escaped.
+    // Six bytes raw, `'abcd'`; and fourteen `"` quoted, sixteen raw and 86 escaped.
     assert_eq!(with("abcd"), None);
-    assert_eq!(with("\"\"\"\""), Some(26));
+    assert_eq!(with(&"\"".repeat(14)), Some(86));
+}
+
+/// The widest value is the writer's own when no caller text is wider: the root's
+/// `xsi:schemaLocation`, 70 bytes, which a cap of 69 refuses on reread.
+#[test]
+fn the_widest_value_counts_the_root_attributes() {
+    let reached_at = |cap: u64| {
+        let limits = limits(|l| l.attribute_value_bytes = cap);
+        plan(
+            &xisf(Strict).with_limits(limits),
+            &Document::from(u8_image()),
+        )
+        .report()
+        .findings()
+        .iter()
+        .find(|f| f.detail().contains("`Limits::attribute_value_bytes`"))
+        .map(|f| reached(f.detail()))
+    };
+    assert_eq!(reached_at(69), Some(70));
+    assert_eq!(reached_at(70), None);
 }
 
 // ------------------------------------------------------------------ same-format copies

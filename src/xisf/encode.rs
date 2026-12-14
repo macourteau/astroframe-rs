@@ -36,7 +36,21 @@ pub(crate) const WIDEST: u32 = 15;
 /// The prolog, exactly as §9.5 gives it, with the line feed after it.
 const DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 
-/// The root's start tag, with the namespace and schema attributes of §9.5 in its order.
+/// The root's attributes, the namespace and schema attributes of §9.5 in its order. Emitted
+/// as attributes rather than as markup, so that the widest value step 6c measures counts the
+/// schema location, 70 bytes, the widest of a header holding no wider caller text.
+const ROOT_ATTRIBUTES: [(&str, &str); 4] = [
+    ("version", "1.0"),
+    ("xmlns", "http://www.pixinsight.com/xisf"),
+    ("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+    (
+        "xsi:schemaLocation",
+        "http://www.pixinsight.com/xisf http://pixinsight.com/xisf/xisf-1.0.xsd",
+    ),
+];
+
+/// The root's start tag as [`ROOT_ATTRIBUTES`] renders it, which the tests hold the header to.
+#[cfg(test)]
 const ROOT: &str = "<xisf version=\"1.0\" xmlns=\"http://www.pixinsight.com/xisf\" \
     xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
     xsi:schemaLocation=\"http://www.pixinsight.com/xisf \
@@ -557,7 +571,12 @@ fn walk<E: Emit>(header: &Header, time: &str, e: &mut E) {
     }
     e.markup(DECLARATION);
     e.element();
-    e.markup(ROOT);
+    e.markup("<");
+    e.markup(element::ROOT);
+    for (name, value) in ROOT_ATTRIBUTES {
+        e.attribute(name, value);
+    }
+    e.markup(">");
     open(e, element::METADATA);
     e.markup(">");
     for g in &header.generated {
