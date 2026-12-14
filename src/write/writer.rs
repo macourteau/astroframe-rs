@@ -145,6 +145,13 @@ impl WritePlan {
     /// the sink stands now, and bytes the sink holds past the end of the written unit are left
     /// as they are.
     ///
+    /// This call truncates nothing. Bytes the sink already holds past the end of the unit are
+    /// the caller's: a sink that is not empty keeps its tail, and a FITS file with such a tail
+    /// is not a FITS file (§3.1). A caller who wants the
+    /// sink cut at the end of the unit truncates it after [`finish`](Writer::finish);
+    /// [`create`](Self::create) starts from a truncated file. A caller who wants the sink back
+    /// afterwards passes `&mut` of it.
+    ///
     /// A FITS target without `fits_checksum`, and an XISF target with uncompressed blocks and no
     /// [`WriteOptions::checksum`], is written exactly as [`sequential`](Self::sequential) writes
     /// it, and no seek happens. Under

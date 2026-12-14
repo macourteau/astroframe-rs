@@ -590,6 +590,41 @@ impl Document {
     ///   as the reader sizes a header, `NAXIS` is above 0 and either no `NAXISn` for n from 1 to
     ///   `NAXIS` is 0, or `GROUPS` is `T`.
     ///
+    /// # What a copy cannot carry
+    ///
+    /// What never reaches a [`Header`] is never handed to the writer, so a copy cannot carry it
+    /// and no plan reports it. The set is complete.
+    ///
+    /// From FITS:
+    ///
+    /// - non-image HDUs, tile-compressed images, random groups and special records, which the
+    ///   reader skips or declines;
+    /// - entirely blank cards, the points where `CONTINUE` split a string, the comments of
+    ///   intermediate `CONTINUE` records, the column a value sat in, and the spacing of a folded
+    ///   `HIERARCH` name, because the reader folds cards into tuples and keeps no bytes;
+    /// - the original bytes of non-ASCII text in comments and commentary, decoded to U+FFFD;
+    /// - the difference between the null string `''` and a string of blanks (§4.2.1.1): the
+    ///   reader trims every string and reports both as empty, and the writer renders `''`.
+    ///
+    /// From XISF:
+    ///
+    /// - `Thumbnail`, `ICCProfile`, `RGBWorkingSpace`, `Table`, `Structure`, extension
+    ///   elements, unknown attributes and XML comments, which the reader skips or declines;
+    /// - an XML signature, which is not read, and the output is a different byte stream;
+    /// - root-level `Property` and `FITSKeyword` elements that no image references, and
+    ///   `FITSKeyword` elements inside `Metadata`, which are attached to no image and so
+    ///   reported against none;
+    /// - the `Reference` structure, flattened on read: a shared element is reported, and
+    ///   written, once per image that reaches it;
+    /// - the second and later `ColorFilterArray`, `Resolution` and `DisplayFunction` of one
+    ///   image, because the first wins, and a `DisplayFunction`'s `name`;
+    /// - how a block was stored (codec, level, shuffling, subblock split, checksum, pixel byte
+    ///   order, location, alignment): a copy stores each block as [`WriteOptions`](crate::WriteOptions) says, with
+    ///   no finding;
+    /// - the spelling of anything parsed, such as a `bounds` text, a type's alternate name, or
+    ///   whether a value sat in an attribute or in character data: the parsed value is
+    ///   reported and written in the writer's spelling.
+    ///
     /// # Errors
     ///
     /// The class of a declined position, or [`Error::LimitExceeded`] for a geometry this target

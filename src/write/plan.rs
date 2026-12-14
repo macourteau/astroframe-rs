@@ -254,6 +254,13 @@ impl WritePlan {
     /// property block bytes included, and it takes every held block at its uncompressed size.
     /// It saturates at `u64::MAX`, so the query cannot fail. A caller with a memory budget
     /// compares [`Residency::bytes`] with it and skips the frame.
+    ///
+    /// A shuffled XISF block compressed whole, which is what [`Subblocks::Auto`] does to one,
+    /// exists beside an output buffer sized for the worst case: a 49 MB frame makes the writer
+    /// hold about twice that. A caller who needs bounded memory with shuffled XISF states
+    /// [`Subblocks::Bytes`], supplies the image whole to a seekable sink, and accepts subblocks
+    /// that only a Revision 2 decoder reads (a subblock stored uncompressed is Revision 2's;
+    /// earlier decoders read only compressed ones).
     pub fn residency(&self, sink: SinkKind, supply: Supply) -> Residency {
         self.unit.residency(sink, supply)
     }

@@ -577,6 +577,10 @@ pub enum BlockLocation {
 /// - `Whole` compresses every block in one encoder call, cut at 2^30 bytes.
 /// - `Bytes(n)` cuts every `n` bytes, the last subblock shorter, for `n` from 1 to 2^30. It
 ///   bounds what the writer holds, and `n` need not be a multiple of the sample width.
+///
+/// A caller who needs bounded memory with shuffled XISF states `Bytes(n)`, supplies the image
+/// whole to a seekable sink, and accepts subblocks that only a Revision 2 decoder reads.
+/// [`WritePlan::residency`] gives the figure for a plan before any sample exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum Subblocks {

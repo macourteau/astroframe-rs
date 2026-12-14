@@ -1464,6 +1464,14 @@ impl Property {
     /// The identifier, the type, the `format`, the `comment` and the scope are kept. This is
     /// how a block a reader reported as [`PropertyValue::Block`] is copied: the reader's
     /// `read_property_block` fetches its bytes, and this puts them in its place.
+    ///
+    /// A block element that two lists share, as when two images reach one `Property` through
+    /// `Reference`, is fetched by each `read_property_blocks` call that meets it: two fetches,
+    /// and two charges against `property_blocks_total_bytes`. On a forward-only source the
+    /// second fetch of an attachment lies behind the cursor and ends its call as
+    /// `Unsupported`. A copy from such a source fetches the block once with
+    /// `read_property_block` and gives each property a clone of the `BlockBytes` through this
+    /// method; the clone copies no bytes.
     pub fn with_bytes(self, bytes: BlockBytes) -> Property {
         Property {
             value: PropertyValue::Bytes(bytes),
