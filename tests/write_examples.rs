@@ -1,0 +1,524 @@
+//! The writing examples, graded: the manifest that builds them, the README that indexes them,
+//! and what each one prints when it is run.
+//!
+//! CI compiles the examples and nothing runs them, and an example that compiles can still stop
+//! telling the truth: a renamed method keeps it building while its output says something the
+//! API no longer does. So each is run here, over frames built byte by byte in this file, and
+//! its output is held to the claim its doc header makes. The corpus sweep
+//! (`tools/run-examples.sh`) is the other half: real frames, and only the exit status.
+//!
+//! A test binary finds the example binaries beside its own, where `cargo test` builds them. A
+//! single test target (`cargo test --test write_examples`) builds none, and the failure says so.
+
+mod common;
+
+use std::path::Path;
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read_to_string(path: impl AsRef<Path>) -> String {
+    std::fs::read_to_string(root().join(path)).expect("a repository file")
+}
+
+// ------------------------------------------------------------------ the manifest
+
+/// One `[[example]]` table of `Cargo.toml`.
+struct Table {
+    name: String,
+    path: String,
+    features: Vec<String>,
+}
+
+/// The tables, read the way they are written: one `key = value` per line.
+fn tables() -> Vec<Table> {
+    let manifest = read_to_string("Cargo.toml");
+    let text = |line: &str, key: &str| {
+        line.strip_prefix(key)
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+            .map(|value| value.trim().to_owned())
+    };
+    manifest
+        .split("\n[[example]]")
+        .skip(1)
+        .map(|table| {
+            let table = table.split("\n[").next().expect("a table");
+            let (mut name, mut path, mut features) = (None, None, None);
+            for line in table.lines() {
+                name = name.or_else(|| text(line, "name"));
+                path = path.or_else(|| text(line, "path"));
+                features = features.or_else(|| text(line, "required-features"));
+            }
+            let unquote = |s: String| s.trim_matches('"').to_owned();
+            Table {
+                name: unquote(name.expect("a name")),
+                path: unquote(path.expect("a path")),
+                features: features
+                    .expect("required-features")
+                    .trim_matches(['[', ']'])
+                    .split(',')
+                    .map(|f| f.trim().trim_matches('"').to_owned())
+                    .filter(|f| !f.is_empty())
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// Every example file, as the path a table names it by.
+fn example_files() -> Vec<String> {
+    let mut files = Vec::new();
+    for direction in ["read", "write"] {
+        for entry in
+            std::fs::read_dir(root().join("examples").join(direction)).expect("a directory")
+        {
+            let name = entry
+                .expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("utf-8");
+            if name.ends_with(".rs") {
+                files.push(format!("examples/{direction}/{name}"));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// There is one table for each example file, with its path and the direction it needs, and
+/// `examples/` ships in the package.
+#[test]
+fn each_example_file_has_one_table_naming_the_directions_it_needs() {
+    let tables = tables();
+    let mut paths: Vec<&str> = tables.iter().map(|t| t.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(paths, example_files(), "one table per example file");
+    for table in &tables {
+        let stem = table.path.rsplit('/').next().expect("a file name");
+        assert_eq!(format!("{}.rs", table.name), stem, "{}", table.path);
+        let wanted: &[&str] = match table.name.as_str() {
+            "10_streamed_copy" | "11_converters" => &["read", "write"],
+            name if name[..2] <= *"07" => &["read"],
+            _ => &["write"],
+        };
+        assert_eq!(
+            table.features, wanted,
+            "required-features of {}",
+            table.name
+        );
+    }
+    let manifest = read_to_string("Cargo.toml");
+    assert!(
+        !manifest.contains("\"/examples\""),
+        "`exclude` must not name examples/"
+    );
+}
+
+/// The writing examples continue the numbering at `08`, beside the `09` of the first phase.
+#[test]
+fn the_writing_examples_continue_the_numbering() {
+    let written: Vec<String> = example_files()
+        .into_iter()
+        .filter_map(|f| f.strip_prefix("examples/write/").map(str::to_owned))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "08_write_image.rs",
+            "09_lossless_query.rs",
+            "10_streamed_copy.rs",
+            "11_converters.rs",
+            "12_multi_image.rs",
+            "13_xisf_codecs.rs",
+            "14_sample_hooks.rs",
+        ]
+    );
+}
+
+/// The README indexes both ladders, and says what the writing set adds.
+#[test]
+fn the_readme_indexes_both_ladders_and_what_the_writing_set_adds() {
+    let readme = read_to_string("examples/README.md");
+    for table in tables() {
+        assert!(
+            readme.contains(&format!("| `{}` |", table.name)),
+            "the README has no row for {}",
+            table.name
+        );
+    }
+    let flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    for claim in [
+        "the writer writes what the caller states",
+        "`plan` answers before a file exists",
+        "a loss is listed with its item and its cause",
+        "policy is the caller's, and it lives in a converter",
+        "`residency` is to a writer what `granularity()` is to a reader",
+    ] {
+        assert!(
+            flat.to_lowercase().contains(claim),
+            "the README does not say: {claim}"
+        );
+    }
+}
+
+/// The converters example attaches three converters, and they are short enough to be read as
+/// the documentation of the hook.
+#[test]
+fn the_converters_example_attaches_three_converters_each_a_short_function() {
+    let source = read_to_string("examples/write/11_converters.rs");
+    assert_eq!(source.matches(".with_metadata_converter(").count(), 3);
+    for name in ["property_to_keyword", "float_bounds", "imagetyp"] {
+        let start = source
+            .find(&format!("\nfn {name}("))
+            .expect("a converter function");
+        let body = source[start + 1..].split("\n}\n").next().expect("a body");
+        assert!(
+            body.lines().count() <= 30,
+            "{name} is {} lines",
+            body.lines().count()
+        );
+    }
+}
+
+/// A copy is the three calls of the design and no others, in the order that completes the
+/// document before the first byte is written: the description, the block values of the
+/// document's list and then of each image's, the samples.
+#[test]
+fn the_streamed_copy_composes_from_the_three_calls_in_order() {
+    let source = read_to_string("examples/write/10_streamed_copy.rs");
+    let at = |call: &str| {
+        let hits: Vec<usize> = source.match_indices(call).map(|(i, _)| i).collect();
+        assert_eq!(hits.len(), 1, "`{call}` appears {} times", hits.len());
+        hits[0]
+    };
+    let positions = [
+        at("document.push_header(&reader.current_header()?)?;"),
+        at("reader.read_property_blocks(document.properties_mut())?;"),
+        at("reader.read_property_blocks(image.properties_mut())?;"),
+        at("writer.write_at(chunk.range().start, chunk.samples())?;"),
+    ];
+    assert!(positions.is_sorted(), "{positions:?}");
+}
+
+// ------------------------------------------------------------------ running them
+
+#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+use std::path::PathBuf;
+#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+use std::process::{Command, Output};
+
+#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+/// The example binary `cargo test` built. Where the test binary itself lives depends on the
+/// cargo version, so the search walks up from it to the directory with an `examples/` beside it:
+/// the profile directory of the target.
+fn example(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("this binary's path");
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .map(|dir| dir.join("examples").join(&file))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "{file} is not built: `cargo test` builds the examples, a single test target \
+                 does not; run `cargo build --examples`"
+            )
+        })
+}
+
+#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+/// The standard output of a run that exited 0.
+fn stdout(name: &str, args: &[&Path]) -> String {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = Command::new(example(name))
+        .args(args)
+        .output()
+        .expect("runs");
+    assert!(
+        status.success(),
+        "{name} exited {status}: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    String::from_utf8(stdout).expect("utf-8")
+}
+
+/// A path in the build's scratch directory, free of the other tests'.
+#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+fn scratch(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("write_examples_{name}"))
+}
+
+#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+mod standalone {
+    use super::*;
+
+    /// One description to both formats; the `U16` image is `BITPIX = 16` in FITS with the sign
+    /// flip, and each report is printed.
+    #[test]
+    fn write_image_writes_both_formats_from_one_description() {
+        let stem = scratch("08");
+        let out = stdout("08_write_image", &[&stem]);
+        assert!(out.contains("FITS: 11520 bytes"), "{out}");
+        assert!(out.contains("stored I16, sign bit flipped true"), "{out}");
+        assert!(out.contains("XISF: "), "{out}");
+        let fits = std::fs::read(stem.with_extension("fits")).expect("the FITS file");
+        let card = |n: usize| String::from_utf8_lossy(&fits[n * 80..(n + 1) * 80]).into_owned();
+        assert!(card(0).starts_with("SIMPLE  ="), "{}", card(0));
+        assert!(
+            card(1).starts_with("BITPIX  =                   16"),
+            "{}",
+            card(1)
+        );
+        let xisf = std::fs::read(stem.with_extension("xisf")).expect("the XISF file");
+        assert_eq!(&xisf[..8], b"XISF0100");
+    }
+
+    /// With no stem the files go to the temporary directory, under the program's process id,
+    /// and are removed before it ends.
+    #[test]
+    fn write_image_leaves_nothing_behind_without_a_stem() {
+        let mut child = Command::new(example("08_write_image"))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("runs");
+        let id = child.id();
+        assert!(child.wait().expect("ends").success());
+        for extension in ["fits", "xisf"] {
+            let left = std::env::temp_dir().join(format!("astroframe_08_{id}.{extension}"));
+            assert!(!left.exists(), "{} was left behind", left.display());
+        }
+    }
+
+    /// The writer asks which image it wants and how many samples it owes; the layout follows
+    /// the document, and `Extensions` gives the first image an extension too.
+    #[test]
+    fn multi_image_drives_the_loop_from_the_writer_and_shows_both_layouts() {
+        let out = stdout("12_multi_image", &[]);
+        for owed in [3072, 1024, 768] {
+            assert!(
+                out.contains(&format!("the writer wants {owed} samples")),
+                "{out}"
+            );
+        }
+        let hdus = |what: &str| -> String {
+            let at = out
+                .find(what)
+                .unwrap_or_else(|| panic!("no section {what}: {out}"));
+            let line = out[at..]
+                .lines()
+                .find(|l| l.contains("HDUs:"))
+                .expect("an HDU line");
+            line.trim().to_owned()
+        };
+        let all = "HDUs: primary, extension, extension, extension";
+        assert_eq!(hdus("FITS, with document keywords, Derived"), all);
+        assert_eq!(
+            hdus("FITS, without, Derived"),
+            "HDUs: primary, extension, extension"
+        );
+        assert_eq!(hdus("FITS, without, Extensions"), all);
+    }
+
+    /// Every codec is a row, and noise is stored as it is whatever the codec. Without `libzstd`
+    /// the zstd rows print the build refusal.
+    #[test]
+    fn xisf_codecs_prints_a_row_per_option_and_the_noise_no_codec_shortens() {
+        let out = stdout("13_xisf_codecs", &[]);
+        let row = |name: &str| {
+            out.lines()
+                .find(|l| l.starts_with(name))
+                .unwrap_or_else(|| panic!("no row {name}: {out}"))
+                .to_owned()
+        };
+        for name in [
+            "plain",
+            "zlib ",
+            "zlib shuffled",
+            "lz4 ",
+            "zlib level 9",
+            "zlib, subblocks of 4 KiB",
+            "zlib, sha-256",
+            "zlib, big-endian",
+            "zlib, embedded in the header",
+            "zlib, Normal storage",
+        ] {
+            row(name);
+        }
+        // 64 * 64 * 3 samples of two bytes, stored as they are.
+        assert!(row("zlib ").ends_with("stored plain, 24576 bytes"), "{out}");
+        assert!(row("lz4 ").ends_with("stored plain, 24576 bytes"), "{out}");
+        assert!(
+            row("zlib shuffled").ends_with("Whole, 24576 bytes"),
+            "{out}"
+        );
+        assert!(!row("zlib ").contains("zlib shuffle false level Some(1) Bytes(4194304), 24576"));
+        let zstd = row("zstd ");
+        if cfg!(feature = "libzstd") {
+            assert!(zstd.contains("zstd shuffle false"), "{zstd}");
+        } else {
+            assert!(
+                zstd.contains("refused, this build lacks the feature"),
+                "{zstd}"
+            );
+        }
+    }
+
+    /// The converter turns the image into `f32`, the observer saw both extents, and the report
+    /// holds the conversion.
+    #[test]
+    fn sample_hooks_report_the_extents_and_the_conversion() {
+        let out = stdout("14_sample_hooks", &[]);
+        assert!(
+            out.contains("observed as supplied  (0.0, 40940.0)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("observed as converted (0.0, 0.6247043609619141)"),
+            "{out}"
+        );
+        assert!(out.contains("supplied U16, written F32"), "{out}");
+        assert!(out.contains("samples lossless false"), "{out}");
+        assert!(out.contains("converted by normalize"), "{out}");
+    }
+}
+
+#[cfg(all(
+    feature = "read",
+    feature = "write",
+    feature = "fits",
+    feature = "xisf"
+))]
+mod over_a_frame {
+    use super::*;
+    use astroframe::{BlockDimensions, PropertyValue, Reader, Samples};
+    use common::xisf::{PropertyBlock, Stored, Unit, le_f32, le_u16};
+    use common::{Hdu, file};
+
+    const BLOCK: [u8; 5] = [1, 2, 3, 4, 5];
+
+    fn ramp() -> Vec<u16> {
+        (0..12).map(|i| i * 1000).collect()
+    }
+
+    /// A 4 by 3 `U16` FITS frame.
+    fn fits_frame() -> Vec<u8> {
+        let data: Vec<u8> = ramp()
+            .iter()
+            .flat_map(|v| (v ^ 0x8000).to_be_bytes())
+            .collect();
+        file(&[Hdu::primary()
+            .image_2d(16, 4, 3)
+            .unsigned_convention(16)
+            .data(data)])
+    }
+
+    /// A 4 by 3 `U16` XISF frame carrying a block-valued property.
+    fn xisf_frame() -> Vec<u8> {
+        let block = PropertyBlock::new(
+            r#"id="Pipeline:State" type="UI8Vector" length="5""#,
+            &BLOCK,
+            Stored::Attachment,
+        );
+        Unit::new()
+            .image_with_properties(
+                r#"geometry="4:3:1" sampleFormat="UInt16""#,
+                le_u16(&ramp()),
+                &[block],
+            )
+            .build()
+    }
+
+    fn native(path: &Path) -> Samples {
+        let mut reader = Reader::open(path).expect("opens");
+        assert!(reader.next_image().expect("walks"));
+        reader.read_samples().expect("samples")
+    }
+
+    /// The same-format copy of a FITS frame has the frame's samples, and the program
+    /// prints the residency the plan promised for both kinds of sink.
+    #[test]
+    fn streamed_copy_of_a_fits_frame_is_the_frame() {
+        let (frame, copy) = (scratch("10_frame.fits"), scratch("10_copy.fits"));
+        std::fs::write(&frame, fits_frame()).expect("writes");
+        let out = stdout("10_streamed_copy", &[&frame, &copy]);
+        assert!(
+            out.contains("residency, Sequential sink: Streaming"),
+            "{out}"
+        );
+        assert!(out.contains("residency, Seekable sink: Streaming"), "{out}");
+        assert_eq!(native(&copy), native(&frame));
+        // With no path the copy goes to a discarding sink and the program still reports it.
+        assert!(stdout("10_streamed_copy", &[&frame]).contains("bytes written"));
+    }
+
+    /// A block-valued property is fetched before the plan is made, so the copy carries its
+    /// bytes: the properties' reread is the source's.
+    #[test]
+    fn streamed_copy_carries_the_bytes_of_a_property_block() {
+        let (frame, copy) = (scratch("10_frame.xisf"), scratch("10_copy.xisf"));
+        std::fs::write(&frame, xisf_frame()).expect("writes");
+        let out = stdout("10_streamed_copy", &[&frame, &copy]);
+        assert!(!out.contains("NotWritten"), "{out}");
+        assert_eq!(native(&copy), native(&frame));
+        let mut reader = Reader::open(&copy).expect("opens");
+        assert!(reader.next_image().expect("walks"));
+        let header = reader.current_header().expect("a header");
+        let property = header
+            .properties()
+            .iter()
+            .find(|p| p.id() == "Pipeline:State")
+            .expect("the property is carried");
+        let PropertyValue::Block(description) = property.value() else {
+            panic!("a block in the copy: {:?}", property.value());
+        };
+        assert_eq!(
+            description.dimensions(),
+            BlockDimensions::Vector { length: 5 }
+        );
+        let bytes = reader.read_property_block(description).expect("fetches");
+        assert_eq!(bytes.as_slice(), BLOCK);
+    }
+
+    /// Each converter runs once per plan, and each states what it was attached for: the
+    /// findings name the converter behind them, and without converters the XISF plan of a
+    /// float image with no range is refused.
+    #[test]
+    fn converters_run_once_per_plan_and_each_finding_names_its_converter() {
+        let frame = scratch("11_frame.xisf");
+        let unit = Unit::new()
+            .image_with_children(
+                r#"geometry="4:3:1" sampleFormat="Float32""#,
+                r#"<FITSKeyword name="IMAGETYP" value="Light Frame" comment=""/>
+                   <Property id="Instrument:Camera:Name" type="String" value="a camera"/>"#,
+                le_f32(&[0.25; 12]),
+                &[],
+            )
+            .build();
+        std::fs::write(&frame, unit).expect("writes");
+        let out = stdout("11_converters", &[&frame]);
+        for name in ["property-to-keyword", "float-bounds", "imagetyp"] {
+            // Once for each of the two targets.
+            assert_eq!(
+                out.matches(&format!("{name} ran 1 time(s)")).count(),
+                2,
+                "{out}"
+            );
+        }
+        for finding in [
+            "Added keyword INSTRUME by property-to-keyword",
+            "Replaced attribute bounds by float-bounds",
+            "Replaced attribute image_type by imagetyp",
+        ] {
+            assert!(out.contains(finding), "{finding}: {out}");
+        }
+        let (with, without) = out
+            .rsplit_once("with none attached:")
+            .expect("the plans without converters");
+        assert!(with.contains("refused false"), "{out}");
+        assert!(without.contains("refused true"), "{out}");
+    }
+}
