@@ -52,11 +52,14 @@ Every command below runs locally. None of them should be discovered by a red pip
 confirmation, not discovery.
 
 ```sh
+# The default set is every feature but `libzstd`, the one that compiles C, so these commands
+# name no feature. Turning every feature on would mean "and compile C", and only the
+# `cargo deny` line below does it.
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 
-# `--all-features` never runs the tests whose subject is a configuration it does not build.
+# The default set never runs the tests whose subject is a configuration it does not build.
 # `tests/checksum_feature_off.rs` is one: §7 governs what a decoder does with a block whose
 # checksum it cannot verify, which is only reachable with the feature off.
 # `tests/write_validation.rs` is another: step 2b refuses a digest only with the feature off.
@@ -75,7 +78,22 @@ cargo test --locked --no-default-features --features read,write \
 # `missing_docs` and broken intra-doc links are both errors in CI, and neither clippy nor the
 # doctests reach them — only rustdoc does. Specification citations are what break this: a
 # reference written `[23]` reads to rustdoc as a link to an item named `23`.
-RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
+
+# The `libzstd` lane, the only commands that need a C compiler. The packages under `zstd`,
+# every target and build edges included, must be exactly `cc cfg-if find-msvc-tools getrandom
+# jobserver libc pkg-config r-efi shlex zstd zstd-safe zstd-sys`, and the default graph must
+# print nothing for the last command.
+cargo clippy --locked --all-targets --features libzstd -- -D warnings
+cargo test --locked --features libzstd
+cargo tree --locked --target all -e normal,build --features libzstd --prefix depth --no-dedupe \
+  | awk '{ d = $0; sub(/[^0-9].*/, "", d); d += 0; line = $0; sub(/^[0-9]+/, "", line)
+           split(line, f, " ") }
+         inside && d <= depth { inside = 0 }
+         f[1] == "zstd" && !inside { inside = 1; depth = d }
+         inside { print f[1] }' | sort -u | tr '\n' ' '
+cargo tree --locked --target all -e normal,build --prefix none \
+  | awk '{print $1}' | grep -xE 'zstd|zstd-safe|zstd-sys'
 
 # Documentation on an always-compiled item may link only to always-compiled items, and such a
 # link breaks only with a direction off.
@@ -104,7 +122,7 @@ cargo tree --locked -e features,no-dev -i lz4_flex --no-default-features --featu
 # let-chain through a 1.87 check locally and CI caught it instead.
 rustup toolchain install 1.88 --profile minimal
 RT=~/.rustup/toolchains/1.88-$(rustc -vV | sed -n 's/^host: //p')/bin
-RUSTC=$RT/rustc $RT/cargo check --locked --all-features --all-targets
+RUSTC=$RT/rustc $RT/cargo check --locked --all-targets
 
 # `cargo fuzz` loses the same fight, and needs nightly for `-Zsanitizer`. Neither
 # `rustup run nightly cargo fuzz` nor `RUSTUP_TOOLCHAIN=nightly cargo fuzz` survives a
@@ -115,7 +133,7 @@ NT=~/.rustup/toolchains/nightly-$(rustc -vV | sed -n 's/^host: //p')/bin
 PATH=$NT:$PATH cargo fuzz run <target>
 
 cargo deny --all-features check licenses
-cargo package --locked --all-features
+cargo package --locked
 
 # The resident-memory half of § Streaming's peak-memory criterion. Maintainer-local rather
 # than per-push: it reads `/proc`, so it is Linux-only, and it measures what the operating
@@ -125,7 +143,7 @@ cargo package --locked --all-features
 # `--nocapture` is load-bearing. Off Linux the test skips and still reports `ok`, so without
 # the printed figures a skip and a measurement are indistinguishable — which is how this half
 # of the criterion went unmeasured while appearing to pass.
-cargo test --release --all-features --test peak_memory_resident -- --ignored --nocapture
+cargo test --release --test peak_memory_resident -- --ignored --nocapture
 ```
 
 Off Linux, run it in a container rather than reading that skip as a pass. `git archive` rather
@@ -135,7 +153,7 @@ than a bind mount, so the tag is what gets measured and no target directory ride
 git archive --format=tar HEAD > /tmp/astroframe-src.tar
 docker run --rm -v /tmp/astroframe-src.tar:/src.tar:ro rust:1 bash -c '
   mkdir -p /work && tar xf /src.tar -C /work && cd /work
-  cargo test --release --locked --all-features \
+  cargo test --release --locked \
     --test peak_memory_resident -- --ignored --nocapture'
 ```
 
