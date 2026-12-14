@@ -205,9 +205,9 @@ pub fn check(
     }
 }
 
-/// FITS header bytes, on the bytes: whole blocks, each header ended by `END` and blank to its
-/// block boundary, printable ASCII alone under `Strict`, and every record classified by
-/// Appendix A when the output conforms. A reread cannot see a stray byte in a comment the
+/// FITS header bytes, on the bytes: whole blocks, each header ended by a blank `END` record and
+/// blank to its block boundary, printable ASCII alone under `Strict`, and every record
+/// classified by Appendix A when the output conforms. A reread cannot see a stray byte in a comment the
 /// reader replaces.
 fn fits_bytes(bytes: &[u8], strict: bool, conforming: bool, what: &str) {
     const BLOCK: usize = 2880;
@@ -232,6 +232,12 @@ fn fits_bytes(bytes: &[u8], strict: bool, conforming: bool, what: &str) {
             at += 80;
             let name = String::from_utf8_lossy(&record[..8]).trim_end().to_owned();
             if name == "END" {
+                // §4.4.1.1: blanks in bytes 4 to 80, which the classifier, reading such a
+                // record as commentary named END, does not hold it to.
+                assert!(
+                    record[3..].iter().all(|&b| b == b' '),
+                    "{what}: HDU {hdu}: the END record is not blank after its name"
+                );
                 break;
             }
             if &record[8..10] == b"= " {
