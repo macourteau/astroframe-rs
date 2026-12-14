@@ -4398,8 +4398,14 @@ into a supplied buffer; the constant is what `residency` adds, which the criteri
 
 The estimates these replace stated 512 KiB for `zlib`, 64 KiB for `lz4` and 16 to 256 MiB for
 `zstd`. The writer's own state beside its named buffers, its positions, generated text and digest
-state, peaked 1,705 bytes over `H + R` (an XISF digest on a seekable sink), so `residency` adds
-4 KiB for it.
+state, peaked 1,705 bytes over `H + R` (an XISF digest on a seekable sink) and 9,321 bytes for
+256 XISF images, so `residency` adds 4 KiB for it and 64 bytes an XISF image.
+
+The two shapes of § Hardening → What a hostile source can make the writer hold, written to XISF
+on either sink: the FITS file of 256 `IMAGE` extensions under a primary of 4096 cards, 1,802,880
+bytes, makes a unit of 56,383,243 bytes and peaks at 56,657,268 against a residency of
+56,668,427; 256 distinct XISF images reaching one 1 MiB `CONTINUE` chain, a unit of 1,100,022
+bytes, make one of 268,484,875 bytes and peak at 268,758,900 against 268,769,803.
 
 The unsplit shuffled block, `Subblocks::Auto` on a seekable sink: under `zlib` the peak is
 100,982,846 bytes (2.006 `S`) under both supplies, against a residency of 101,061,414; under
