@@ -22,8 +22,8 @@
 //! ```
 
 use astroframe::{
-    BlockLocation, ByteOrder, Cause, Checksum, Codec, Compression, Document, Effect, Format,
-    ImageReport, ImageSpec, PixelStorage, SampleFormat, Samples, Subblocks, WriteOptions,
+    BlockLocation, ByteOrder, Checksum, Codec, Compression, Document, Effect, Format, ImageReport,
+    ImageSpec, PixelStorage, SampleFormat, Samples, Subblocks, WriteOptions,
 };
 
 /// One row: a name, the options, and whether the image is stored interleaved.
@@ -73,12 +73,7 @@ fn main() -> astroframe::Result<()> {
             .iter()
             .find(|f| f.effect() == Effect::Refused)
         {
-            let why = if refusal.cause() == Some(Cause::Build) {
-                "refused, this build lacks the feature".to_owned()
-            } else {
-                format!("refused: {refusal}")
-            };
-            println!("{:<28} {why}", row.name);
+            println!("{:<28} refused: {refusal}", row.name);
             continue;
         }
         let mut cells = Vec::new();

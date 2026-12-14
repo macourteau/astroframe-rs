@@ -205,12 +205,13 @@ fn the_streamed_copy_composes_from_the_three_calls_in_order() {
 
 // ------------------------------------------------------------------ running them
 
-#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
 use std::path::PathBuf;
-#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
 use std::process::{Command, Output};
 
-#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[allow(dead_code)] // the feature sets build different subsets of the tests
 /// The example binary `cargo test` built. Where the test binary itself lives depends on the
 /// cargo version, so the search walks up from it to the directory with an `examples/` beside it:
 /// the profile directory of the target.
@@ -228,7 +229,8 @@ fn example(name: &str) -> PathBuf {
         })
 }
 
-#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[allow(dead_code)] // the feature sets build different subsets of the tests
 /// The standard output of a run that exited 0.
 fn stdout(name: &str, args: &[&Path]) -> String {
     let Output {
@@ -248,7 +250,8 @@ fn stdout(name: &str, args: &[&Path]) -> String {
 }
 
 /// A path in the build's scratch directory, free of the other tests'.
-#[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[allow(dead_code)] // the feature sets build different subsets of the tests
 fn scratch(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("write_examples_{name}"))
 }
@@ -261,7 +264,8 @@ mod standalone {
     /// flip, and each report is printed.
     #[test]
     fn write_image_writes_both_formats_from_one_description() {
-        let stem = scratch("08");
+        let dir = Dir::new("08");
+        let stem = dir.join("out");
         let out = stdout("08_write_image", &[&stem]);
         assert!(out.contains("FITS: 11520 bytes"), "{out}");
         assert!(out.contains("stored I16, sign bit flipped true"), "{out}");
@@ -361,10 +365,8 @@ mod standalone {
         if cfg!(feature = "libzstd") {
             assert!(zstd.contains("zstd shuffle false"), "{zstd}");
         } else {
-            assert!(
-                zstd.contains("refused, this build lacks the feature"),
-                "{zstd}"
-            );
+            assert!(zstd.contains("refused (build)"), "{zstd}");
+            assert!(zstd.contains("`libzstd` feature disabled"), "{zstd}");
         }
     }
 
@@ -387,6 +389,61 @@ mod standalone {
     }
 }
 
+/// A fresh directory for one test, removed when the test ends.
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[allow(dead_code)] // the feature sets build different subsets of the tests
+struct Dir(PathBuf);
+
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[allow(dead_code)] // the feature sets build different subsets of the tests
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let path = scratch(name);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("a scratch directory");
+        Dir(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// A file of these bytes in the directory.
+    fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.join(name);
+        std::fs::write(&path, bytes).expect("writes");
+        path
+    }
+
+    /// The names in the directory, hidden ones included, sorted.
+    fn names(&self) -> Vec<String> {
+        names(&self.0)
+    }
+}
+
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[allow(dead_code)] // the feature sets build different subsets of the tests
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("a directory")
+        .map(|e| {
+            e.expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 #[cfg(all(
     feature = "read",
     feature = "write",
@@ -396,6 +453,7 @@ mod standalone {
 mod over_a_frame {
     use super::*;
     use astroframe::{BlockDimensions, PropertyValue, Reader, Samples};
+    use common::roundtrip::assert_same_samples;
     use common::xisf::{PropertyBlock, Stored, Unit, le_f32, le_u16};
     use common::{Hdu, file};
 
@@ -443,7 +501,8 @@ mod over_a_frame {
     /// prints the residency the plan promised for both kinds of sink.
     #[test]
     fn streamed_copy_of_a_fits_frame_is_the_frame() {
-        let (frame, copy) = (scratch("10_frame.fits"), scratch("10_copy.fits"));
+        let dir = Dir::new("10_fits");
+        let (frame, copy) = (dir.join("frame.fits"), dir.join("copy.fits"));
         std::fs::write(&frame, fits_frame()).expect("writes");
         let out = stdout("10_streamed_copy", &[&frame, &copy]);
         assert!(
@@ -451,7 +510,7 @@ mod over_a_frame {
             "{out}"
         );
         assert!(out.contains("residency, Seekable sink: Streaming"), "{out}");
-        assert_eq!(native(&copy), native(&frame));
+        assert_same_samples(native(&copy), native(&frame), "the copy");
         // With no path the copy goes to a discarding sink and the program still reports it.
         assert!(stdout("10_streamed_copy", &[&frame]).contains("bytes written"));
     }
@@ -460,11 +519,12 @@ mod over_a_frame {
     /// bytes: the properties' reread is the source's.
     #[test]
     fn streamed_copy_carries_the_bytes_of_a_property_block() {
-        let (frame, copy) = (scratch("10_frame.xisf"), scratch("10_copy.xisf"));
+        let dir = Dir::new("10_xisf");
+        let (frame, copy) = (dir.join("frame.xisf"), dir.join("copy.xisf"));
         std::fs::write(&frame, xisf_frame()).expect("writes");
         let out = stdout("10_streamed_copy", &[&frame, &copy]);
         assert!(!out.contains("NotWritten"), "{out}");
-        assert_eq!(native(&copy), native(&frame));
+        assert_same_samples(native(&copy), native(&frame), "the copy");
         let mut reader = Reader::open(&copy).expect("opens");
         assert!(reader.next_image().expect("walks"));
         let header = reader.current_header().expect("a header");
@@ -489,7 +549,8 @@ mod over_a_frame {
     /// float image with no range is refused.
     #[test]
     fn converters_run_once_per_plan_and_each_finding_names_its_converter() {
-        let frame = scratch("11_frame.xisf");
+        let dir = Dir::new("11");
+        let frame = dir.join("frame.xisf");
         let unit = Unit::new()
             .image_with_children(
                 r#"geometry="4:3:1" sampleFormat="Float32""#,
@@ -528,7 +589,8 @@ mod over_a_frame {
     /// neither makes a plan of a document with no image.
     #[test]
     fn a_frame_whose_only_position_is_declined_is_refused_without_a_plan() {
-        let frame = scratch("declined.xisf");
+        let dir = Dir::new("declined");
+        let frame = dir.join("frame.xisf");
         // `CIELab` is recognized and declined: the position exists and cannot be read.
         let unit = Unit::new()
             .attached(
@@ -553,6 +615,39 @@ mod over_a_frame {
                 "{name}: {out}{err}"
             );
         }
+    }
+}
+
+/// A format compiled out of the build is an answer, not a failure: an example that plans for it
+/// prints the `Cause::Build` finding and goes on to the format that is built.
+#[cfg(all(
+    feature = "read",
+    feature = "write",
+    feature = "xisf",
+    not(feature = "fits")
+))]
+mod without_fits {
+    use super::*;
+    use common::xisf::{Unit, le_f32};
+
+    #[test]
+    fn converters_print_the_build_finding_for_the_format_that_is_off() {
+        let dir = Dir::new("no_fits");
+        let frame = dir.join("frame.xisf");
+        let unit = Unit::new()
+            .image_with_children(
+                r#"geometry="4:3:1" sampleFormat="Float32""#,
+                "",
+                le_f32(&[0.25; 12]),
+                &[],
+            )
+            .build();
+        std::fs::write(&frame, unit).expect("writes");
+        let out = stdout("11_converters", &[&frame]);
+        let (fits, xisf) = out.split_once("target XISF").expect("both targets");
+        assert!(fits.contains("(build)"), "{out}");
+        assert!(!fits.contains("ran 0 time(s)"), "{out}");
+        assert!(!xisf.contains("(build)"), "{out}");
     }
 }
 
@@ -652,54 +747,6 @@ mod convert_tool {
     use common::xisf::{PropertyBlock, Stored, Unit, le_u16};
     use common::{Hdu, file};
     use std::ffi::OsStr;
-
-    /// A fresh directory for one test, removed when the test ends.
-    struct Dir(PathBuf);
-
-    impl Dir {
-        fn new(name: &str) -> Dir {
-            let path = scratch(&format!("convert_{name}"));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("a scratch directory");
-            Dir(path)
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-
-        /// A file of these bytes in the directory.
-        fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
-            let path = self.join(name);
-            std::fs::write(&path, bytes).expect("writes");
-            path
-        }
-
-        /// The names in the directory, hidden ones included, sorted.
-        fn names(&self) -> Vec<String> {
-            names(&self.0)
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .expect("a directory")
-            .map(|e| {
-                e.expect("an entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        names.sort();
-        names
-    }
 
     /// One run of the tool.
     struct Ran {

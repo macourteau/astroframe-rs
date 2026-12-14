@@ -24,8 +24,8 @@
 //! ```
 
 use astroframe::{
-    ConvertContext, Document, Effect, Finding, Format, ImageType, Keyword, Reader, SampleFormat,
-    SampleRange, Subject, WriteOptions, WritePlan,
+    Cause, ConvertContext, Document, Effect, Finding, Format, ImageType, Keyword, Reader,
+    SampleFormat, SampleRange, Subject, WriteOptions, WritePlan,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,6 +126,18 @@ fn main() -> astroframe::Result<()> {
             .with_metadata_converter("imagetyp", counting(&ran[2], imagetyp));
 
         let plan = options.plan(&document);
+        // A format compiled out of this build is a run-time answer: the plan is refused with
+        // `Cause::Build`, and the finding says which feature to turn on. No converter runs for
+        // it, so there is nothing to report.
+        if let Some(unbuilt) = plan
+            .report()
+            .findings()
+            .iter()
+            .find(|f| f.cause() == Some(Cause::Build))
+        {
+            println!("{unbuilt}");
+            continue;
+        }
         println!("with the converters:");
         report(&plan);
         for (name, runs) in ["property-to-keyword", "float-bounds", "imagetyp"]
