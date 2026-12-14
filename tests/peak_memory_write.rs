@@ -259,6 +259,183 @@ fn peak_write_memory_meets_the_stated_target() {
     {
         drop(mono);
         a_hostile_source_written_to_xisf_holds_what_residency_states();
+        a_streamed_copy_holds_what_the_reader_and_the_writer_state();
+    }
+}
+
+/// Every image of `source`, chunk by chunk from a reader to `writer`, as the converter tool
+/// copies it.
+#[cfg(all(feature = "read", feature = "fits", feature = "xisf"))]
+fn copy<W: std::io::Write>(
+    mut writer: astroframe::Writer<W>,
+    source: &[u8],
+) -> astroframe::WriteReport {
+    let mut reader = astroframe::Reader::seekable(std::io::Cursor::new(source)).expect("opens");
+    while reader.next_image().expect("advances") {
+        let mut chunks = reader.chunks();
+        while let Some(chunk) = chunks.next_chunk().expect("a chunk") {
+            writer
+                .write_at(chunk.range().start, chunk.samples())
+                .expect("writes");
+        }
+    }
+    writer.finish().expect("finishes").1
+}
+
+/// The two reports compose (§ Streaming and memory → What the writer holds): for each
+/// conversion of its table, the reader's `Header::granularity()` and the writer's residency
+/// class are the ones it states, and a copy, the reader's chunks to `write_at` as the converter
+/// tool runs it, peaks at most at what the reader alone peaks at over the same walk plus the
+/// `bytes` of `residency(sink, Supply::Runs)`. The sources are hand-built 2048 × 2048 frames.
+#[cfg(all(feature = "read", feature = "fits", feature = "xisf"))]
+fn a_streamed_copy_holds_what_the_reader_and_the_writer_state() {
+    use astroframe::{Codec, Compression, Granularity, Reader};
+    use common::Hdu;
+    use common::xisf::{Unit, le_u16, shuffle, zlib};
+    use std::io::Cursor;
+    const SIDE: u32 = 2048;
+    let plane = SIDE as usize * SIDE as usize;
+    let samples = noise(3 * plane);
+    let mono = &samples[..plane];
+    let fits = common::file(&[Hdu::primary()
+        .image_2d(16, SIDE, SIDE)
+        .unsigned_convention(16)
+        .data_i16(&mono.iter().map(|&v| v as i16).collect::<Vec<_>>())]);
+    let plain = Unit::new().image_u16(SIDE, SIDE, 1, mono).build();
+    let normal = Unit::new()
+        .attached(
+            &format!(
+                r#"<Image geometry="{SIDE}:{SIDE}:3" sampleFormat="UInt16" pixelStorage="Normal" {{loc}}/>"#
+            ),
+            le_u16(&samples),
+        )
+        .build();
+    let shuffled = {
+        let bytes = le_u16(mono);
+        Unit::new()
+            .attached(
+                &format!(
+                    r#"<Image geometry="{SIDE}:{SIDE}:1" sampleFormat="UInt16" compression="zlib+sh:{}:2" {{loc}}/>"#,
+                    bytes.len()
+                ),
+                zlib(&shuffle(&bytes, 2)),
+            )
+            .build()
+    };
+    let fits_target = options(Format::Fits);
+    let xisf_target = options(Format::Xisf);
+    let shuffled_target =
+        options(Format::Xisf).with_compression(Compression::new(Codec::Zlib).with_shuffle(true));
+    let compressed_target = options(Format::Xisf).with_compression(Compression::new(Codec::Lz4));
+    let seekable = SinkKind::Seekable;
+    let cases = [
+        (
+            "FITS to FITS",
+            &fits,
+            &fits_target,
+            seekable,
+            Granularity::Rows,
+            Class::Streaming,
+        ),
+        (
+            "FITS to plain XISF",
+            &fits,
+            &xisf_target,
+            seekable,
+            Granularity::Rows,
+            Class::Streaming,
+        ),
+        (
+            "one-channel plain XISF to FITS",
+            &plain,
+            &fits_target,
+            seekable,
+            Granularity::Rows,
+            Class::Streaming,
+        ),
+        (
+            "FITS to shuffled XISF",
+            &fits,
+            &shuffled_target,
+            seekable,
+            Granularity::Rows,
+            Class::Image,
+        ),
+        (
+            "Normal XISF to FITS",
+            &normal,
+            &fits_target,
+            seekable,
+            Granularity::Rows,
+            Class::Image,
+        ),
+        (
+            "shuffled XISF to FITS",
+            &shuffled,
+            &fits_target,
+            seekable,
+            Granularity::WholeImage,
+            Class::Streaming,
+        ),
+        (
+            "FITS to compressed XISF on a pipe",
+            &fits,
+            &compressed_target,
+            SinkKind::Sequential,
+            Granularity::Rows,
+            Class::Unit,
+        ),
+        (
+            "shuffled XISF to compressed XISF on a pipe",
+            &shuffled,
+            &compressed_target,
+            SinkKind::Sequential,
+            Granularity::WholeImage,
+            Class::Unit,
+        ),
+    ];
+    for (what, source, options, sink, granularity, want) in cases {
+        let mut reader = Reader::seekable(Cursor::new(&source[..])).expect("opens");
+        let mut document = Document::new();
+        while reader.next_image().expect("advances") {
+            let header = reader.current_header().expect("a header");
+            assert_eq!(header.granularity(), granularity, "{what}");
+            document.push_header(&header).expect("pushes the header");
+        }
+        drop(reader);
+        let plan = options.plan(&document);
+        assert!(!plan.is_refused(), "{what}: {}", plan.report());
+        let residency = plan.residency(sink, Supply::Runs);
+        assert_eq!(class(residency), want, "{what}: {residency:?}");
+
+        // The reader alone, over the walk the copy makes.
+        alloc::reset();
+        let mut reader = Reader::seekable(Cursor::new(&source[..])).expect("opens");
+        while reader.next_image().expect("advances") {
+            let mut chunks = reader.chunks();
+            while let Some(chunk) = chunks.next_chunk().expect("a chunk") {
+                std::hint::black_box(chunk.samples());
+            }
+        }
+        drop(reader);
+        let read = alloc::peak() as u64;
+
+        alloc::reset();
+        let report = match sink {
+            SinkKind::Seekable => copy(plan.seekable(Discard::default()).expect("opens"), source),
+            _ => copy(plan.sequential(std::io::sink()).expect("opens"), source),
+        };
+        let peak = alloc::peak() as u64;
+        let stated = residency.bytes();
+        eprintln!(
+            "{what}: copy peak {peak}, reader alone {read}, residency {stated}, {} written",
+            report.bytes_written().unwrap_or(0)
+        );
+        assert!(
+            peak <= read + stated,
+            "{what}: the copy peaked at {peak} bytes, above the reader's {read} and the {stated} \
+             residency states"
+        );
     }
 }
 
