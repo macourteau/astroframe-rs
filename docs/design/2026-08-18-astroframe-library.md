@@ -1849,6 +1849,21 @@ attempt, its fallback and the held-subblock path are explored as well as the def
 byte taken off the front of an input whose front is the format signature the seeds start from.
 The stable replay lane runs every seed under both readings.
 
+The writer has seven targets of its own. Each plans a document, writes it and rereads what it
+wrote, and grades the reread against `WritePlan::document()` with the agreement check the seeded
+property test uses, every difference named by a truthful finding. The input decoder they share
+is hand-written, so that a replayed seed means the same document on stable as under libFuzzer:
+
+| Target | Input | What it reaches |
+| --- | --- | --- |
+| `transcode` | arbitrary bytes | a converter's pipeline: every position described and its property blocks fetched under the fuzz `Limits`, then planned for both formats, written and reread |
+| `write_structured` | a description decoded from the input | what only a caller can build: any sample format and scaling, any `bounds`, text of every shape, small `Limits`, converters, misuse between runs, and a sink that fails at a chosen byte |
+| `write_fits_cards` | keyword tuples | FITS card rendering alone, deeper than `write_structured` reaches it per second |
+| `write_xisf_text` | keyword, property and attribute tuples | the XML emitter and its escaper, and any text field the emitter writes that the plan does not bound |
+| `write_xisf_block` | sample bytes and the block settings | byte order, the flip, interleaving, shuffle, every `Subblocks` value, each encoder and level, and the raw fallback |
+| `write_lenient` | arbitrary text | keywords, properties and attributes planned under `Lenient` for each format: the lenient predicates are the reader's |
+| `copy_lenient` | a file the reader accepts | a same-format copy under `Lenient`, which drops nothing but the listed exceptions |
+
 **The oracle is not merely "it didn't crash".** Each target asserts that the call returns
 rather than panicking or aborting, that it terminates, and that **total allocation stays
 under `ALLOC_MULTIPLE × input_length + header_cap`, where `ALLOC_MULTIPLE = 32`** — and for
@@ -1866,6 +1881,31 @@ allocator, which needs `unsafe impl` — that lives in the fuzz crate, not the l
 `#![forbid(unsafe_code)]` is unaffected; and the bound is expressed against input length
 *plus* the caps because a twenty-byte input may legitimately declare a header the reader
 grows toward.
+
+**`ALLOC_MULTIPLE` bounds the read half only.** A write target that reads first, `transcode`
+and `copy_lenient`, holds its read to the bound above, and the counter is reset before the
+write. The write half — `plan`, the writer and `finish` together — is bounded by
+**`WRITE_MULTIPLE × predicted_output + header_cap`, where `WRITE_MULTIPLE = 16`** and
+`predicted_output` is the output the plan's document places: the sample bytes at the written
+format, each keyword and property as its text plus one card or one record of markup where it
+is written, and a header block per image. Input length is the wrong base for the write half,
+because output is legitimately a product of the image count and the document keyword count
+(an XISF unit writes every document keyword under every image), so a bound on the input would
+fail correct code or be loosened until it asserted nothing. The figure is measured. Over the
+seven targets' seeds and the inputs a 60-second run of each grew, no write allocated more than
+the header-cap term plus 2.8 times its prediction, and that one was the LZ4 encoder's table
+made per subblock, since held across subblocks. On documents past the header-cap
+term a write allocates 1 to 1.4 times its prediction for plain samples on either format, 2
+under an XISF digest or a shuffle, 3 under FITS `CHECKSUM`, 5 for Base16 text with a digest,
+and 14.1 for the most a header costs, 20 000 duplicate-named FITS keywords of quotes under
+`Lenient`, each with its findings. The buffers are each a multiple of the prediction: the
+plan's document, a clone of the caller's; the report, a finding per item that has one with its
+detail text; the rendered header, FITS cards or the XISF header rendered twice (once to
+measure, once to write) with every text escaped, up to six bytes a character; the stored image
+under a shuffle or a digest, held whole, with the shuffle's own copy; an encoder's output
+buffer and the Base64 or Base16 text of an embedded block, at up to two bytes a byte; and the
+sink, a `Vec` grown by doubling. `WRITE_MULTIPLE` changes under the conditions below, which
+`ALLOC_MULTIPLE` states and which bind it the same way.
 
 **Where `ALLOC_MULTIPLE` comes from.** It began at 8, and 8 covered one phase only. On a
 seekable source the geometry-versus-length check already bounds an uncompressed image by
