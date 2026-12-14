@@ -13,6 +13,14 @@
 # lane may set it** — the corpus carries observatory coordinates at full precision, and no path
 # to it belongs in a committed file.
 #
+#     tools/run-examples.sh --synthetic
+#
+# The half CI runs, with no variable and no frame: the writing examples that take none, then the
+# converter tool over files they wrote, graded by exit status as below. It builds the default
+# feature set, writes only into a scratch directory removed on exit, and compares no output
+# bytes: the frames are synthetic gradients with invented keywords, and written bytes are not
+# API. The variable is not read in this mode, set or not.
+#
 # What counts as clean
 # --------------------
 #
@@ -38,30 +46,227 @@
 
 set -euo pipefail
 
-if [ -z "${ASTROFRAME_CORPUS:-}" ]; then
-    echo "ASTROFRAME_CORPUS is unset; there are no frames to run against. Skipping."
-    exit 0
+synthetic=0
+case "${1:-}" in
+"") ;;
+--synthetic) [ "$#" -eq 1 ] && synthetic=1 ;;
+esac
+if [ "$#" -gt 0 ] && [ "$synthetic" -eq 0 ]; then
+    echo "usage: $0 [--synthetic]" >&2
+    exit 2
 fi
-if [ ! -d "$ASTROFRAME_CORPUS" ]; then
-    echo "ASTROFRAME_CORPUS is set but is not a directory: $ASTROFRAME_CORPUS" >&2
-    exit 1
+
+if [ "$synthetic" -eq 0 ]; then
+    if [ -z "${ASTROFRAME_CORPUS:-}" ]; then
+        echo "ASTROFRAME_CORPUS is unset; there are no frames to run against. Skipping."
+        exit 0
+    fi
+    if [ ! -d "$ASTROFRAME_CORPUS" ]; then
+        echo "ASTROFRAME_CORPUS is set but is not a directory: $ASTROFRAME_CORPUS" >&2
+        exit 1
+    fi
 fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 wanted="${ASTROFRAME_EXAMPLE_FRAMES:-32}"
 max_mib="${ASTROFRAME_EXAMPLE_MAX_MIB:-256}"
-# Honouring CARGO_TARGET_DIR matters: a worktree sharing a target directory would otherwise
-# build into one place and look for the binaries in another.
-examples="${CARGO_TARGET_DIR:-$root/target}/release/examples"
+frames=
 
-# `--release`, because the examples say so themselves: the debug profile decodes megapixel
-# frames slowly enough to turn a sweep into an afternoon.
-cargo build --release --locked --examples --manifest-path "$root/Cargo.toml"
+# Always built here, never assumed: an example binary left over from an earlier checkout would
+# run clean and grade nothing. Honouring CARGO_TARGET_DIR matters: a worktree sharing a target
+# directory would otherwise build into one place and look for the binaries in another.
+#
+# The corpus sweep is `--release`, because the examples say so themselves: the debug profile
+# decodes megapixel frames slowly enough to turn a sweep into an afternoon. The synthetic frames
+# are a few hundred bytes, and the debug profile is the one the `build` job has already compiled.
+if [ "$synthetic" -eq 1 ]; then
+    cargo build --locked --examples --manifest-path "$root/Cargo.toml"
+    examples="${CARGO_TARGET_DIR:-$root/target}/debug/examples"
+else
+    cargo build --release --locked --examples --manifest-path "$root/Cargo.toml"
+    examples="${CARGO_TARGET_DIR:-$root/target}/release/examples"
+fi
 
-list="$(mktemp)"
-# Where the examples that write put their output. Removed with the list, on any way out.
+# Where the examples that write put their output, and the list of frames. Removed on any way out.
 scratch="$(mktemp -d)"
-trap 'rm -rf "$list" "$scratch"' EXIT
+list="$scratch/frames"
+trap 'rm -rf "$scratch"' EXIT
+
+failures=0
+passed=0
+refused=0
+broke=0
+
+# Grade one run and say what happened, loudly for the two outcomes that need reading.
+record() {
+    local status="$1" label="$2" frame="$3" output="$4"
+    case "$status" in
+    0) passed=$((passed + 1)) ;;
+    1)
+        refused=$((refused + 1))
+        printf 'refused: %s — %s\n' "$label" "${frame#"${ASTROFRAME_CORPUS:-}"/}"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        ;;
+    *)
+        broke=$((broke + 1))
+        printf 'FAIL (exit %s): %s — %s\n' "$status" "$label" "${frame#"${ASTROFRAME_CORPUS:-}"/}" >&2
+        printf '%s\n' "$output" | sed 's/^/    /' >&2
+        ;;
+    esac
+}
+
+# Close out one example's row and fold it into the totals.
+tally() {
+    local label="$1"
+    if [ "$passed" -eq 0 ]; then
+        printf 'FAIL: %s never succeeded%s\n' "$label" "${frames:+ on any of the $frames frames}" >&2
+        broke=$((broke + 1))
+    fi
+    failures=$((failures + broke))
+    printf '%-38s %3d ok  %3d refused  %3d failed\n' "$label" "$passed" "$refused" "$broke"
+    passed=0
+    refused=0
+    broke=0
+}
+
+# An example that builds what it writes takes no frame, and its first argument is an output
+# stem, which a corpus path must never be: the sweep above would write beside the frame. It runs
+# once, into the scratch directory. A refusal is no pass here, since nothing in it is a frame
+# that could be refused: the row fails unless the exit status is 0.
+run_alone() {
+    local label="$1" example="$2"
+    shift 2
+    local status=0 output
+    output="$("$examples/$example" "$@" 2>&1 </dev/null)" || status=$?
+    record "$status" "$label" "$scratch" "$output"
+    tally "$label"
+}
+
+# Grade a run whose exit status is the point: it must be exactly `want`, and a status that
+# differs is fatal in either direction. Nothing about a refusal is lenient here, because the run
+# was chosen to produce it.
+expect() {
+    local want="$1" label="$2"
+    shift 2
+    local status=0 output
+    output="$("$@" 2>&1 </dev/null)" || status=$?
+    if [ "$status" -eq "$want" ]; then
+        passed=$((passed + 1))
+    else
+        printf 'FAIL (exit %s, wanted %s): %s\n' "$status" "$want" "$label" >&2
+        printf '%s\n' "$output" | sed 's/^/    /' >&2
+        broke=$((broke + 1))
+    fi
+}
+
+# A directory that must hold nothing, hidden files included.
+expect_empty() {
+    local label="$1" dir="$2"
+    if [ -n "$(ls -A "$dir")" ]; then
+        printf 'FAIL: %s left files in %s\n' "$label" "$dir" >&2
+        broke=$((broke + 1))
+    else
+        passed=$((passed + 1))
+    fi
+}
+
+# A signed 16-bit FITS frame, 8 by 8, written byte by byte: a gradient across zero under invented
+# keywords. No example writes one, and `--lossy` is graded on exactly this: BITPIX 16 with no
+# BZERO is a signed image, which XISF cannot hold as stored.
+write_signed_fits() {
+    local path="$1" card x y value
+    : >"$path"
+    for card in "SIMPLE  =                    T" "BITPIX  =                   16" \
+        "NAXIS   =                    2" "NAXIS1  =                    8" \
+        "NAXIS2  =                    8" "OBJECT  = 'SYNTHETIC'" "END"; do
+        printf '%-80s' "$card" >>"$path"
+    done
+    head -c "$((2880 - 7 * 80))" /dev/zero | tr '\0' ' ' >>"$path"
+    for y in 0 1 2 3 4 5 6 7; do
+        for x in 0 1 2 3 4 5 6 7; do
+            value=$(((x + y * 8) * 1000 - 32000 + 65536))
+            printf '%b' "$(printf '\\0%03o\\0%03o' $(((value >> 8) & 255)) $((value & 255)))" >>"$path"
+        done
+    done
+    head -c "$((2880 - 128))" /dev/zero >>"$path"
+}
+
+# `--synthetic`: the examples that take no frame, then the converter tool over what they wrote.
+# Every row is graded by exit status. Nothing here reads a real frame or compares a byte against
+# a reference; the test suite owns bit identity.
+run_synthetic() {
+    local written="$scratch/written" chain="$scratch/chain" file again before
+    mkdir -p "$written/08" "$written/12" "$written/13" "$chain"/{xisf,fits,pair,lossy,dry,empty}
+
+    # Step 1: the writing examples that take no frame.
+    run_alone "08_write_image" 08_write_image "$written/08/out"
+    run_alone "09_lossless_query" 09_lossless_query
+    run_alone "12_multi_image" 12_multi_image "$written/12/out"
+    run_alone "13_xisf_codecs" 13_xisf_codecs "$written/13/out"
+    run_alone "14_sample_hooks" 14_sample_hooks
+
+    # Step 2: the converter tool, to the other format and back, over a pair of multi-image files,
+    # and over a signed frame that only `--lossy` can write.
+    write_signed_fits "$written/signed.fits"
+    local convert="$examples/convert"
+    run_alone "convert fits -> xisf zlib+sh sha-1" convert "$written/08/out.fits" -q \
+        --to xisf --codec zlib --shuffle --checksum sha-1 --out-dir "$chain/xisf"
+    run_alone "convert xisf -> fits" convert "$chain/xisf/out.xisf" -q \
+        --to fits --out-dir "$chain/fits"
+    run_alone "convert the multi-image pair" convert "$written/12/out_xisf.xisf" \
+        "$written/12/out_fits_keywords_Extensions.fits" -q --to fits --out-dir "$chain/pair"
+    run_alone "convert signed 16-bit --lossy float32" convert "$written/signed.fits" -q \
+        --to xisf --lossy float32 --out-dir "$chain/lossy"
+
+    # Step 3: the exit statuses, on purpose.
+    before="$(cksum <"$chain/xisf/out.xisf")"
+    expect 1 "a repeat without --force" "$convert" "$written/08/out.fits" -q \
+        --to xisf --codec zlib --shuffle --checksum sha-1 --out-dir "$chain/xisf"
+    again="$(cksum <"$chain/xisf/out.xisf")"
+    if [ "$before" = "$again" ]; then passed=$((passed + 1)); else
+        echo "FAIL: a repeat without --force changed the output" >&2
+        broke=$((broke + 1))
+    fi
+    tally "convert repeat, no --force"
+    expect 0 "--dry-run" "$convert" "$written/08/out.fits" -q --dry-run --to xisf \
+        --out-dir "$chain/dry"
+    expect_empty "--dry-run" "$chain/dry"
+    tally "convert --dry-run"
+    expect 1 "--dry-run --strict over a loss" "$convert" "$written/12/out_xisf.xisf" -q \
+        --dry-run --strict --to fits --out-dir "$chain/dry"
+    expect_empty "--dry-run --strict" "$chain/dry"
+    tally "convert --dry-run --strict, a loss"
+    expect 2 "--strict --lossy float32" "$convert" "$written/08/out.fits" -q \
+        --strict --lossy float32 --to xisf --out-dir "$chain/empty"
+    expect 2 "an unknown target" "$convert" "$written/08/out.fits" -q --to bogus \
+        --out-dir "$chain/empty"
+    expect_empty "a usage error" "$chain/empty"
+    tally "convert usage errors"
+    expect 1 "an input that maps onto itself" "$convert" "$written/08/out.fits" -q --to fits
+    tally "convert onto itself"
+
+    # Step 4: everything the chain wrote, read again. An exit of 1 is a failure here, because
+    # this crate wrote the file and then declined to read it.
+    for file in "$chain"/xisf/* "$chain"/fits/* "$chain"/pair/* "$chain"/lossy/*; do
+        for again in 01_header 03_native_samples 04_metadata; do
+            expect 0 "$again of ${file#"$scratch"/}" "$examples/$again" "$file"
+        done
+    done
+    tally "01, 03, 04 over the chain"
+}
+
+if [ "$synthetic" -eq 1 ]; then
+    run_synthetic
+    echo
+    if [ "$failures" -eq 0 ]; then
+        echo "all synthetic examples ran clean"
+    else
+        echo "$failures failed" >&2
+    fi
+    [ "$failures" -eq 0 ]
+    exit
+fi
+
 # A directory named `negative/` holds files broken on purpose, and their whole value is that
 # the decoder rejects them — so every example would refuse every one of them, every run, and
 # the report would say nothing. Pruned by name, as the corpus-backed tests prune it.
@@ -87,43 +292,6 @@ frames="$(printf '%s\n' "$pool" | wc -l | tr -d ' ')"
 echo "$frames of $total frames under ${max_mib} MiB, from $ASTROFRAME_CORPUS"
 echo
 
-failures=0
-passed=0
-refused=0
-broke=0
-
-# Grade one run and say what happened, loudly for the two outcomes that need reading.
-record() {
-    local status="$1" label="$2" frame="$3" output="$4"
-    case "$status" in
-    0) passed=$((passed + 1)) ;;
-    1)
-        refused=$((refused + 1))
-        printf 'refused: %s — %s\n' "$label" "${frame#"$ASTROFRAME_CORPUS"/}"
-        printf '%s\n' "$output" | sed 's/^/    /'
-        ;;
-    *)
-        broke=$((broke + 1))
-        printf 'FAIL (exit %s): %s — %s\n' "$status" "$label" "${frame#"$ASTROFRAME_CORPUS"/}" >&2
-        printf '%s\n' "$output" | sed 's/^/    /' >&2
-        ;;
-    esac
-}
-
-# Close out one example's row and fold it into the totals.
-tally() {
-    local label="$1"
-    if [ "$passed" -eq 0 ]; then
-        printf 'FAIL: %s never succeeded on any of the %s frames\n' "$label" "$frames" >&2
-        broke=$((broke + 1))
-    fi
-    failures=$((failures + broke))
-    printf '%-38s %3d ok  %3d refused  %3d failed\n' "$label" "$passed" "$refused" "$broke"
-    passed=0
-    refused=0
-    broke=0
-}
-
 # One example over the whole pool. Every one swept here takes the frame first, so anything passed
 # here follows it.
 sweep() {
@@ -137,19 +305,6 @@ sweep() {
         output="$("$examples/$example" "$frame" "$@" 2>&1 </dev/null)" || status=$?
         record "$status" "$label" "$frame" "$output"
     done <<<"$pool"
-    tally "$label"
-}
-
-# An example that builds what it writes takes no frame, and its first argument is an output
-# stem, which a corpus path must never be: the sweep above would write beside the frame. It runs
-# once, into the scratch directory. A refusal is no pass here, since nothing in it is a frame
-# that could be refused: the row fails unless the exit status is 0.
-run_alone() {
-    local label="$1" example="$2"
-    shift 2
-    local status=0 output
-    output="$("$examples/$example" "$@" 2>&1 </dev/null)" || status=$?
-    record "$status" "$label" "$scratch" "$output"
     tally "$label"
 }
 

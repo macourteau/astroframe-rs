@@ -151,6 +151,12 @@ jobs:
               || { echo "example $name is declared and was not built" >&2; exit 1; }
           done
           echo "every declared example was built"
+      # The examples that need no frame, then the converter tool over what they wrote, with no
+      # variable set. The script builds the default feature set itself before it runs anything,
+      # so a binary left over from an earlier checkout is never what gets graded. Frames are
+      # never committed, so the reading examples run only in the corpus sweep.
+      - name: The frameless examples and the synthetic converter chain
+        run: tools/run-examples.sh --synthetic
 
   # The one feature that compiles C, outside the powerset: it supplies the `Codec::Zstd`
   # encoder behind an unchanged API, so in the loop it would double the count for one call.
