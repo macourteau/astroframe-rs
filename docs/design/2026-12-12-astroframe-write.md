@@ -3980,7 +3980,9 @@ checks no padding. What a reader forgives is asserted on the bytes by tests that
     those limits, and rereads under raised ones. An excess a setting causes is refused, not noted.
     Where the plan measures a bound (a compressed block's stored size, the positions after one, the
     XML header's length), the under-the-cap fixture is under the cap at the bound, and the just-over
-    fixture is uncompressed, so the bound is the size. Named fixtures: for `hdus_per_advance`, a
+    fixture is uncompressed, so the bound is the size. The header's length is the exception: its
+    closed bound `F + 20n` stays above the length an opener writes, so its just-over fixture puts
+    the cap one below the length the preamble states. Named fixtures: for `hdus_per_advance`, a
     data-less primary notes and is `LimitExceeded` at a cap of 0 and does neither at 1, and a
     primary image does neither at 0; for `skipped_block_bytes` on XISF, the reader is forward-only
     and reads only the last image.
