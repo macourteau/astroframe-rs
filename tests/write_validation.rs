@@ -2724,7 +2724,6 @@ mod rows {
     /// The samples written for `spec`: a seeded walk of its format, finite for a float, or
     /// `None` past what a test writes. A geometry the generator draws to judge a size (gigabytes,
     /// or more than a machine holds) is planned and opened but not written.
-    #[cfg(feature = "read")]
     fn samples(spec: &ImageSpec, seed: u64) -> Option<common::roundtrip::Native> {
         use common::roundtrip::Native;
         let n = Some(spec.sample_count()).filter(|&n| n <= 1 << 20)?;
@@ -2753,7 +2752,6 @@ mod rows {
 
     /// The bytes of every block-valued property `document` holds, a shared one once per
     /// occurrence, as a writer stores them.
-    #[cfg(feature = "read")]
     fn block_bytes(document: &Document) -> usize {
         let images = document.images().iter().flat_map(|s| s.properties());
         document
@@ -2820,6 +2818,133 @@ mod rows {
             }
         }
         assert!(written > 18_000, "{written} cases written");
+    }
+
+    /// Criterion 27's first row, *Pure, and the verdict is the outcome*, in a build without a
+    /// reader, over the generator's documents and options under both settings: two plans have
+    /// equal reports and residencies; a plan not refused builds a writer on both sink kinds,
+    /// which take the planned samples and finish; a refused plan fails every opener with the
+    /// class of its first refusal, and `create` leaves no file. A case whose samples are past
+    /// what a test writes is opened on both sinks and not written. With `read` the same row is
+    /// graded, with the reread, by `the_query_and_the_write_agree_over_generated_cases`. A
+    /// failure names the seed.
+    #[cfg(not(feature = "read"))]
+    #[test]
+    fn the_verdict_is_the_outcome_over_generated_cases_without_a_reader() {
+        use std::time::{Duration, SystemTime};
+        /// The class § Errors → The class of a refused plan gives a refusal with `cause`: a
+        /// value a reader can report, or this build, is a skip; a cap is `LimitExceeded`; what
+        /// only the caller's code states is the caller's to fix.
+        fn class_of(cause: Cause) -> &'static str {
+            match cause {
+                TargetFormat | Conformance | Build | Declined => "Unsupported",
+                ReaderLimits => "LimitExceeded",
+                Invalid | Converter => "InvalidRequest",
+                other => panic!("{other:?} never refuses"),
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "astroframe-generated-refusal-{}.out",
+            std::process::id()
+        ));
+        let (mut written, mut classes) = (0, std::collections::BTreeSet::new());
+        for seed in 0..10_000 {
+            let case = generate::case(seed);
+            for conformance in [
+                astroframe::Conformance::Strict,
+                astroframe::Conformance::Lenient,
+            ] {
+                let what = format!("seed {seed} {conformance:?}");
+                let mut options = case.options.clone().with_conformance(conformance);
+                if options.creation_time.is_none() {
+                    options = options
+                        .with_creation_time(SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30));
+                }
+                let plan = || options.plan(&case.document);
+                let (first, second) = (plan(), plan());
+                assert_eq!(first.report(), second.report(), "{what}");
+                for sink in [SinkKind::Seekable, SinkKind::Sequential] {
+                    for supply in [Supply::Whole, Supply::Runs] {
+                        assert_eq!(
+                            first.residency(sink, supply),
+                            second.residency(sink, supply),
+                            "{what} {sink:?} {supply:?}"
+                        );
+                    }
+                }
+                if first.is_refused() {
+                    let cause = first
+                        .report()
+                        .findings()
+                        .iter()
+                        .find(|f| f.effect() == Refused)
+                        .and_then(Finding::cause)
+                        .unwrap_or_else(|| panic!("{what}: refused with no refusal"));
+                    let want = class_of(cause);
+                    let errors = [
+                        first.sequential(Vec::new()).err(),
+                        second.seekable(std::io::Cursor::new(Vec::new())).err(),
+                        plan().create(&path).err(),
+                    ];
+                    for error in errors {
+                        let error = error.unwrap_or_else(|| panic!("{what}: a refused plan opens"));
+                        assert_eq!(kind(&error), want, "{what}: {error}");
+                    }
+                    assert!(!path.exists(), "{what}: a refused plan created a file");
+                    classes.insert(want);
+                    continue;
+                }
+                let images = case.document.images().iter().enumerate();
+                let samples: Option<Vec<_>> = images
+                    .map(|(i, spec)| samples(spec, seed ^ (i as u64) << 32))
+                    .collect();
+                let samples = samples.filter(|_| block_bytes(&case.document) <= 1 << 24);
+                let sequential = first.sequential(Vec::new()).expect(&what);
+                let seekable = second
+                    .seekable(std::io::Cursor::new(Vec::new()))
+                    .expect(&what);
+                let Some(samples) = samples else {
+                    continue;
+                };
+                fn feed<W: std::io::Write>(
+                    mut writer: astroframe::Writer<W>,
+                    samples: &[common::roundtrip::Native],
+                    what: &str,
+                ) {
+                    for (i, image) in samples.iter().enumerate() {
+                        writer
+                            .write_image(image.to_samples().as_slice())
+                            .unwrap_or_else(|e| panic!("{what}: image {i} is refused: {e}"));
+                    }
+                    writer
+                        .finish()
+                        .unwrap_or_else(|e| panic!("{what}: finish fails: {e}"));
+                }
+                feed(sequential, &samples, &format!("{what} sequential"));
+                feed(seekable, &samples, &format!("{what} seekable"));
+                written += 1;
+            }
+        }
+        // Both branches ran. With both formats and `checksum`, the `build` lane's no-read run,
+        // about a tenth of the cases are written and the refusals reach each class; a build
+        // short of a format or a digest refuses more of them for the build.
+        if cfg!(all(
+            feature = "fits",
+            feature = "xisf",
+            feature = "checksum"
+        )) {
+            assert!(written > 1_000, "{written} cases written");
+            assert_eq!(
+                classes.into_iter().collect::<Vec<_>>(),
+                ["InvalidRequest", "LimitExceeded", "Unsupported"]
+            );
+        } else {
+            assert!(
+                written > 0 || !cfg!(any(feature = "fits", feature = "xisf")),
+                "no case written"
+            );
+            assert!(classes.contains("Unsupported"), "{classes:?}");
+        }
     }
 
     /// § Errors → Write validation order: the `Invalid` refusals are steps 1a, 2a, 2c and the
