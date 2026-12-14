@@ -255,7 +255,7 @@ fn peak_write_memory_meets_the_stated_target() {
         embedded_and_property_block_rows(&mono, &e);
         total_allocation_is_within_the_fuzz_oracle(&mono);
     }
-    #[cfg(all(feature = "read", feature = "fits"))]
+    #[cfg(all(feature = "read", feature = "fits", feature = "xisf"))]
     {
         drop(mono);
         a_hostile_source_written_to_xisf_holds_what_residency_states();
