@@ -2502,6 +2502,14 @@ mod xisf {
                             };
                             assert!(element.contains(at), "{what}: {element}");
                             assert!(!element.contains("+sh"), "{what}: {element}");
+                            // B-1311: the threshold is stated where blocks are attached.
+                            let stated = format!(
+                                "<Property id=\"XISF:MaxInlineBlockSize\" type=\"UInt16\" \
+                                 value=\"{threshold}\"/>"
+                            );
+                            let states = threshold > 0 && location == BlockLocation::Attachment;
+                            assert_eq!(text.contains(&stated), states, "{what}");
+                            assert_eq!(text.contains("MaxInlineBlockSize"), states, "{what}");
                             assert!(!element.contains("value="), "{what}: {element}");
                             if length == 0 {
                                 assert!(element.ends_with("\"></Property>"), "{what}: {element}");
@@ -2990,6 +2998,51 @@ mod xisf {
                     at,
                 );
             }
+        }
+
+        /// A-141: a block whose type was read from the alternate spelling `ByteArray` is
+        /// copied under the primary name, `UI8Vector`, its bytes unchanged.
+        #[test]
+        fn an_alternate_type_spelling_is_written_under_its_primary_name() {
+            use super::super::common::xisf::{PropertyBlock, Stored, Unit, le_u16};
+            let source = Unit::new()
+                .image_with_properties(
+                    r#"geometry="5:3:1" sampleFormat="UInt16""#,
+                    le_u16(&[7; 15]),
+                    &[PropertyBlock::new(
+                        r#"id="Pipeline:State" type="ByteArray" length="3""#,
+                        &[1, 2, 3],
+                        Stored::InlineBase64,
+                    )],
+                )
+                .build();
+            let mut reader = Reader::seekable(Cursor::new(&source)).expect("reads");
+            assert!(reader.next_image().expect("walks"));
+            let mut copy = Document::new();
+            copy.push_header(&reader.current_header().expect("a header"))
+                .expect("describes");
+            reader
+                .read_property_blocks(copy.images_mut()[0].properties_mut())
+                .expect("fetches");
+            let read = Native::from(reader.read_samples().expect("samples"));
+            let bytes = assert_query_and_write_agree_on(
+                &options(),
+                &copy,
+                std::slice::from_ref(&read),
+                BOTH,
+                "ByteArray",
+            );
+            let text = header(&bytes);
+            let element = element(text, "Pipeline:State").expect("written");
+            assert!(element.contains(r#"type="UI8Vector""#), "{element}");
+            assert!(!text.contains("ByteArray"), "{text}");
+            let (_, images) = reread_properties(&bytes);
+            let got = images[0].iter().find(|p| p.id() == "Pipeline:State");
+            assert_lossless(
+                got.expect("reread"),
+                &copy.images()[0].properties()[0],
+                "ByteArray",
+            );
         }
     }
 }
