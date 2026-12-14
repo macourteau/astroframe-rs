@@ -15,10 +15,10 @@ use std::path::Path;
 use super::observe::{NoObserver, SampleObserver, SampleRun};
 use super::plan::{
     CONVERSION_SCRATCH, FITS_BLOCK, FitsHeader, RUN_BUFFER, SinkKind, Supply, WritePlan,
-    WriteReport, XisfHeader, output_buffer, subblock,
+    WriteReport, XisfHeader, output_buffer,
 };
 use super::sample_convert::Function;
-use super::samples::{part, shuffle, store};
+use super::samples::{part, shuffled, shuffled_samples, store};
 use super::{
     BlockLocation, Checksum, Compression, Conformance, FitsLayout, FitsStringPadding, WriteOptions,
 };
@@ -119,10 +119,10 @@ impl WritePlan {
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, as [`require_lossless`](Self::require_lossless) gives it, before the sink is
     /// touched: no byte written and no other call made. Then [`Error::Unsupported`] for an XISF
-    /// target this version does not write, also before the sink is touched: one that splits a
-    /// compressed block into subblocks, checksums a block, places blocks other than as
-    /// attachments or aligns them, states the big-endian byte order for samples wider than a
-    /// byte or the `Normal` pixel storage, or holds a block-valued property. Then [`Error::Io`]
+    /// target this version does not write, also before the sink is touched: one that checksums
+    /// a block, places blocks other than as attachments or aligns them, states the big-endian
+    /// byte order for samples wider than a byte or the `Normal` pixel storage, or holds a
+    /// block-valued property. Then [`Error::Io`]
     /// when an allocation is refused, the bytes written at opening fail, or an internal check
     /// fails; the sink then holds an unspecified prefix.
     pub fn sequential<W: Write>(self, sink: W) -> Result<Writer<W>> {
@@ -191,7 +191,7 @@ impl WritePlan {
                 Some(what) => Err(Error::Unsupported(format!(
                     "cannot write XISF {what}: this version of astroframe writes XISF blocks \
                      unchecksummed, attached unaligned, in the little-endian byte order and the \
-                     Planar storage, and compresses them unsplit on a sequential sink"
+                     Planar storage, and compresses them on a sequential sink"
                 ))),
             },
             None => Ok(()),
@@ -257,8 +257,11 @@ pub struct Writer<W: Write, O: SampleObserver = NoObserver> {
     poisoned: bool,
     /// How samples have arrived so far, for the message of a failed internal check.
     supply: Option<Supply>,
-    /// `S`: an image fed in an order its storage does not have, accumulated in stored bytes.
+    /// `S`: an image fed in an order its storage does not have, or one whose shuffled block is
+    /// gathered from it, accumulated in stored bytes.
     held: Vec<u8>,
+    /// The compressed block of the current image, cut into subblocks.
+    coding: Coding,
     /// `K`: what the conversion returns for one piece of a run, allocated when the first
     /// converted samples arrive and reused for every later piece.
     scratch: Option<Samples>,
@@ -266,8 +269,9 @@ pub struct Writer<W: Write, O: SampleObserver = NoObserver> {
     unit: Vec<HeldBlock>,
 }
 
-/// A pixel block of a held unit as stored: segments, each an allocation of its exact length, and
-/// what they decided.
+/// A pixel block of a held unit as stored: one segment per subblock, each an allocation of its
+/// exact length, and what they decided.
+#[derive(Default)]
 struct HeldBlock {
     segments: Vec<Vec<u8>>,
     /// The stored size, the sum of the segments' lengths.
@@ -278,6 +282,27 @@ struct HeldBlock {
     coded: bool,
     /// Whether a subblock shrank under its codec.
     shrank: bool,
+    /// Each segment's length and the length of the subblock it stores: the `subblocks` pairs.
+    #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
+    subblocks: Vec<(u64, u64)>,
+}
+
+/// The compressed block of the image being written: the subblock being filled, the encoder's
+/// output buffer, and the subblocks stored so far. A block whose samples arrive in the order it
+/// is stored in, unshuffled, streams into it: runs are converted straight into the subblock,
+/// with no run buffer, and each subblock is compressed as soon as its last byte arrives.
+#[derive(Default)]
+struct Coding {
+    /// The subblock being filled, with room for the block's longest, `n` bytes.
+    input: Vec<u8>,
+    /// `B(n)`: the encoder's output buffer, one allocation for every subblock of the block.
+    output: Vec<u8>,
+    /// The block as stored so far.
+    block: HeldBlock,
+    /// Where in the block the subblock being filled starts.
+    start: u64,
+    /// The block's bytes that have arrived.
+    at: u64,
 }
 
 /// The sink, where it stood when the writer was built, and what has been handed to it.
@@ -366,7 +391,12 @@ impl<W: Write> Writer<W> {
                 u64::MAX - bound
             )));
         }
-        let buffer = plain_buffer(RUN_BUFFER, "the run buffer")?;
+        // A held unit converts runs straight into the subblock buffer, or accumulates them,
+        // and writes each header and stored subblock whole: it has no run buffer.
+        let buffer = match holds_unit(&plan) {
+            true => Vec::new(),
+            false => plain_buffer(RUN_BUFFER, "the run buffer")?,
+        };
         Ok(Writer {
             out: Out {
                 sink,
@@ -387,6 +417,7 @@ impl<W: Write> Writer<W> {
             poisoned: false,
             supply: None,
             held: Vec::new(),
+            coding: Coding::default(),
             scratch: None,
             unit: Vec::new(),
         })
@@ -413,6 +444,7 @@ impl<W: Write> Writer<W> {
             poisoned,
             supply,
             held,
+            coding,
             scratch,
             unit,
         } = self;
@@ -428,6 +460,7 @@ impl<W: Write> Writer<W> {
             poisoned,
             supply,
             held,
+            coding,
             scratch,
             unit,
         }
@@ -732,19 +765,14 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         Ok(())
     }
 
-    /// Whether the unit is held to `finish`: an XISF unit whose blocks are compressed. The
-    /// openers admit one on a sequential sink alone.
     fn holds_unit(&self) -> bool {
-        self.plan
-            .report
-            .images()
-            .iter()
-            .any(|r| r.compression().is_some())
+        holds_unit(&self.plan)
     }
 
-    /// Whether image `image`'s shuffled block is scattered into place as its samples arrive:
-    /// supplied whole, with no conversion. Under runs or a conversion it is accumulated first.
-    fn scatters(&self, image: usize) -> bool {
+    /// Whether image `image`'s shuffled block is gathered from the caller's samples, one
+    /// subblock at a time, once they have all arrived: supplied whole, with no conversion.
+    /// Under runs or a conversion it is accumulated first.
+    fn gathers(&self, image: usize) -> bool {
         self.supply == Some(Supply::Whole)
             && self.plan.conversions.get(image).is_none_or(Option::is_none)
     }
@@ -868,21 +896,31 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         let header = self.done == 0 && self.headers == image + dataless && !held;
         let report = &self.plan.report.images()[image];
         let (flip, stored) = (report.unsigned_offset(), report.stored_format());
-        // A compressed block is handed to its encoder whole, so it is held whatever the
-        // supply; a shuffled one supplied whole is shuffled as it arrives.
+        // A compressed block streams into its subblocks when its samples arrive in stored
+        // order. A shuffled one spans the block: supplied whole it is gathered from the
+        // caller's samples, and otherwise accumulated first, as is a block fed out of order.
         let into = match report.compression() {
-            Some(c) if c.shuffle && self.scatters(image) => Destination::Shuffled,
-            Some(_) => Destination::Held,
+            Some(c) if c.shuffle && self.gathers(image) => Destination::Gathered,
+            Some(c) if c.shuffle || accumulate => Destination::Held,
+            Some(_) => Destination::Subblock,
             None if accumulate => Destination::Held,
             None => Destination::Run,
         };
-        if into != Destination::Run && self.held.is_empty() {
+        if into == Destination::Held && self.held.is_empty() {
             let bytes = self.hdus.get(image + dataless).map_or(0, |h| h.samples);
-            let what = match into {
-                Destination::Shuffled => format!("the shuffled block of image {image}"),
-                _ => format!("the accumulated samples of image {image}"),
-            };
+            let what = format!("the accumulated samples of image {image}");
             self.held = zeroed(bytes, &what)?;
+        }
+        if into == Destination::Subblock
+            && let Some(cut) = cut(&self.plan, image)
+        {
+            let n = cut.subblock(0);
+            if self.coding.input.capacity() == 0 {
+                self.coding.input = subblock_input(n, image)?;
+            }
+            if self.coding.output.is_empty() {
+                self.coding.output = encoder_output(cut.compression, n, image)?;
+            }
         }
         let place = Place {
             flip,
@@ -913,7 +951,8 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         result?;
         self.done += samples.len();
         if self.done == self.sample_count() {
-            self.complete(image + dataless)?;
+            let whole = (into == Destination::Gathered).then_some(samples);
+            self.complete(image + dataless, whole)?;
         }
         Ok(())
     }
@@ -984,8 +1023,16 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                     self.write_header()?;
                     header = false;
                 }
+                let cut = cut(&self.plan, image);
                 place
-                    .samples(&mut self.out, &mut self.held, position, written)
+                    .samples(
+                        &mut self.out,
+                        &mut self.held,
+                        &mut self.coding,
+                        cut,
+                        position,
+                        written,
+                    )
                     .map_err(|f| fault(&self.plan, &self.out, self.supply, self.observed, f))?;
             }
             at = to;
@@ -993,14 +1040,14 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         Ok(())
     }
 
-    /// The last sample of the current image has arrived: a held data unit's header, then what
-    /// is held, go to the sink, then the zero fill to the 2880-byte boundary or the next XISF
-    /// block. Under
-    /// `fits_checksum` on a seekable sink the two checksum cards are then patched. The writer
-    /// moves to the next image with this HDU whole in the sink.
-    fn complete(&mut self, h: usize) -> Result<()> {
+    /// The last sample of the current image has arrived, the image whole in `whole` when it
+    /// was supplied so and its shuffled block is gathered from it: a held data unit's header,
+    /// then what is held, go to the sink, then the zero fill to the 2880-byte boundary or the
+    /// next XISF block. Under `fits_checksum` on a seekable sink the two checksum cards are then
+    /// patched. The writer moves to the next image with this HDU whole in the sink.
+    fn complete(&mut self, h: usize, whole: Option<SampleSlice<'_>>) -> Result<()> {
         if self.holds_unit() {
-            self.hold(self.image, h)?;
+            self.hold(self.image, h, whole)?;
             self.image += 1;
             self.done = 0;
             return Ok(());
@@ -1036,61 +1083,89 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         Ok(())
     }
 
-    /// The last sample of image `image` of a held unit, HDU `h`, has arrived. Its block is
-    /// shuffled when asked: in place as it arrived for an image supplied whole, otherwise here,
-    /// into a block of its own, the accumulated one released before the encoder's buffer is
-    /// allocated. The block is then handed to its encoder whole, with an output buffer of the
-    /// codec's bound, and the stored form is held, one segment of its exact length, until
-    /// `finish`; the output buffer goes with the image. A block that did not shrink is held as
-    /// it is, its own allocation.
-    fn hold(&mut self, image: usize, h: usize) -> Result<()> {
-        let mut block = std::mem::take(&mut self.held);
-        let report = &self.plan.report.images()[image];
-        let (Some(compression), Some(header)) = (report.compression(), &self.plan.xisf) else {
+    /// The last sample of image `image` of a held unit, HDU `h`, has arrived, and its block is
+    /// held as stored, one segment per subblock, until `finish`. An unshuffled block fed in
+    /// stored order has already streamed into its subblocks. Any other is whole in memory
+    /// now: the caller's samples `whole` for a shuffled block supplied so, or the accumulated
+    /// image. A shuffled block is gathered from it a subblock at a time into the subblock
+    /// buffer, the accumulated image released once the last is gathered and before an unsplit
+    /// block's output buffer is allocated; an unshuffled one is cut where it lies. The output
+    /// buffer goes with the image.
+    fn hold(&mut self, image: usize, h: usize, whole: Option<SampleSlice<'_>>) -> Result<()> {
+        let mut held = Some(std::mem::take(&mut self.held)).filter(|b| !b.is_empty());
+        let mut coding = std::mem::take(&mut self.coding);
+        let Some(cut) = cut(&self.plan, image) else {
             return Ok(());
         };
+        let report = &self.plan.report.images()[image];
         let width = report.stored_format().bytes() as usize;
-        let input = self.hdus.get(h).map_or(0, |hdu| hdu.samples);
-        if compression.shuffle && !self.scatters(image) {
-            let mut shuffled = zeroed(input, &format!("the shuffled block of image {image}"))?;
-            if shuffle(&block, 0, width, &mut shuffled).is_none() {
-                return Err(self.failed(Observed::Held {
-                    offset: 0,
-                    samples: (block.len() / width.max(1)) as u64,
-                    width: width as u64,
-                    held: input,
-                }));
+        let (flip, order) = (report.unsigned_offset(), self.plan.settings.byte_order);
+        let bytes = self.hdus.get(h).map_or(0, |hdu| hdu.samples);
+        let shuffle = cut.compression.shuffle;
+        // A block that streamed has every byte in its subblocks already.
+        if coding.at == 0 {
+            let n = cut.subblock(0);
+            if shuffle {
+                coding.input = subblock_input(n, image)?;
             }
-            block = shuffled;
-        }
-        let n = subblock(compression.subblocks, input);
-        let what = format!("the encoder output buffer of image {image}");
-        let mut out = zeroed(output_buffer(compression.codec, n), &what)?;
-        let compressed = encode(header, compression, &block, &mut out);
-        let segment = match compressed {
-            Some(length) => {
-                // The input goes before its stored form is copied out of the buffer.
-                drop(block);
-                out.get(..length).map(<[u8]>::to_vec).unwrap_or_default()
+            let mut start = 0;
+            loop {
+                let length = cut.subblock(start);
+                if length == 0 {
+                    break;
+                }
+                let end = start + length;
+                let last = cut.subblock(end) == 0;
+                let missing = Observed::Held {
+                    offset: start,
+                    samples: length,
+                    width: 1,
+                    held: bytes,
+                };
+                let piece = if shuffle {
+                    let (from, len) = (start as usize, length as usize);
+                    coding.input.resize(len, 0);
+                    let gathered = match (whole, held.as_deref()) {
+                        (Some(samples), _) => {
+                            shuffled_samples(samples, flip, order, from, &mut coding.input)
+                        }
+                        (None, Some(block)) => shuffled(block, width, from, &mut coding.input),
+                        (None, None) => None,
+                    };
+                    if gathered.is_none() {
+                        return Err(self.failed(missing));
+                    }
+                    if last {
+                        held = None;
+                        Piece::Last(std::mem::take(&mut coding.input))
+                    } else {
+                        Piece::Borrowed(&coding.input)
+                    }
+                } else if last && start == 0 {
+                    match held.take() {
+                        Some(block) => Piece::Last(block),
+                        None => return Err(self.failed(missing)),
+                    }
+                } else {
+                    let range = start as usize..end as usize;
+                    match held.as_deref().and_then(|block| block.get(range)) {
+                        Some(subblock) => Piece::Borrowed(subblock),
+                        None => return Err(self.failed(missing)),
+                    }
+                };
+                if coding.output.is_empty() {
+                    coding.output = encoder_output(cut.compression, n, image)?;
+                }
+                cut.store(&mut coding.block, piece, length, &mut coding.output)
+                    .map_err(|o| self.failed(o))?;
+                start = end;
             }
-            None => block,
-        };
-        drop(out);
-        let stored = segment.len() as u64;
-        if stored > input {
-            return Err(self.failed(Observed::SubblockGrowth {
-                image,
-                subblock: 0,
-                stored,
-                input,
-            }));
         }
-        self.unit.push(HeldBlock {
-            segments: vec![segment],
-            size: stored,
-            coded: compressed.is_some() || compression.shuffle,
-            shrank: compressed.is_some(),
-        });
+        drop(held);
+        drop(coding.output);
+        let mut block = coding.block;
+        block.coded = block.shrank || shuffle;
+        self.unit.push(block);
         Ok(())
     }
 
@@ -1200,42 +1275,53 @@ struct Place {
     into: Destination,
 }
 
-/// The three ways stored bytes leave a run.
+/// The ways stored bytes leave a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Destination {
     /// Through the run buffer, to the sink.
     Run,
     /// Into the accumulated image, at the run's offset.
     Held,
-    /// Through the run buffer, then scattered into the shuffled block at the run's offset.
-    Shuffled,
+    /// Straight into the subblock being filled, of a block stored in the order its samples
+    /// arrive.
+    Subblock,
+    /// Nowhere yet: the shuffled block is gathered from the whole image once it has arrived.
+    Gathered,
 }
 
 impl Place {
-    /// The stored bytes of `samples`, which start at channel-planar `offset`.
+    /// The stored bytes of `samples`, which start at channel-planar `offset`. `cut` is how the
+    /// image's block is compressed, for a block that streams into its subblocks.
     fn samples<W: Write>(
         self,
         out: &mut Out<W>,
         held: &mut [u8],
+        coding: &mut Coding,
+        cut: Option<Cut<'_>>,
         offset: usize,
         samples: SampleSlice<'_>,
     ) -> std::result::Result<(), Fault> {
-        if self.into == Destination::Held {
-            // Station 3 put the run inside the image, whose bytes `held` is; a run outside them
-            // is the check, never a run left unstored.
-            let range = offset.checked_mul(self.width).and_then(|from| {
-                Some(from..from.checked_add(samples.len().checked_mul(self.width)?)?)
-            });
-            let Some(into) = range.and_then(|range| held.get_mut(range)) else {
-                return Err(Fault::Check(Observed::Held {
-                    offset: offset as u64,
-                    samples: samples.len() as u64,
-                    width: self.width as u64,
-                    held: held.len() as u64,
-                }));
-            };
-            store(samples, self.flip, self.order, into);
-            return Ok(());
+        match self.into {
+            Destination::Gathered => return Ok(()),
+            Destination::Subblock => return self.subblocks(coding, cut, offset, samples),
+            Destination::Held => {
+                // Station 3 put the run inside the image, whose bytes `held` is; a run outside
+                // them is the check, never a run left unstored.
+                let range = offset.checked_mul(self.width).and_then(|from| {
+                    Some(from..from.checked_add(samples.len().checked_mul(self.width)?)?)
+                });
+                let Some(into) = range.and_then(|range| held.get_mut(range)) else {
+                    return Err(Fault::Check(Observed::Held {
+                        offset: offset as u64,
+                        samples: samples.len() as u64,
+                        width: self.width as u64,
+                        held: held.len() as u64,
+                    }));
+                };
+                store(samples, self.flip, self.order, into);
+                return Ok(());
+            }
+            Destination::Run => {}
         }
         // The run buffer holds whole samples, at least one: `RUN_BUFFER` is a multiple of
         // every width.
@@ -1255,30 +1341,219 @@ impl Place {
             let Some(bytes) = piece.len().checked_mul(self.width) else {
                 return Err(unfit);
             };
-            if self.into == Destination::Run {
-                let into = out.buffered(bytes)?;
-                store(piece, self.flip, self.order, into);
-            } else {
-                // A held unit hands the sink nothing before `finish`, so the run buffer is
-                // empty and the piece's stored bytes pass through it.
-                out.buffer.clear();
-                out.buffer.resize(bytes, 0);
-                store(piece, self.flip, self.order, &mut out.buffer);
-                let placed = shuffle(&out.buffer, offset + at, self.width, held);
-                out.buffer.clear();
-                if placed.is_none() {
-                    return Err(Fault::Check(Observed::Held {
-                        offset: (offset + at) as u64,
-                        samples: piece.len() as u64,
-                        width: self.width as u64,
-                        held: held.len() as u64,
-                    }));
-                }
-            }
+            let into = out.buffered(bytes)?;
+            store(piece, self.flip, self.order, into);
             at = to;
         }
         Ok(())
     }
+
+    /// The stored bytes of `samples`, at channel-planar `offset`, converted straight into the
+    /// subblocks of `coding`'s block, each compressed once its last byte arrives. The samples
+    /// that fit the subblock being filled are stored into it in one pass; a sample that a
+    /// boundary cuts is stored on the stack and its bytes go to the subblocks either side.
+    fn subblocks(
+        self,
+        coding: &mut Coding,
+        cut: Option<Cut<'_>>,
+        offset: usize,
+        samples: SampleSlice<'_>,
+    ) -> std::result::Result<(), Fault> {
+        let outside = |at: usize, held: u64| {
+            Fault::Check(Observed::Held {
+                offset: (offset + at) as u64,
+                samples: (samples.len() - at) as u64,
+                width: self.width as u64,
+                held,
+            })
+        };
+        let Some(cut) = cut else {
+            return Err(outside(0, 0));
+        };
+        let mut at = 0;
+        while at < samples.len() {
+            let Some(room) = coding.room(cut) else {
+                return Err(outside(at, coding.at));
+            };
+            let fit = usize::try_from(room / self.width as u64).unwrap_or(usize::MAX);
+            if fit == 0 {
+                let mut one = [0u8; 8];
+                let one = &mut one[..self.width];
+                store(part(samples, at, at + 1), self.flip, self.order, one);
+                coding.feed(cut, one).map_err(Fault::Check)?;
+                at += 1;
+                continue;
+            }
+            let to = samples.len().min(at.saturating_add(fit));
+            let piece = part(samples, at, to);
+            let bytes = piece.len() * self.width;
+            let from = coding.input.len();
+            coding.input.resize(from + bytes, 0);
+            store(piece, self.flip, self.order, &mut coding.input[from..]);
+            coding.at += bytes as u64;
+            coding.complete(cut).map_err(Fault::Check)?;
+            at = to;
+        }
+        Ok(())
+    }
+}
+
+impl Coding {
+    /// The bytes still to arrive in the subblock being filled, or `None` past the block's end.
+    fn room(&self, cut: Cut<'_>) -> Option<u64> {
+        let end = self.start + cut.subblock(self.start);
+        end.checked_sub(self.at).filter(|&room| room > 0)
+    }
+
+    /// `bytes` of the block, through as many subblocks as they reach.
+    fn feed(&mut self, cut: Cut<'_>, mut bytes: &[u8]) -> std::result::Result<(), Observed> {
+        while !bytes.is_empty() {
+            let Some(room) = self.room(cut) else {
+                return Err(Observed::Held {
+                    offset: self.at,
+                    samples: bytes.len() as u64,
+                    width: 1,
+                    held: self.at,
+                });
+            };
+            let take = bytes.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+            self.input.extend_from_slice(&bytes[..take]);
+            self.at += take as u64;
+            bytes = &bytes[take..];
+            self.complete(cut)?;
+        }
+        Ok(())
+    }
+
+    /// Stores the subblock being filled once its last byte has arrived. The block's last
+    /// subblock takes the buffer with it, and the output buffer goes with it.
+    fn complete(&mut self, cut: Cut<'_>) -> std::result::Result<(), Observed> {
+        let length = cut.subblock(self.start);
+        if self.at < self.start + length {
+            return Ok(());
+        }
+        let last = cut.subblock(self.at) == 0;
+        let piece = match last {
+            true => Piece::Last(std::mem::take(&mut self.input)),
+            false => Piece::Borrowed(&self.input),
+        };
+        cut.store(&mut self.block, piece, length, &mut self.output)?;
+        self.input.clear();
+        self.start = self.at;
+        if last {
+            self.output = Vec::new();
+        }
+        Ok(())
+    }
+}
+
+/// How one image's block is cut and compressed: the unit's header, which records the subblock
+/// size the plan resolved, the block's resolved compression, and its image.
+#[derive(Clone, Copy)]
+struct Cut<'a> {
+    header: &'a XisfHeader,
+    compression: Compression,
+    image: usize,
+}
+
+/// How image `image`'s block is cut and compressed, when the plan compresses it.
+fn cut(plan: &WritePlan, image: usize) -> Option<Cut<'_>> {
+    let compression = plan.report.images().get(image)?.compression()?;
+    Some(Cut {
+        header: plan.xisf.as_ref()?,
+        compression,
+        image,
+    })
+}
+
+/// A subblock handed to the encoder: borrowed from a buffer that outlives it, or the block's
+/// last in a buffer of its own, released before its compressed form is copied out.
+enum Piece<'a> {
+    Borrowed(&'a [u8]),
+    Last(Vec<u8>),
+}
+
+impl Piece<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Piece::Borrowed(bytes) => bytes,
+            Piece::Last(bytes) => bytes,
+        }
+    }
+
+    /// The subblock's own bytes, in an allocation of their exact length.
+    fn into_segment(self) -> Vec<u8> {
+        match self {
+            Piece::Last(bytes) if bytes.len() == bytes.capacity() => bytes,
+            other => other.bytes().to_vec(),
+        }
+    }
+}
+
+impl Cut<'_> {
+    /// The length of the subblock that starts `at` bytes into the block, 0 at its end.
+    fn subblock(self, at: u64) -> u64 {
+        split(self.header, self.image, at)
+    }
+
+    /// Subblock `piece`, `planned` bytes as the plan cut it, through its encoder into `output`
+    /// and onto `block`: its compressed form, or its own bytes for the raw fallback, in a
+    /// segment of its exact length, checked by `subblock-growth` before it is held.
+    fn store(
+        self,
+        block: &mut HeldBlock,
+        piece: Piece<'_>,
+        planned: u64,
+        output: &mut [u8],
+    ) -> std::result::Result<(), Observed> {
+        let length = piece.bytes().len() as u64;
+        let compressed = encode(self.header, self.compression, piece.bytes(), output);
+        let segment = match compressed {
+            Some(n) => {
+                drop(piece);
+                output.get(..n).map(<[u8]>::to_vec).unwrap_or_default()
+            }
+            None => piece.into_segment(),
+        };
+        let stored = segment.len() as u64;
+        if stored > planned {
+            return Err(Observed::SubblockGrowth {
+                image: self.image,
+                subblock: block.subblocks.len() as u64,
+                stored,
+                input: planned,
+            });
+        }
+        block.size = block.size.saturating_add(stored);
+        block.shrank |= compressed.is_some();
+        block.subblocks.push((stored, length));
+        block.segments.push(segment);
+        Ok(())
+    }
+}
+
+/// The subblock buffer of image `image`, room for its longest subblock, `n` bytes: one
+/// fallible reservation, cleared and refilled for each subblock.
+fn subblock_input(n: u64, image: usize) -> Result<Vec<u8>> {
+    let (input, _) = reserve(n, &format!("the subblock buffer of image {image}"))?;
+    Ok(input)
+}
+
+/// `B(n)` for a block of `compression` whose longest subblock is `n` bytes: one fallible
+/// allocation, reused for each of image `image`'s subblocks.
+fn encoder_output(compression: Compression, n: u64, image: usize) -> Result<Vec<u8>> {
+    let what = format!("the encoder output buffer of image {image}");
+    let output = zeroed(output_buffer(compression.codec, n), &what)?;
+    Ok(output)
+}
+
+/// Whether the unit is held to `finish`: an XISF unit whose blocks are compressed. The openers
+/// admit one on a sequential sink alone.
+fn holds_unit(plan: &WritePlan) -> bool {
+    plan.report
+        .images()
+        .iter()
+        .any(|r| r.compression().is_some())
 }
 
 impl<W: Write> Out<W> {
@@ -1475,14 +1750,11 @@ fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
 /// Why this version does not write the XISF unit `header` resolves on a sink that can seek or
 /// not, or `None` when it does: the unit holds pixel blocks alone, attached one after another,
 /// and either the header goes out at open, over uncompressed blocks, or the unit is held to
-/// `finish` on a sequential sink, its compressed blocks unsplit.
+/// `finish` on a sequential sink, its compressed blocks split as the plan recorded.
 #[cfg(feature = "xisf")]
 fn unwritten(header: &XisfHeader, settings: &Settings, seekable: bool) -> Option<&'static str> {
     use crate::xisf::encode::Location;
     let blocks = || header.images.iter().map(|image| &image.block);
-    if blocks().any(|b| b.codec.is_some() && b.subblock.is_some()) {
-        return Some("with a block split into subblocks");
-    }
     if seekable && blocks().any(|b| b.codec.is_some()) {
         return Some("with a compressed block on a seekable sink");
     }
@@ -1573,12 +1845,13 @@ fn unit_layout(
 
 /// What each held block decided, as the header states it.
 #[cfg(feature = "xisf")]
-fn decided(blocks: &[HeldBlock]) -> Vec<crate::xisf::encode::Decided> {
+fn decided(blocks: &[HeldBlock]) -> Vec<crate::xisf::encode::Decided<'_>> {
     blocks
         .iter()
         .map(|b| crate::xisf::encode::Decided {
             size: b.size,
             coded: b.coded,
+            subblocks: &b.subblocks,
         })
         .collect()
 }
@@ -1593,6 +1866,21 @@ fn encode(
     out: &mut [u8],
 ) -> Option<usize> {
     crate::xisf::compress::compress(compression.codec, compression.level, input, out)
+}
+
+/// The length of the subblock that starts `at` bytes into image `image`'s block, cut by the
+/// subblock size the plan recorded in `header`: `src/xisf/compress.rs` splits by that value.
+#[cfg(feature = "xisf")]
+fn split(header: &XisfHeader, image: usize, at: u64) -> u64 {
+    header.images.get(image).map_or(0, |image| {
+        crate::xisf::compress::subblock(image.block.bytes, image.block.subblock, at)
+    })
+}
+
+/// A build without the `xisf` feature resolves no XISF header.
+#[cfg(not(feature = "xisf"))]
+fn split(header: &XisfHeader, _image: usize, _at: u64) -> u64 {
+    match *header {}
 }
 
 /// A build without the `xisf` feature resolves no XISF header.
@@ -3033,7 +3321,7 @@ mod xisf_tests {
     use std::io::{self, Write};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::{POISONED, Writer};
+    use super::{POISONED, RUN_BUFFER, Writer};
     use crate::error::Error;
     use crate::header::Format;
     use crate::metadata::{Cfa, Keyword, Property, PropertyType};
@@ -3172,9 +3460,9 @@ mod xisf_tests {
         }
     }
 
-    /// `subblock-growth`, tripped by an accumulated block eight bytes longer than the thirty
-    /// its samples take: LZ4 does not shrink it, the raw fallback stores it whole, and the check
-    /// fails before the block is held. A held unit hands the sink nothing before `finish`, so
+    /// `subblock-growth`, tripped by a subblock buffer that holds eight bytes before the thirty
+    /// the image's samples stream into it: LZ4 does not shrink the 38, the raw fallback stores
+    /// them whole, and the check fails before the subblock is held. A held unit hands the sink nothing before `finish`, so
     /// the recording has seen no call; the error is `Io` with the fixed message, and every
     /// later call is `InvalidRequest`. The same plan, the block its own size, writes.
     #[test]
@@ -3196,7 +3484,7 @@ mod xisf_tests {
         writer
             .at_open()
             .expect("a held unit writes nothing at open");
-        writer.held = vec![0; 38];
+        writer.coding.input = vec![0; 8];
         let error = writer
             .write_image(SampleSlice::U16(&samples))
             .expect_err("the stored block is longer than its input");
@@ -3228,6 +3516,95 @@ mod xisf_tests {
             .write_image(SampleSlice::U16(&samples))
             .expect("writes");
         writer.finish().expect("finishes");
+    }
+
+    /// A held unit has no run buffer `R`: an unshuffled block's runs are converted straight
+    /// into the subblock buffer, which holds one subblock, `n` bytes, and an uncompressed unit
+    /// keeps its run buffer.
+    #[test]
+    fn a_compressed_unit_converts_runs_straight_into_the_subblock() {
+        use crate::write::{Codec, Compression, Subblocks};
+        let samples: Vec<u16> = (0..15).collect();
+        let split = options()
+            .with_compression(Compression::new(Codec::Lz4).with_subblocks(Subblocks::Bytes(7)))
+            .plan(&document());
+        let mut writer = Writer::from_plan(split, Recording::default(), None, 0).expect("opens");
+        assert_eq!(writer.out.buffer.capacity(), 0, "no run buffer");
+        writer
+            .at_open()
+            .expect("a held unit writes nothing at open");
+        writer
+            .write_at(0, SampleSlice::U16(&samples[..5]))
+            .expect("a run");
+        assert_eq!(writer.out.buffer.capacity(), 0, "no run buffer");
+        assert!(writer.held.is_empty(), "nothing accumulated");
+        assert!(
+            (7..8).contains(&writer.coding.input.capacity()),
+            "one subblock"
+        );
+        assert_eq!(
+            writer.coding.input.len(),
+            3,
+            "the run's ten bytes, past one subblock"
+        );
+        writer
+            .write_at(5, SampleSlice::U16(&samples[5..]))
+            .expect("a run");
+        writer.finish().expect("finishes");
+        let plain = Writer::from_plan(plan(), Recording::default(), None, 0).expect("opens");
+        assert_eq!(plain.out.buffer.capacity() as u64, RUN_BUFFER);
+    }
+
+    /// The subblock size has one owner: the writer cuts a block by the size the plan recorded
+    /// for it, never by the setting. A plan under `Bytes(7)` with its record overwritten to 11
+    /// cuts the 30-byte block into 11, 11 and 8, streamed unshuffled and gathered shuffled, in
+    /// either supply, and the header states those pairs.
+    #[test]
+    fn the_writer_cuts_by_the_size_the_plan_recorded() {
+        use crate::write::{Codec, Compression, Subblocks};
+        let samples: Vec<u16> = (0..15).collect();
+        for shuffle in [false, true] {
+            for whole in [true, false] {
+                let mut plan = options()
+                    .with_compression(
+                        Compression::new(Codec::Zlib)
+                            .with_shuffle(shuffle)
+                            .with_subblocks(Subblocks::Bytes(7)),
+                    )
+                    .plan(&document());
+                assert!(!plan.is_refused(), "{}", plan.report());
+                let header = plan.xisf.as_mut().expect("an XISF header");
+                assert_eq!(
+                    header.images[0].block.subblock,
+                    Some(7),
+                    "the plan's record"
+                );
+                header.images[0].block.subblock = Some(11);
+                let mut writer =
+                    Writer::from_plan(plan, Recording::default(), None, 0).expect("opens");
+                writer
+                    .at_open()
+                    .expect("a held unit writes nothing at open");
+                if whole {
+                    writer
+                        .write_image(SampleSlice::U16(&samples))
+                        .expect("writes");
+                } else {
+                    for (k, run) in samples.chunks(4).enumerate() {
+                        writer
+                            .write_at(k * 4, SampleSlice::U16(run))
+                            .expect("a run");
+                    }
+                }
+                let lengths: Vec<u64> = writer.unit[0].subblocks.iter().map(|p| p.1).collect();
+                assert_eq!(lengths, [11, 11, 8], "shuffle {shuffle}, whole {whole}");
+                let (sink, _) = writer.finish().expect("finishes");
+                let text = String::from_utf8_lossy(&sink.bytes);
+                if shuffle {
+                    assert!(text.contains(",11:11,11:8,8\""), "{text}");
+                }
+            }
+        }
     }
 
     /// `xisf-layout-convergence`, tripped by a header the plan counted one byte long: the
@@ -3362,7 +3739,7 @@ mod xisf_tests {
         writer
             .at_open()
             .expect("a held unit writes nothing at open");
-        writer.held = vec![0; 38];
+        writer.coding.input = vec![0; 8];
         let mixed: Vec<u16> = (0..15u16)
             .map(|i| SAMPLE.wrapping_add(i.wrapping_mul(40_503)))
             .collect();

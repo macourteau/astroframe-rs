@@ -217,14 +217,22 @@ release that ships the writer, and the version stays 0.4.1 until then.
   each block written unsplit on a sequential sink. A compressed unit is held: each block is
   stored when its image completes and the header goes out at `finish`, its `compression`
   attribute and `XISF:CompressionCodecs` and `XISF:CompressionLevel` settled from what was
-  stored. A shuffled image supplied whole with no converter is scattered into its shuffled
+  stored. A shuffled image supplied whole with no converter is gathered into its shuffled
   block from the caller's samples; in runs or converted it is accumulated first. A block no
   encoder shrinks is stored as its own bytes, plain when unshuffled and shuffled under its
-  `+sh` spelling when shuffled, with a `Note` on its image from `finish`. Split blocks and
-  compression on a seekable sink are not written by this version: an opener given one returns
-  `Unsupported`. A stored segment longer than its input is the failed internal check
-  `subblock-growth`. No decoded output moves: the reader's files are unchanged, and the suite
-  under `--all-features` and under `read,fits,xisf,checksum` passes as it did.
+  `+sh` spelling when shuffled, with a `Note` on its image from `finish`. Compression on a
+  seekable sink is not written by this version: an opener given one returns `Unsupported`. A
+  stored segment longer than its input is the failed internal check `subblock-growth`. No
+  decoded output moves: the reader's files are unchanged, and the suite under
+  `--all-features` and under `read,fits,xisf,checksum` passes as it did.
+- XISF subblocks, under `write` and `xisf`: `Subblocks::Auto`, `Whole` and `Bytes(n)` split a
+  compressed block as the plan records, each subblock one encoder call and one stream, its
+  `c,u` pairs stated in the `subblocks` attribute when there is more than one. No subblock
+  exceeds 2^30 bytes, and a subblock that does not shrink is stored raw beside its neighbours,
+  never merged with them. An unshuffled block's runs are converted straight into a subblock
+  buffer, with no run buffer; a shuffled block supplied whole is gathered from the caller's
+  samples a subblock at a time. No decoded output moves: the reader is unchanged, and the
+  suite under `--all-features` and under `read,fits,xisf,checksum` passes as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
   edits the plan's copy of the document before any rule runs, and
   `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and

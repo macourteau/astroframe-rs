@@ -12,8 +12,10 @@
 //! The XISF sets are the codecs': every codec with and without shuffling over every sample
 //! format, compressible and random samples, each supply; the zlib level sweep; and the two
 //! criteria a sweep assumes, *Every level decodes to the input, and the level property states
-//! it* and *A swept option changes only what it owns*. A compressed unit is written on a
-//! sequential sink, the one kind this version compresses on. They reread every unit, so they
+//! it* and *A swept option changes only what it owns*; and the subblock set, every
+//! `Subblocks` value on each compressed spelling, with the named split shapes no set reaches,
+//! the criterion *A stated subblock size is honoured exactly*. A compressed unit is written on
+//! a sequential sink, the one kind this version compresses on. They reread every unit, so they
 //! need `read`.
 
 #![cfg(feature = "write")]
@@ -681,8 +683,8 @@ mod xisf {
     use std::time::{Duration, UNIX_EPOCH};
 
     use astroframe::{
-        Codec, Compression, Document, Effect, Finding, Format, ImageSpec, SampleFormat,
-        SampleRange, SinkKind, Subject, WriteOptions, WritePlan,
+        Codec, Compression, Document, Effect, Finding, Format, ImageSpec, Limits, SampleFormat,
+        SampleRange, SinkKind, Subblocks, Subject, WriteOptions, WritePlan,
     };
 
     use super::common::agree::assert_query_and_write_agree_on;
@@ -1028,6 +1030,160 @@ mod xisf {
         bytes
     }
 
+    /// An attached `Image` block as its element states it: `compression`, the `subblocks`
+    /// pairs, and `(position, size)`.
+    struct Stated {
+        compression: Option<String>,
+        subblocks: Option<Vec<(u64, u64)>>,
+        position: u64,
+        size: u64,
+    }
+
+    /// Each `Image` element's block, in order.
+    fn stated(header: &str) -> Vec<Stated> {
+        let options = roxmltree::ParsingOptions {
+            allow_dtd: false,
+            ..roxmltree::ParsingOptions::default()
+        };
+        let tree = roxmltree::Document::parse_with_options(header, options).expect("parses");
+        tree.root_element()
+            .children()
+            .filter(|n| n.has_tag_name("Image"))
+            .map(|image| {
+                let location = image.attribute("location").expect("a location");
+                let mut parts = location.split(':').skip(1);
+                let mut next = || parts.next().expect("a part").parse::<u64>().expect("u64");
+                let (position, size) = (next(), next());
+                let number = |n: &str| n.parse::<u64>().expect("a decimal length");
+                let subblocks = image.attribute("subblocks").map(|list| {
+                    list.split(':')
+                        .map(|pair| {
+                            let (c, u) = pair.split_once(',').expect("c,u");
+                            (number(c), number(u))
+                        })
+                        .collect()
+                });
+                Stated {
+                    compression: image.attribute("compression").map(str::to_owned),
+                    subblocks,
+                    position,
+                    size,
+                }
+            })
+            .collect()
+    }
+
+    /// `piece`, one stored subblock under `codec`, decoded by the codec's own crate to `u`
+    /// bytes: the zlib format through `flate2`, which must reach the stream's end exactly at
+    /// the piece's last byte, and the bare LZ4 block through `lz4_flex`. One stream per
+    /// subblock, whole in its piece.
+    fn decoded(codec: Codec, piece: &[u8], u: u64, what: &str) -> Vec<u8> {
+        match codec {
+            Codec::Zlib => {
+                let mut inflate = flate2::Decompress::new(true);
+                let mut out = vec![0; u as usize + 1];
+                let status = inflate
+                    .decompress(piece, &mut out, flate2::FlushDecompress::Finish)
+                    .expect("a zlib stream");
+                assert_eq!(status, flate2::Status::StreamEnd, "{what}");
+                assert_eq!(inflate.total_in(), piece.len() as u64, "{what}: one stream");
+                out.truncate(inflate.total_out() as usize);
+                out
+            }
+            Codec::Lz4 => lz4_flex::block::decompress(piece, u as usize).expect("a bare block"),
+            other => panic!("{what}: {other:?} is not written in this build"),
+        }
+    }
+
+    /// The block `stored`, of the image whose stored-order bytes are `raw`, against what its
+    /// element states: a block with no `compression` is the plain bytes; otherwise the pairs,
+    /// one for a block that states none, sum to the stored size and to the uncompressed size,
+    /// and each piece is the bytes its pair says, decoded alone where `c < u` and its own
+    /// bytes where `c == u`, against the block in stored order, shuffled where the spelling
+    /// says so by `tests/common`'s own shuffle.
+    fn assert_pieces(codec: Codec, block: &Stated, stored: &[u8], raw: &[u8], what: &str) {
+        let Some(compression) = &block.compression else {
+            assert!(
+                block.subblocks.is_none(),
+                "{what}: subblocks without compression"
+            );
+            assert_eq!(stored, raw, "{what}: a plain block");
+            return;
+        };
+        let want = match compression.split(':').nth(2) {
+            Some(item) => super::common::xisf::shuffle(raw, item.parse().expect("an item")),
+            None => raw.to_vec(),
+        };
+        let one = [(stored.len() as u64, raw.len() as u64)];
+        let pairs = block.subblocks.as_deref().unwrap_or(&one);
+        let c: u64 = pairs.iter().map(|p| p.0).sum();
+        let u: u64 = pairs.iter().map(|p| p.1).sum();
+        assert_eq!(
+            c, block.size,
+            "{what}: the stored lengths sum to the stored size"
+        );
+        assert_eq!(
+            u,
+            raw.len() as u64,
+            "{what}: the lengths sum to the uncompressed size"
+        );
+        let (mut at, mut from) = (0usize, 0usize);
+        for (k, &(c, u)) in pairs.iter().enumerate() {
+            let what = format!("{what}: subblock {k} of {}", pairs.len());
+            let piece = &stored[at..at + c as usize];
+            let want = &want[from..from + u as usize];
+            assert!(c <= u, "{what}: {c} stored bytes of {u}");
+            if c == u {
+                assert_eq!(piece, want, "{what}: an equal pair holds the raw bytes");
+            } else {
+                assert_eq!(decoded(codec, piece, u, &what), want, "{what}");
+            }
+            at += c as usize;
+            from += u as usize;
+        }
+    }
+
+    /// One unit of the subblock set, written on a sequential sink by `supply`: it rereads
+    /// equal, every block is the pieces its element states, and the query and the write agree
+    /// on it when `agree`. The bytes, and each image's stated block.
+    fn subblock_unit(
+        options: &WriteOptions,
+        document: &Document,
+        images: &[Native],
+        supply: Supply,
+        agree: bool,
+        what: &str,
+    ) -> (Vec<u8>, Vec<Stated>) {
+        let codec = options.compression.expect("compressed").codec;
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{what}: {}", plan.report());
+        if agree {
+            assert_query_and_write_agree_on(
+                options,
+                document,
+                images,
+                &[SinkKind::Sequential],
+                what,
+            );
+        }
+        let planned = plan.document().clone();
+        let (bytes, report) = write(plan, supply, images);
+        assert_xisf_header_parses(&bytes, &planned, what);
+        reread(&bytes, images, what);
+        let blocks = stated(header(&bytes));
+        for (i, (block, image)) in blocks.iter().zip(images).enumerate() {
+            let what = format!("{what}: image {i}");
+            assert_eq!(
+                report.images()[i].stored_bytes(),
+                Some(block.size),
+                "{what}"
+            );
+            let stored = &bytes[block.position as usize..(block.position + block.size) as usize];
+            assert_pieces(codec, block, stored, &le(&reread_as(image)), &what);
+        }
+        (bytes, blocks)
+    }
+
     // ------------------------------------------------------------------ the sets
 
     /// The codec set: 5 codings × 9 formats × 2 kinds of samples × 2 supplies, 180 units, each
@@ -1066,6 +1222,159 @@ mod xisf {
         }
         assert_eq!(units, 180);
         assert!(nothing_shrank > 0 && one_byte_shuffled > 0);
+    }
+
+    /// The subblock set: 7 values × 4 compressed spellings × 2 formats × 2 supplies, 112 units,
+    /// each a 12 × 11 image of one channel: `Float32`, 528 bytes, and `UInt16`, 264. The values
+    /// are `Auto`, `Whole`, and `Bytes(n)` for `n` of 7, 256 and the block's length and one
+    /// either side. Criterion *A stated subblock size is honoured exactly*: the `subblocks`
+    /// attribute matches the stored pieces, its count and each pair's lengths those of the
+    /// bytes in the file; a block of one subblock states none; and under `Bytes(7)` the
+    /// `Float32` image has 76 subblocks, the last of three bytes, the boundaries inside its
+    /// samples. Every supply of one plan writes the same bytes, and no subblock that did not
+    /// shrink is merged with its neighbour.
+    #[test]
+    fn the_xisf_subblocks() {
+        let mut units = 0;
+        let mut seventy_six = 0;
+        for (codec, shuffle) in CODINGS.into_iter().flatten() {
+            for (format, length) in [(SampleFormat::F32, 528u32), (SampleFormat::U16, 264)] {
+                let document = Document::from(spec(format, 12, 11, 1));
+                let images = vec![samples(format, 132, Samples::Ramp, 3)];
+                let values = [
+                    Subblocks::Auto,
+                    Subblocks::Whole,
+                    Subblocks::Bytes(7),
+                    Subblocks::Bytes(256),
+                    Subblocks::Bytes(length - 1),
+                    Subblocks::Bytes(length),
+                    Subblocks::Bytes(length + 1),
+                ];
+                for value in values {
+                    let case = format!("{codec:?}, shuffle {shuffle}, {format:?}, {value:?}");
+                    let compression = Compression::new(codec)
+                        .with_shuffle(shuffle)
+                        .with_subblocks(value);
+                    let options = options().with_compression(compression);
+                    // `Auto` cuts an unshuffled block at 4 MiB, past these images.
+                    let n = match value {
+                        Subblocks::Bytes(n) => n.min(length),
+                        _ => length,
+                    };
+                    let count = length.div_ceil(n) as usize;
+                    let mut first: Option<Vec<u8>> = None;
+                    for supply in SUPPLIES {
+                        let what = format!("{case}, {supply:?} supply");
+                        let agree = supply == Supply::Whole;
+                        let (bytes, blocks) =
+                            subblock_unit(&options, &document, &images, supply, agree, &what);
+                        match &first {
+                            None => first = Some(bytes),
+                            Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
+                        }
+                        let block = &blocks[0];
+                        match (&block.subblocks, &block.compression) {
+                            (Some(pairs), Some(_)) => {
+                                assert!(count > 1, "{what}: one subblock states no pairs");
+                                assert_eq!(pairs.len(), count, "{what}: never merged");
+                                let last = u64::from(length) - (count as u64 - 1) * u64::from(n);
+                                for (k, &(_, u)) in pairs.iter().enumerate() {
+                                    let want = if k + 1 == count { last } else { n.into() };
+                                    assert_eq!(u, want, "{what}: subblock {k}");
+                                }
+                                if value == Subblocks::Bytes(7) && format == SampleFormat::F32 {
+                                    assert_eq!((pairs.len(), last), (76, 3), "{what}");
+                                    assert!(7 % format.bytes() != 0, "a boundary in a sample");
+                                    seventy_six += 1;
+                                }
+                            }
+                            (None, Some(_)) => {
+                                assert_eq!(count, 1, "{what}: a split block states its pairs")
+                            }
+                            (_, None) => assert!(!shuffle, "{what}: a shuffled block is coded"),
+                        }
+                        units += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(units, 112);
+        assert!(seventy_six > 0, "the 76-subblock case is in the set");
+    }
+
+    /// Named shapes no set reaches, each written on a sequential sink, reread equal and its
+    /// pieces checked against its element. A block just over 4 MiB, which `Subblocks::Auto`
+    /// splits at 4 MiB when unshuffled and leaves whole when shuffled. A block whose first two
+    /// subblocks are incompressible, stored raw with `c == u` and not merged, and whose third
+    /// compresses. And the most subblocks the default `Limits` admit, `subblock_count` of
+    /// them, one byte each: the split rereads under the default limits, and one byte more of
+    /// image is refused by the plan.
+    #[test]
+    fn the_xisf_subblock_shapes() {
+        let zlib = |shuffle: bool, subblocks: Subblocks| {
+            options().with_compression(
+                Compression::new(Codec::Zlib)
+                    .with_shuffle(shuffle)
+                    .with_subblocks(subblocks),
+            )
+        };
+        // 1025 × 2048 `UInt16`: 4 MiB and 4096 bytes.
+        let over = Document::from(spec(SampleFormat::U16, 1025, 2048, 1));
+        let ramp = vec![samples(SampleFormat::U16, 1025 * 2048, Samples::Ramp, 0)];
+        for (shuffle, want) in [
+            (false, Some(vec![4u64 << 20, 4096])),
+            (true, None::<Vec<u64>>),
+        ] {
+            let what = format!("just over 4 MiB, shuffle {shuffle}, Auto");
+            let auto = zlib(shuffle, Subblocks::Auto);
+            let (_, blocks) = subblock_unit(&auto, &over, &ramp, Supply::Whole, false, &what);
+            let lengths = blocks[0]
+                .subblocks
+                .as_ref()
+                .map(|pairs| pairs.iter().map(|p| p.1).collect::<Vec<u64>>());
+            assert_eq!(lengths, want, "{what}");
+            assert!(blocks[0].compression.is_some(), "{what}");
+        }
+
+        // 24 × 16 `UInt16` in subblocks of 256 bytes: two of random samples, one of a ramp.
+        let mixed = Document::from(spec(SampleFormat::U16, 24, 16, 1));
+        let Native::U16(mut values) = samples(SampleFormat::U16, 256, Samples::Random, 9) else {
+            unreachable!("UInt16 samples")
+        };
+        values.extend((0..128u16).map(|i| i / 4));
+        let images = vec![Native::U16(values)];
+        let stated_size = zlib(false, Subblocks::Bytes(256));
+        let what = "raw, raw, compressed";
+        let (_, blocks) = subblock_unit(&stated_size, &mixed, &images, Supply::Whole, true, what);
+        let pairs = blocks[0].subblocks.as_ref().expect("three pairs");
+        assert_eq!(pairs[..2], [(256, 256), (256, 256)], "{what}: {pairs:?}");
+        assert!(pairs.len() == 3 && pairs[2].0 < 256, "{what}: {pairs:?}");
+
+        let cap = Limits::default().subblock_count;
+        let most = Document::from(spec(SampleFormat::U16, cap / 2, 1, 1));
+        let images = vec![samples(
+            SampleFormat::U16,
+            cap as usize / 2,
+            Samples::Ramp,
+            0,
+        )];
+        for codec in [Codec::Zlib, Codec::Lz4] {
+            let what = format!("{codec:?}, {cap} subblocks");
+            let options = options().with_compression(
+                Compression::new(codec)
+                    .with_shuffle(true)
+                    .with_subblocks(Subblocks::Bytes(1)),
+            );
+            let (_, blocks) = subblock_unit(&options, &most, &images, Supply::Runs, false, &what);
+            let pairs = blocks[0].subblocks.as_ref().expect("the pairs");
+            assert_eq!(pairs.len(), cap as usize, "{what}");
+            assert!(pairs.iter().all(|&p| p == (1, 1)), "{what}");
+            let past = Document::from(spec(SampleFormat::U16, cap / 2 + 1, 1, 1));
+            assert!(
+                options.plan(&past).is_refused(),
+                "{what}: one more is refused"
+            );
+        }
     }
 
     /// The level sweep: zlib at each of its nine levels × 2 shapes, 18 units, a shuffled

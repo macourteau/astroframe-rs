@@ -6,12 +6,17 @@
 //! - Every encoder is called slice to slice, so an unsplit block exists whole beside an output
 //!   buffer of the codec's bound, `B(n)`, allocated once for the block and released when its
 //!   image completes.
-//! - Shuffled and supplied whole with no converter, the block is scattered into its shuffled
+//! - Shuffled and supplied whole with no converter, the block is gathered into its shuffled
 //!   form straight from the caller's samples: no image-sized copy comes first. Supplied in
 //!   runs, or converted, it is accumulated first, and the accumulated image is released before
 //!   the output buffer is allocated.
 //! - Unshuffled, the block's input is released before its compressed form is copied into a
 //!   segment of its exact length.
+//! - Split, the writer holds one subblock buffer of `n` bytes and one output buffer `B(n)`,
+//!   reused for every subblock, beside the stored subblocks: an unshuffled block's runs are
+//!   converted straight into the subblock buffer, with no run buffer, and a shuffled block
+//!   supplied whole is gathered from the caller's samples a subblock at a time, with no
+//!   image-sized buffer.
 //! - The peak is what `residency` states for the sequential sink.
 //!
 //! One test, since the counter is the process's and the harness runs tests on parallel threads.
@@ -76,15 +81,16 @@ fn half() -> Vec<u16> {
 #[test]
 fn the_writer_holds_what_a_compressed_block_needs() {
     let noise = noise();
-    a_whole_shuffled_image_is_scattered_without_a_copy(&noise);
+    a_whole_shuffled_image_is_gathered_without_a_copy(&noise);
     runs_and_conversions_are_accumulated_then_released(&noise);
     an_unsplit_input_goes_before_its_stored_form_is_copied();
+    a_split_block_holds_one_subblock_and_one_output_buffer(&noise);
 }
 
 /// Whole, shuffled, no converter: the writer allocates the shuffled block and one output
 /// buffer, `S + B(S)` and no image-sized copy before them, and holds both at once, the block
 /// whole beside the buffer. The peak is within the sequential residency.
-fn a_whole_shuffled_image_is_scattered_without_a_copy(noise: &[u16]) {
+fn a_whole_shuffled_image_is_gathered_without_a_copy(noise: &[u16]) {
     let options = options(Compression::new(Codec::Lz4).with_shuffle(true));
     let plan = options.plan(&document());
     let stated = plan.residency(SinkKind::Sequential, Supply::Whole).bytes();
@@ -187,4 +193,78 @@ fn an_unsplit_input_goes_before_its_stored_form_is_copied() {
         "{live} bytes held after image 0, above its {stored}-byte segment: the output buffer \
          outlived its image"
     );
+}
+
+/// Under `Bytes(n)` of 64 KiB, unshuffled in runs and shuffled supplied whole: what the write
+/// allocates beyond the stored subblocks is one subblock buffer, one output buffer of its bound
+/// and, per subblock, what one bare encoder call allocates, so neither a run buffer nor an
+/// image-sized buffer, nor an output buffer per subblock, is allocated; at its peak it holds
+/// the subblocks stored so far, the two buffers and one call's state; and the peak is within
+/// the sequential residency.
+fn a_split_block_holds_one_subblock_and_one_output_buffer(noise: &[u16]) {
+    const N: u64 = 64 << 10;
+    // The segment list and the pairs grow by doubling, a few KiB for these 128 subblocks: far
+    // under the 256 KiB run buffer, a second 72 KiB output buffer and the 8 MiB image this
+    // would catch.
+    const LISTS: u64 = 16 << 10;
+    let bound = N + N.div_ceil(10) + 20;
+    let subblocks = S.div_ceil(N);
+    let call = {
+        let input: Vec<u8> = noise[..N as usize / 2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut out = vec![0; bound as usize];
+        alloc::reset();
+        let _ = lz4_flex::block::compress_into(&input, &mut out);
+        alloc::total() as u64
+    };
+    let half = half();
+    for (shuffle, samples, runs) in [(false, &half[..], true), (true, noise, false)] {
+        let what = format!("shuffle {shuffle}, runs {runs}");
+        let options = options(
+            Compression::new(Codec::Lz4)
+                .with_shuffle(shuffle)
+                .with_subblocks(Subblocks::Bytes(N as u32)),
+        );
+        let plan = options.plan(&document());
+        let supply = if runs { Supply::Runs } else { Supply::Whole };
+        let stated = plan.residency(SinkKind::Sequential, supply).bytes();
+        let mut writer = plan.sequential(std::io::sink()).expect("opens");
+        alloc::reset();
+        if runs {
+            for (k, run) in samples.chunks(100_003).enumerate() {
+                writer
+                    .write_at(k * 100_003, SampleSlice::U16(run))
+                    .expect("writes");
+            }
+        } else {
+            writer
+                .write_image(SampleSlice::U16(samples))
+                .expect("writes");
+        }
+        let (total, peak, held) = (
+            alloc::total() as u64,
+            alloc::peak() as u64,
+            alloc::live() as u64,
+        );
+        let (_, report) = writer.finish().expect("finishes");
+        let stored = report.images()[0].stored_bytes().expect("a stored size");
+        let beyond = N + bound + subblocks * call + LISTS;
+        assert!(
+            total <= stored + beyond,
+            "{what}: {total} bytes allocated, above the {stored} stored and {beyond} of one \
+             subblock buffer, one output buffer and {subblocks} encoder calls of {call}"
+        );
+        let at_once = N + bound + call + LISTS;
+        assert!(
+            peak <= held + at_once,
+            "{what}: a peak of {peak} bytes, above the {held} held at the end and {at_once} of \
+             one subblock buffer, one output buffer and one call"
+        );
+        assert!(
+            peak <= stated + SLACK,
+            "{what}: a peak of {peak} bytes, above the {stated} the sequential residency states"
+        );
+    }
 }

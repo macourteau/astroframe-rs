@@ -4,9 +4,9 @@
 //! The byte order and the sign-bit flip are one pass over the samples (§ Streaming and memory).
 //! The flip is the one of FITS 4.0 §4.4.2.5, footnote 9: the most significant bit of each
 //! sample is inverted, with no add or subtract, so it is exact for every value of every width.
-//! The shuffle is written from the prose of XISF §10.6.3, and is the one shuffle path: a block
-//! supplied whole is scattered piece by piece from the run buffer, and an accumulated one in a
-//! single call.
+//! The shuffle is written from the prose of XISF §10.6.3, and is the one shuffle path: each
+//! subblock of the shuffled block is gathered on its own, from the caller's samples when the
+//! image is supplied whole and from the accumulated block otherwise.
 
 use crate::metadata::ByteOrder;
 use crate::samples::SampleSlice;
@@ -69,31 +69,75 @@ pub(super) fn part(run: SampleSlice<'_>, from: usize, to: usize) -> SampleSlice<
     }
 }
 
-/// Scatters `stored`, the stored bytes of whole items of `width` bytes that begin at item
-/// `first` of a block, into `out`, the block's shuffled form, whose length is the block's.
+/// Bytes `from` to `from + out.len()` of the shuffled form of `stored`, a block of whole items
+/// of `width` bytes, into `out`: one subblock of the shuffled block, gathered from the block in
+/// stored order.
 ///
 /// §10.6.3 stores the `width` subsets of equally significant bytes as compact subsequences in
-/// ascending order: byte `k` of item `i` goes to `k · N + i`, `N` the items of the block. A
-/// block is whole samples, so it has no trailing partial item to copy through. The item size is
-/// the sample's width, the only one the writer offers.
+/// ascending order: byte `k` of item `i` goes to `k · N + i`, `N` the items of the block, so
+/// shuffled byte `p` is byte `p / N` of item `p % N`. A block is whole samples, so it has no
+/// trailing partial item to copy through. The item size is the sample's width, the only one
+/// the writer offers.
 ///
-/// `None`, with nothing written, when the items do not lie inside the block: a defect of the
-/// caller, which reports it as the internal check it is.
-pub(super) fn shuffle(stored: &[u8], first: usize, width: usize, out: &mut [u8]) -> Option<()> {
-    if width == 0 || !stored.len().is_multiple_of(width) || !out.len().is_multiple_of(width) {
-        return None;
-    }
-    let items = out.len() / width;
-    let count = stored.len() / width;
-    if first.checked_add(count).is_none_or(|end| end > items) {
-        return None;
-    }
-    for (i, item) in stored.chunks_exact(width).enumerate() {
-        for (k, &byte) in item.iter().enumerate() {
-            out[k * items + first + i] = byte;
-        }
+/// `None`, with nothing written, when the bytes asked for do not lie inside the block: a
+/// defect of the caller, which reports it as the internal check it is.
+pub(super) fn shuffled(stored: &[u8], width: usize, from: usize, out: &mut [u8]) -> Option<()> {
+    let items = planes(stored.len(), width, from, out.len())?;
+    let mut done = 0;
+    while done < out.len() {
+        let (k, i) = ((from + done) / items, (from + done) % items);
+        let run = (items - i).min(out.len() - done);
+        let item = stored.get(i * width..(i + run) * width)?;
+        pick(item, width, k, &mut out[done..done + run]);
+        done += run;
     }
     Some(())
+}
+
+/// [`shuffled`] for a block whose stored bytes are those [`store`] makes of `run`, the whole
+/// image's samples: the caller's buffer is strided, a few thousand samples at a time through a
+/// buffer on the stack, and no stored-order copy of the block is made.
+pub(super) fn shuffled_samples(
+    run: SampleSlice<'_>,
+    flip: bool,
+    order: ByteOrder,
+    from: usize,
+    out: &mut [u8],
+) -> Option<()> {
+    let width = run.format().bytes() as usize;
+    let items = planes(run.len().checked_mul(width)?, width, from, out.len())?;
+    let mut stage = [0u8; STAGE];
+    let per_stage = STAGE / width;
+    let mut done = 0;
+    while done < out.len() {
+        let (k, i) = ((from + done) / items, (from + done) % items);
+        let run_length = (items - i).min(out.len() - done).min(per_stage);
+        let stage = &mut stage[..run_length * width];
+        store(part(run, i, i + run_length), flip, order, stage);
+        pick(stage, width, k, &mut out[done..done + run_length]);
+        done += run_length;
+    }
+    Some(())
+}
+
+/// The bytes of the stack buffer [`shuffled_samples`] stores samples through: a multiple of
+/// every sample width.
+const STAGE: usize = 4096;
+
+/// The item count `N` of a block of `bytes` bytes of `width`-byte items, when bytes `from` to
+/// `from + length` of it exist.
+fn planes(bytes: usize, width: usize, from: usize, length: usize) -> Option<usize> {
+    if width == 0 || !bytes.is_multiple_of(width) || from.checked_add(length)? > bytes {
+        return None;
+    }
+    Some(bytes / width)
+}
+
+/// Byte `k` of each `width`-byte item of `items`, in order, into `out`.
+fn pick(items: &[u8], width: usize, k: usize, out: &mut [u8]) {
+    for (byte, item) in out.iter_mut().zip(items.chunks_exact(width)) {
+        *byte = item[k];
+    }
 }
 
 #[cfg(test)]
@@ -162,7 +206,7 @@ mod tests {
         let input: Vec<u8> = (0..24).collect();
         for width in [2, 4, 8] {
             let mut out = vec![0; input.len()];
-            shuffle(&input, 0, width, &mut out).expect("fits");
+            shuffled(&input, width, 0, &mut out).expect("fits");
             assert_eq!(out, subsets(&input, width), "width {width}");
         }
         assert_eq!(
@@ -172,26 +216,47 @@ mod tests {
         );
     }
 
-    /// Pieces scattered at their item offsets make the block a whole scatter makes.
+    /// Subblocks gathered at any cut, a cut inside a plane and one inside an item among them,
+    /// make the block a whole gather makes, from the stored bytes and from the samples alike;
+    /// the samples are more than the stack buffer holds, so it is refilled.
     #[test]
-    fn the_shuffle_of_pieces_is_the_shuffle_of_the_block() {
-        let input: Vec<u8> = (0..4 * 37).map(|i: u32| (i * 89 % 251) as u8).collect();
-        let mut whole = vec![0; input.len()];
-        shuffle(&input, 0, 4, &mut whole).expect("fits");
-        let mut pieces = vec![0; input.len()];
-        for (j, piece) in input.chunks(4 * 5).enumerate() {
-            shuffle(piece, j * 5, 4, &mut pieces).expect("fits");
+    fn the_shuffle_of_subblocks_is_the_shuffle_of_the_block() {
+        let samples: Vec<u32> = (0..3001u32)
+            .map(|i| i.wrapping_mul(2_654_435_761))
+            .collect();
+        let run = SampleSlice::U32(&samples);
+        for (flip, order) in [(false, ByteOrder::Little), (true, ByteOrder::Big)] {
+            let input = stored(run, flip, order);
+            let whole = subsets(&input, 4);
+            for size in [1, 7, 256, 3001, 4096, input.len() - 1, input.len()] {
+                let mut pieces = vec![0; input.len()];
+                let mut gathered = vec![0; input.len()];
+                for (j, (piece, from_samples)) in pieces
+                    .chunks_mut(size)
+                    .zip(gathered.chunks_mut(size))
+                    .enumerate()
+                {
+                    shuffled(&input, 4, j * size, piece).expect("fits");
+                    shuffled_samples(run, flip, order, j * size, from_samples).expect("fits");
+                }
+                assert_eq!(pieces, whole, "size {size}");
+                assert_eq!(gathered, whole, "size {size}, from the samples");
+            }
         }
-        assert_eq!(pieces, whole);
     }
 
     #[test]
-    fn items_outside_the_block_are_refused_untouched() {
+    fn bytes_outside_the_block_are_refused_untouched() {
         let mut out = vec![7; 8];
-        assert_eq!(shuffle(&[1; 4], 3, 2, &mut out), None);
-        assert_eq!(shuffle(&[1; 3], 0, 2, &mut out), None);
-        assert_eq!(shuffle(&[1; 2], 0, 0, &mut out), None);
-        assert_eq!(shuffle(&[1; 2], usize::MAX, 2, &mut out), None);
+        assert_eq!(shuffled(&[1; 4], 2, 1, &mut out), None);
+        assert_eq!(shuffled(&[1; 9], 2, 0, &mut out[..1]), None);
+        assert_eq!(shuffled(&[1; 2], 0, 0, &mut out[..1]), None);
+        assert_eq!(shuffled(&[1; 2], 2, usize::MAX, &mut out[..1]), None);
+        let run = SampleSlice::U16(&[1, 2]);
+        assert_eq!(
+            shuffled_samples(run, false, ByteOrder::Little, 1, &mut out[..4]),
+            None
+        );
         assert_eq!(out, [7; 8]);
     }
 }

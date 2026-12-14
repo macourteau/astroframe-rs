@@ -462,8 +462,8 @@ fn a_sink_begins_where_its_writer_is_built() {
 
 /// The XISF configurations this version does not write are `Unsupported` from every opener
 /// before the sink is touched, and the same document without the setting writes. A compressed
-/// unit is written on a sequential sink and declined on a seekable one, which streams it
-/// through a header reservation this version does not make.
+/// unit, split into subblocks or not, is written on a sequential sink and declined on a
+/// seekable one, which streams it through a header reservation this version does not make.
 #[test]
 fn a_configuration_this_version_does_not_write_is_unsupported() {
     let mut block = small();
@@ -478,12 +478,6 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
     let mut normal = u16_spec(5, 3, 3);
     normal.pixel_storage = Some(PixelStorage::Normal);
     let cases = [
-        (
-            xisf().with_compression(
-                Compression::new(Codec::Lz4).with_subblocks(astroframe::Subblocks::Bytes(8)),
-            ),
-            small(),
-        ),
         (xisf().with_location(BlockLocation::EmbeddedBase64), small()),
         (xisf().with_block_alignment(4096), small()),
         (xisf().with_byte_order(ByteOrder::Big), small()),
@@ -509,6 +503,7 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
     for compression in [
         Compression::new(Codec::Lz4),
         Compression::new(Codec::Zlib).with_shuffle(true),
+        Compression::new(Codec::Lz4).with_subblocks(astroframe::Subblocks::Bytes(8)),
     ] {
         let options = xisf().with_compression(compression);
         let what = format!("{options:?}");
@@ -921,6 +916,44 @@ fn supply_does_not_change_bytes() {
         }
         let bytes = write(&xisf(), &document, &[SampleSlice::U16(&samples)]);
         assert!(bytes == reference, "{order:?}, whole");
+    }
+}
+
+/// *Supply does not change bytes* on a compressed block split into subblocks: zlib in
+/// subblocks of 10,000 bytes, shuffled and not, in both feed orders. Runs of one sample, one
+/// row, 7919 samples, whose 15,838 bytes straddle a subblock boundary, and the rest give the
+/// file the image written whole gives.
+#[test]
+fn supply_does_not_change_bytes_on_a_split_block() {
+    let (width, height, channels) = (300u32, 200u32, 3u32);
+    let count = (width * height * channels) as usize;
+    let samples = ramp(count);
+    for shuffle in [false, true] {
+        let options = xisf().with_compression(
+            Compression::new(Codec::Zlib)
+                .with_shuffle(shuffle)
+                .with_subblocks(astroframe::Subblocks::Bytes(10_000)),
+        );
+        let reference = write(
+            &options,
+            &Document::from(u16_spec(width, height, channels)),
+            &[SampleSlice::U16(&samples)],
+        );
+        let tag = unit(&reference).header;
+        assert!(tag.contains(" subblocks=\""), "shuffle {shuffle}: split");
+        for order in [FeedOrder::Planar, FeedOrder::RowInterleaved] {
+            let document = Document::from(u16_spec(width, height, channels).with_feed_order(order));
+            for run in [1usize, width as usize, 7919, count] {
+                let plan = options.plan(&document);
+                let mut writer = plan.sequential(Vec::new()).expect("opens");
+                feed(&mut writer, &samples, order, (width, height, channels), run);
+                let bytes = writer.finish().expect("finishes").0;
+                assert!(
+                    bytes == reference,
+                    "shuffle {shuffle}, {order:?}, runs of {run}: the bytes differ"
+                );
+            }
+        }
     }
 }
 

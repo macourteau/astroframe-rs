@@ -7012,6 +7012,50 @@ mod tests {
         assert_eq!(lz4.level, None);
     }
 
+    /// Where `Auto` picks the subblock size and count, it picks values the default `Limits`
+    /// admit: through 32 GiB of block, shuffled or not, every subblock is within 2^30 bytes,
+    /// the count within `subblock_count`, and the `subblocks` text at its widest within
+    /// `attribute_value_bytes`. Past 32 GiB the count is the data's doing.
+    #[test]
+    fn auto_picks_a_split_the_default_limits_admit() {
+        let limits = Limits::default();
+        let edges = [1, 4 << 20, (4 << 20) + 1, 1 << 30, (1 << 30) + 1];
+        let past_16 = [16 << 30, (16 << 30) + 1, (24 << 30) + 7, 32 << 30];
+        for shuffled in [false, true] {
+            for bytes in edges.into_iter().chain(past_16) {
+                let what = format!("{bytes} bytes, shuffled {shuffled}");
+                let n = subblock(resolve_subblocks(Subblocks::Auto, shuffled, bytes), bytes);
+                let count = bytes.div_ceil(n);
+                assert!(n <= u64::from(MAX_SUBBLOCK), "{what}: {n}");
+                assert!(count <= u64::from(limits.subblock_count), "{what}: {count}");
+                // `c,u` pairs at their widest, `c` as wide as `u`, joined by colons.
+                let text = count * (2 * n.to_string().len() as u64 + 2) - 1;
+                assert!(text <= limits.attribute_value_bytes, "{what}: {text}");
+            }
+        }
+    }
+
+    /// No subblock is larger than 2^30 bytes: the plan records a block of 2^30 bytes whole,
+    /// and under `Whole`, shuffled or not, a block two bytes longer cut at 2^30.
+    #[cfg(feature = "xisf")]
+    #[test]
+    fn a_block_past_2_30_bytes_is_cut_at_2_30() {
+        for shuffle in [false, true] {
+            for (width, want) in [(1u32 << 29, None), ((1 << 29) + 1, Some(1u64 << 30))] {
+                let spec = ImageSpec::new(width, 1, 1, SampleFormat::U16).expect("sizes");
+                let compression = Compression::new(Codec::Zlib)
+                    .with_shuffle(shuffle)
+                    .with_subblocks(Subblocks::Whole);
+                let plan = WriteOptions::new(Format::Xisf)
+                    .with_compression(compression)
+                    .plan(&Document::from(spec));
+                let header = plan.xisf.as_ref().expect("an XISF header");
+                let block = &header.images[0].block;
+                assert_eq!(block.subblock, want, "{width} samples, shuffle {shuffle}");
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- residency
 
     #[cfg(any(feature = "fits", feature = "xisf"))]

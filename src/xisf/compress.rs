@@ -2,10 +2,20 @@
 //! slice to slice on one subblock. The one file that names an encoder.
 //!
 //! Nothing here holds a level or a subblock size: both are the plan's, resolved once per image
-//! and passed in. Nothing here allocates an output either: every encoder writes into the
-//! buffer the writer hands it, sized by the codec's bound.
+//! and passed in, and the split follows the size the plan recorded. Nothing here allocates an
+//! output either: every encoder writes into the buffer the writer hands it, sized by the
+//! codec's bound. Each call is one subblock and makes one stream, with no parameter beyond the
+//! level.
 
 use crate::write::Codec;
+
+/// The length of the subblock that starts `at` bytes into a block of `bytes` bytes, cut every
+/// `size` bytes, the size the plan recorded for the block, or whole for `None`: `size`, or
+/// what is left of the block for the last subblock, which is shorter; 0 at the block's end.
+pub(crate) fn subblock(bytes: u64, size: Option<u64>, at: u64) -> u64 {
+    let left = bytes.saturating_sub(at);
+    size.map_or(left, |size| size.min(left))
+}
 
 /// `input`, one subblock, compressed under `codec` at the resolved `level` into `out`, the
 /// output buffer of the codec's bound: the compressed length, or `None` for the raw fallback
@@ -66,6 +76,34 @@ mod tests {
             .read_to_end(&mut out)
             .expect("a zlib stream");
         out
+    }
+
+    /// The recorded size cuts every `size` bytes, the last subblock shorter, a boundary inside
+    /// a sample included: 528 bytes in sevens are 75 of seven and one of three. A block recorded
+    /// whole, or under a size past its length, is one subblock.
+    #[test]
+    fn the_block_is_cut_every_recorded_size() {
+        let lengths = |bytes: u64, size: Option<u64>| {
+            let mut at = 0;
+            let mut out = Vec::new();
+            while at < bytes {
+                let n = subblock(bytes, size, at);
+                out.push(n);
+                at += n;
+            }
+            assert_eq!(subblock(bytes, size, at), 0, "nothing past the end");
+            out
+        };
+        let sevens = lengths(528, Some(7));
+        assert_eq!(sevens.len(), 76);
+        assert!(sevens[..75].iter().all(|&n| n == 7));
+        assert_eq!(sevens[75], 3);
+        assert_eq!(lengths(528, None), [528]);
+        assert_eq!(lengths(528, Some(528)), [528]);
+        assert_eq!(lengths(528, Some(529)), [528]);
+        assert_eq!(lengths(528, Some(527)), [527, 1]);
+        let cut = 1u64 << 30;
+        assert_eq!(lengths(cut + 2, Some(cut)), [cut, 2]);
     }
 
     /// zlib at each level is the zlib format, header included, and inflates to its input; LZ4

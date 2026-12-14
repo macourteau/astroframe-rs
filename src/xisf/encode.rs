@@ -247,13 +247,16 @@ pub(crate) struct Stored {
     pub(crate) checksum: Option<(&'static str, u64)>,
 }
 
-/// What a held pixel block's bytes decided once it was stored: its stored size, and whether it
-/// is stored with its `compression` attribute. An unshuffled block that did not shrink is
-/// stored plain, without one; a shuffled block keeps it whatever its subblocks became.
+/// What a held pixel block's bytes decided once it was stored: its stored size, whether it is
+/// stored with its `compression` attribute, and each subblock's stored and uncompressed
+/// length. An unshuffled block that did not shrink is stored plain, without one; a shuffled
+/// block keeps it whatever its subblocks became.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Decided {
+pub(crate) struct Decided<'a> {
     pub(crate) size: u64,
     pub(crate) coded: bool,
+    /// The `c,u` pair of each subblock, in order; one pair for a block of one subblock.
+    pub(crate) subblocks: &'a [(u64, u64)],
 }
 
 /// The generated properties a unit's stored blocks decide.
@@ -414,7 +417,7 @@ impl Header {
         &self,
         time: SystemTime,
         positions: &[u64],
-        decided: &[Decided],
+        decided: &[Decided<'_>],
         out: &mut Vec<u8>,
     ) {
         let properties = self
@@ -436,7 +439,7 @@ impl Header {
     /// `XISF:CompressionCodecs` and `XISF:CompressionLevel` as the stored blocks `decided`
     /// state them: the distinct spellings of the blocks stored with a `compression` attribute,
     /// in order of first use, and neither property when no block is.
-    pub(crate) fn settle_codecs(&mut self, decided: &[Decided]) {
+    pub(crate) fn settle_codecs(&mut self, decided: &[Decided<'_>]) {
         let mut spellings: Vec<String> = Vec::new();
         for (image, d) in self.images.iter().zip(decided) {
             if let (Some((name, shuffled, _)), true) = (image.block.codec, d.coded) {
@@ -927,9 +930,9 @@ struct Render<'a> {
     /// The first pixel block's index into `positions`.
     first_pixel: usize,
     /// What each pixel block's bytes decided, in order; empty for a header written at open.
-    decided: &'a [Decided],
+    decided: &'a [Decided<'a>],
     /// What the pixel block whose start tag is being written decided.
-    block: Option<Decided>,
+    block: Option<Decided<'a>>,
 }
 
 impl Emit for Render<'_> {
@@ -983,10 +986,11 @@ impl Emit for Render<'_> {
     }
 
     /// `compression`, for a held block stored with one: the codec's spelling, the block's
-    /// uncompressed size and, shuffled, the item size (§10.6). A header written at open holds
-    /// uncompressed blocks only, and a block split into subblocks is not admitted beside it.
+    /// uncompressed size and, shuffled, the item size (§10.6); then, for a block of more than
+    /// one subblock, `subblocks`, each pair as it was stored. A header written at open holds
+    /// uncompressed blocks only.
     fn coding(&mut self, stored: &Stored) {
-        let (Some((name, shuffled, item)), Some(Decided { coded: true, .. })) =
+        let (Some((name, shuffled, item)), Some(decided @ Decided { coded: true, .. })) =
             (stored.codec, self.block)
         else {
             return;
@@ -997,6 +1001,9 @@ impl Emit for Render<'_> {
             None => format!("{name}{suffix}:{}", stored.bytes),
         };
         self.attribute("compression", &text);
+        if decided.subblocks.len() > 1 {
+            self.number("subblocks", format_args!("{}", Pairs(decided.subblocks)));
+        }
     }
 
     fn checksum(&mut self, _stored: &Stored) {}
@@ -1007,6 +1014,21 @@ impl Emit for Render<'_> {
         for keyword in list {
             keyword_element(self, keyword);
         }
+    }
+}
+
+/// A `subblocks` value (§10.6): `c,u` for each subblock, joined by colons, in plain decimal.
+struct Pairs<'a>(&'a [(u64, u64)]);
+
+impl fmt::Display for Pairs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (stored, uncompressed)) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(":")?;
+            }
+            write!(f, "{stored},{uncompressed}")?;
+        }
+        Ok(())
     }
 }
 
