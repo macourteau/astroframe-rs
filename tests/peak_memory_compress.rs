@@ -18,6 +18,10 @@
 //!   supplied whole is gathered from the caller's samples a subblock at a time, with no
 //!   image-sized buffer.
 //! - The peak is what `residency` states for the sequential sink.
+//! - On a seekable sink, which writes the header last into a reservation, no stored block is
+//!   held: each subblock is written from the output buffer as it is stored, and a block asked
+//!   only to be checksummed streams through the run buffer, hashed as it goes. The peak is what
+//!   `residency` states for the seekable sink.
 //! - A digest is computed as each subblock is stored: a block asked to be checksummed and not
 //!   compressed is held once, whole, and hashed where it lies, and a compressed one allocates
 //!   what it does without a digest.
@@ -90,6 +94,127 @@ fn the_writer_holds_what_a_compressed_block_needs() {
     a_split_block_holds_one_subblock_and_one_output_buffer(&noise);
     #[cfg(feature = "checksum")]
     a_digest_is_computed_as_the_block_is_stored(&noise);
+    a_seekable_sink_holds_no_stored_block(&noise);
+}
+
+/// A seekable sink that keeps nothing: it counts the bytes it is handed and where it stands.
+#[derive(Default)]
+struct Discard {
+    position: u64,
+    end: u64,
+}
+
+impl std::io::Write for Discard {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.position += bytes.len() as u64;
+        self.end = self.end.max(self.position);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for Discard {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.position = match to {
+            std::io::SeekFrom::Start(at) => at,
+            std::io::SeekFrom::Current(by) => {
+                self.position.checked_add_signed(by).expect("in range")
+            }
+            std::io::SeekFrom::End(by) => self.end.checked_add_signed(by).expect("in range"),
+        };
+        Ok(self.position)
+    }
+}
+
+/// On a seekable sink the header is written last, into the reservation the opener wrote, so
+/// no stored block waits for it. Under `Bytes(n)` of 64 KiB, unshuffled in runs and shuffled
+/// supplied whole, what the write allocates is the subblock buffer, the output buffer and the
+/// encoder calls, none of the stored subblocks, and once the image is complete it holds nothing
+/// sample-sized. A block asked only to be checksummed streams through the run buffer, hashed as
+/// it goes, and allocates nothing sample-sized at all. Each peak is within the seekable
+/// residency, and each unit is the length the report states.
+fn a_seekable_sink_holds_no_stored_block(noise: &[u16]) {
+    const N: u64 = 64 << 10;
+    let bound = N + N.div_ceil(10) + 20;
+    let split = |shuffle| {
+        options(
+            Compression::new(Codec::Lz4)
+                .with_shuffle(shuffle)
+                .with_subblocks(Subblocks::Bytes(N as u32)),
+        )
+    };
+    // One subblock buffer, one output buffer and, per subblock, one bare encoder call.
+    let buffers = {
+        let input: Vec<u8> = noise[..N as usize / 2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut out = vec![0; bound as usize];
+        alloc::reset();
+        let _ = lz4_flex::block::compress_into(&input, &mut out);
+        N + bound + S.div_ceil(N) * alloc::total() as u64
+    };
+    let mut cases = vec![
+        ("lz4, split, runs", split(false), true, buffers),
+        ("lz4, split, shuffled, whole", split(true), false, buffers),
+    ];
+    #[cfg(feature = "checksum")]
+    for runs in [false, true] {
+        let what = if runs {
+            "digest, runs"
+        } else {
+            "digest, whole"
+        };
+        let digested = WriteOptions::new(Format::Xisf)
+            .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .with_checksum(astroframe::Checksum::Sha256);
+        cases.push((what, digested, runs, 0));
+    }
+    for (what, options, runs, buffers) in cases {
+        let plan = options.plan(&document());
+        assert!(!plan.is_refused(), "{what}: {}", plan.report());
+        let supply = if runs { Supply::Runs } else { Supply::Whole };
+        let stated = plan.residency(SinkKind::Seekable, supply).bytes();
+        let mut writer = plan.seekable(Discard::default()).expect("opens");
+        alloc::reset();
+        if runs {
+            for (k, run) in noise.chunks(100_003).enumerate() {
+                writer
+                    .write_at(k * 100_003, SampleSlice::U16(run))
+                    .expect("writes");
+            }
+        } else {
+            writer.write_image(SampleSlice::U16(noise)).expect("writes");
+        }
+        let (total, peak, live) = (
+            alloc::total() as u64,
+            alloc::peak() as u64,
+            alloc::live() as u64,
+        );
+        let (sink, report) = writer.finish().expect("finishes");
+        assert_eq!(report.bytes_written(), Some(sink.end), "{what}");
+        assert!(
+            report.images()[0].stored_bytes().expect("a stored size") >= S,
+            "{what}: noise does not shrink"
+        );
+        assert!(
+            total <= buffers + SLACK,
+            "{what}: {total} bytes allocated, above the {buffers} of its buffers: a stored \
+             block was held"
+        );
+        assert!(
+            live <= SLACK,
+            "{what}: {live} bytes held once the image is complete: a stored block waits for \
+             the header"
+        );
+        assert!(
+            peak <= stated + SLACK,
+            "{what}: a peak of {peak} bytes, above the {stated} the seekable residency states"
+        );
+    }
 }
 
 /// Whole, shuffled, no converter: the writer allocates the shuffled block and one output

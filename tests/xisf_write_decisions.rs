@@ -3469,3 +3469,201 @@ mod checksummed {
         );
     }
 }
+
+// ------------------------------------------------------------------ the header reservation
+
+/// A header written last, on a seekable sink, into the reservation its opener writes. The
+/// reservation is exact arithmetic over the plan: every value the stored bytes decide is reserved
+/// at its widest, and nothing else, so the slack after the header is exactly what the stored
+/// bytes did not use.
+mod reserved {
+    use super::written::{header, stated};
+    use super::*;
+    use astroframe::SampleSlice;
+    use common::sinks::Recording;
+    use std::io::Cursor;
+
+    /// Bytes no encoder shrinks, from a xorshift stream.
+    fn random(n: usize) -> Vec<u16> {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u16
+            })
+            .collect()
+    }
+
+    /// The unit `document` writes under `options`, `samples` for each image, on a sequential
+    /// and on a seekable sink, each header parsed by `roxmltree`.
+    fn both(options: &WriteOptions, document: &Document, samples: &[Vec<u16>]) -> [Vec<u8>; 2] {
+        let feed = |mut writer: astroframe::Writer<Cursor<Vec<u8>>>| {
+            for image in samples {
+                writer.write_image(SampleSlice::U16(image)).expect("writes");
+            }
+            writer.finish().expect("finishes").0.into_inner()
+        };
+        let sink = || Cursor::new(Vec::new());
+        let units = [
+            feed(options.plan(document).sequential(sink()).expect("opens")),
+            feed(options.plan(document).seekable(sink()).expect("opens")),
+        ];
+        for bytes in &units {
+            common::xml::assert_xisf_header_parses(bytes, document, "a reserved decision");
+        }
+        units
+    }
+
+    /// Each `attachment:position:size` the header states.
+    fn locations(text: &str) -> Vec<(u64, u64)> {
+        text.split("location=\"attachment:")
+            .skip(1)
+            .map(|rest| {
+                let value = &rest[..rest.find('"').expect("a quote")];
+                let (position, size) = value.split_once(':').expect("position:size");
+                (plain(position), plain(size))
+            })
+            .collect()
+    }
+
+    /// A number as §8.3.1 writes it: digits only, no sign, no blank and no leading zero, so no
+    /// padded number stands in for slack.
+    fn plain(text: &str) -> u64 {
+        let n: u64 = text
+            .parse()
+            .unwrap_or_else(|_| panic!("{text:?} is not a number"));
+        assert_eq!(text, n.to_string(), "{text:?} is padded");
+        n
+    }
+
+    /// The slack of a unit: the bytes between the header's end and its first block.
+    fn slack(bytes: &[u8]) -> &[u8] {
+        let text = header(bytes);
+        let first = locations(&text)[0].0 as usize;
+        &bytes[16 + text.len()..first]
+    }
+
+    /// The first sixteen bytes of a seekable writer whose header is written last are zero until
+    /// `finish`, the signature and the header length among them, after the opener and after each
+    /// image. Afterwards the preamble states the header's true length, the bytes from its end to
+    /// the first block are zero-filled unused space, and every position, length and subblock
+    /// size in the header is a plain decimal number, none padded to fill the reservation.
+    #[test]
+    fn a_reserving_writer_leaves_sixteen_zero_bytes_until_finish_and_zero_slack() {
+        let mut document = Document::from(image(SampleFormat::U16, 10, 10, 1));
+        document.push(image(SampleFormat::U16, 30, 20, 1));
+        let samples = [vec![3u16; 100], (0..600).map(|i| (i / 7) as u16).collect()];
+        let options = stated(Strict).with_compression(
+            Compression::new(Codec::Zlib)
+                .with_shuffle(true)
+                .with_subblocks(Subblocks::Bytes(256)),
+        );
+        let (sink, log) = Recording::new();
+        let mut writer = options.plan(&document).seekable(sink).expect("opens");
+        assert_eq!(log.borrow().bytes[..16], [0; 16], "after the opener");
+        for (i, image) in samples.iter().enumerate() {
+            writer.write_image(SampleSlice::U16(image)).expect("writes");
+            assert_eq!(log.borrow().bytes[..16], [0; 16], "after image {i}");
+        }
+        writer.finish().expect("finishes");
+        let bytes = log.borrow().bytes.clone();
+        assert_eq!(&bytes[..8], b"XISF0100");
+        assert_eq!(bytes[12..16], [0; 4]);
+        let text = header(&bytes);
+        assert!(
+            text.ends_with("</xisf>"),
+            "the stated length is the header's"
+        );
+        let unused = slack(&bytes);
+        assert!(!unused.is_empty(), "the shrunk blocks leave slack");
+        assert!(unused.iter().all(|&b| b == 0), "unused space is zero");
+        let mut end = 16 + text.len() as u64;
+        for (position, size) in locations(&text) {
+            assert!(position >= end);
+            end = position + size;
+        }
+        assert_eq!(bytes.len() as u64, end);
+        let mut split = 0;
+        for tag in text.split("<Image ").skip(1) {
+            let tag = &tag[..tag.find('>').expect("a start tag")];
+            let compression = tag.split(" compression=\"").nth(1).expect("compression");
+            let compression = &compression[..compression.find('"').expect("a quote")];
+            for number in compression.split(':').skip(1) {
+                plain(number);
+            }
+            let Some(pairs) = tag.split(" subblocks=\"").nth(1) else {
+                continue;
+            };
+            split += 1;
+            for pair in pairs[..pairs.find('"').expect("a quote")].split(':') {
+                let (c, u) = pair.split_once(',').expect("c,u");
+                assert!(plain(c) <= plain(u));
+            }
+        }
+        assert_eq!(split, 1, "the larger block is split");
+    }
+
+    /// Each unknown value is reserved at its widest, and the reservation holds nothing more. A
+    /// unit whose stored bytes take every value at its widest fills its reservation exactly, and
+    /// one that uses less leaves exactly the difference as slack:
+    ///
+    /// - A digest alone: the `checksum` is exact and the stored size is the uncompressed one, so
+    ///   the header written last is the header a sequential sink writes, and the two units are
+    ///   the same bytes, with no slack.
+    /// - Shuffled, in subblocks no encoder shrinks: each stored size is its input's, so each
+    ///   `subblocks` pair is `u,u` and the block's size the uncompressed one, at their widest;
+    ///   `compression` is written, a shuffled block keeping it. Only `XISF:CompressionCodecs`
+    ///   is narrower than reserved, which holds every spelling the unit can use, `zlib` beside
+    ///   `zlib+sh`: the slack is `,zlib`.
+    /// - Unshuffled, in subblocks no encoder shrinks: nothing shrank, so the block is stored
+    ///   plain and the header states neither `compression` nor `subblocks`, nor the two
+    ///   properties a compressed block decides, each reserved in full: the slack is their text.
+    #[test]
+    fn the_reservation_holds_each_unknown_value_at_its_widest() {
+        let document = Document::from(image(SampleFormat::U16, 10, 10, 1));
+        let samples = [random(100)];
+        if cfg!(feature = "checksum") {
+            let digest = stated(Strict).with_checksum(Checksum::Sha512);
+            let [sequential, seekable] = both(&digest, &document, &samples);
+            assert!(header(&seekable).contains(" checksum=\"sha-512:"));
+            assert_eq!(seekable, sequential, "a digest alone is reserved exactly");
+        }
+        let split = Compression::new(Codec::Zlib).with_subblocks(Subblocks::Bytes(64));
+        let mut shuffled = stated(Strict).with_compression(split.with_shuffle(true));
+        if cfg!(feature = "checksum") {
+            shuffled = shuffled.with_checksum(Checksum::Sha1);
+        }
+        let [_, seekable] = both(&shuffled, &document, &samples);
+        let text = header(&seekable);
+        assert!(
+            text.contains(" compression=\"zlib+sh:200:2\" subblocks=\"64,64:64,64:64,64:8,8\""),
+            "{text}"
+        );
+        assert_eq!(locations(&text)[0].1, 200);
+        assert!(text.contains(
+            "<Property id=\"XISF:CompressionCodecs\" type=\"String\">zlib+sh</Property>"
+        ));
+        assert_eq!(slack(&seekable), b"\0\0\0\0\0", "the slack of `,zlib`");
+
+        let plain = stated(Strict).with_compression(split);
+        let [_, seekable] = both(&plain, &document, &samples);
+        let text = header(&seekable);
+        let absent = [
+            " compression=\"zlib:200\"",
+            " subblocks=\"64,64:64,64:64,64:8,8\"",
+            "<Property id=\"XISF:CompressionCodecs\" type=\"String\">zlib</Property>",
+            "<Property id=\"XISF:CompressionLevel\" type=\"Int32\" value=\"12\"/>",
+        ];
+        for text_absent in absent {
+            assert!(!text.contains(text_absent), "{text}");
+        }
+        assert!(
+            !text.contains("compression") && !text.contains("subblocks"),
+            "{text}"
+        );
+        let reserved: usize = absent.iter().map(|t| t.len()).sum();
+        assert_eq!(slack(&seekable).len(), reserved, "{text}");
+    }
+}

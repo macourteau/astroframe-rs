@@ -54,7 +54,7 @@ impl WriteOptions {
         samples: SampleSlice<'_>,
     ) -> Result<(W, WriteReport)> {
         let plan = self.plan(document);
-        plan.admit(false)?;
+        plan.admit()?;
         one_image("WriteOptions::write", &plan)?;
         let mut writer = plan.sequential(sink)?;
         writer.write_image(samples)?;
@@ -78,7 +78,7 @@ impl WriteOptions {
         samples: SampleSlice<'_>,
     ) -> Result<(File, WriteReport)> {
         let plan = self.plan(document);
-        plan.admit(true)?;
+        plan.admit()?;
         one_image("WriteOptions::write_file", &plan)?;
         let mut writer = plan.create(path)?;
         writer.write_image(samples)?;
@@ -114,7 +114,8 @@ impl WritePlan {
     /// streams. Under [`WriteOptions::compression`] or [`WriteOptions::checksum`] the unit is
     /// held, each block stored whole before the header can state its size and digest: nothing is
     /// written until [`finish`](Writer::finish), which writes the header and then the stored
-    /// blocks, as [`residency`](Self::residency) states for a sequential sink.
+    /// blocks, as [`residency`](Self::residency) states for a sequential sink. A seekable sink
+    /// streams those blocks instead ([`seekable`](Self::seekable)).
     ///
     /// # Errors
     ///
@@ -128,7 +129,7 @@ impl WritePlan {
     /// when an allocation is refused, the bytes written at opening fail, or an internal check
     /// fails; the sink then holds an unspecified prefix.
     pub fn sequential<W: Write>(self, sink: W) -> Result<Writer<W>> {
-        self.admit(false)?;
+        self.admit()?;
         Writer::open(self, sink, None, 0)
     }
 
@@ -136,27 +137,36 @@ impl WritePlan {
     /// the sink stands now, and bytes the sink holds past the end of the written unit are left
     /// as they are.
     ///
-    /// A FITS target without `fits_checksum`, and every XISF target this version writes on a
-    /// seekable sink, is written exactly as [`sequential`](Self::sequential) writes it, and no
-    /// seek happens. Under
+    /// A FITS target without `fits_checksum`, and an XISF target with uncompressed blocks and no
+    /// [`WriteOptions::checksum`], is written exactly as [`sequential`](Self::sequential) writes
+    /// it, and no seek happens. Under
     /// [`WriteOptions::fits_checksum`] each image's header goes out with its `CHECKSUM` and
     /// `DATASUM` cards blank, its samples stream and are summed, and when the last arrives the
     /// writer seeks back to write the two cards and then to the end of the data unit: those two
     /// seeks per image are the only ones a FITS write makes. A write abandoned partway leaves the
     /// unfinished HDU's cards blank, so no partial file carries a wrong sum.
     ///
+    /// Under [`WriteOptions::compression`] or [`WriteOptions::checksum`] an XISF header states
+    /// what the stored bytes decide, so it is written last. The opener writes the header's
+    /// reservation, zero bytes as long as the longest header the plan allows, every stored size
+    /// taken at the uncompressed one; each image's block streams after it, placed where the
+    /// block before it ends, and is not held; and [`finish`](Writer::finish) renders the
+    /// header, seeks back to where the sink stood when the writer was built, writes the
+    /// signature and the header into the reservation, and seeks to the end of the unit. The
+    /// bytes between the header and the first block are zero. The unit's first sixteen bytes
+    /// are zero until then, so a write abandoned partway leaves no XISF signature.
+    ///
     /// # Errors
     ///
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, before the sink is touched: no byte written and no seek made. Then
     /// [`Error::Unsupported`] for an XISF target this version does not write, as
-    /// [`sequential`](Self::sequential) gives it, and for one that compresses or checksums a
-    /// block, which this version writes on a sequential sink alone. Then [`Error::Io`] when
+    /// [`sequential`](Self::sequential) gives it. Then [`Error::Io`] when
     /// `stream_position` fails; [`Error::InvalidRequest`] when the sink stands where the
     /// unit's length does not fit in a `u64` after it; and [`Error::Io`] when an allocation is
     /// refused, the bytes written at opening fail, or an internal check fails.
     pub fn seekable<W: Write + Seek>(self, mut sink: W) -> Result<Writer<W>> {
-        self.admit(true)?;
+        self.admit()?;
         let start = sink.stream_position()?;
         let seek: SeekFn<W> = <W as Seek>::seek;
         Writer::open(self, sink, Some(seek), start)
@@ -172,28 +182,26 @@ impl WritePlan {
     /// For a refused plan, the class of its first [`Effect::Refused`](crate::Effect::Refused)
     /// finding, before anything is opened: a refused plan leaves no file at `path` and does not
     /// truncate one there. Then [`Error::Unsupported`] for an XISF target this version does not
-    /// write on a seekable sink, as [`seekable`](Self::seekable) gives it, also before anything
-    /// is opened. Then [`Error::Io`] when the file cannot be created, and the errors of
+    /// write, as [`seekable`](Self::seekable) gives it, also before anything is opened. Then [`Error::Io`] when the file cannot be created, and the errors of
     /// [`seekable`](Self::seekable).
     pub fn create(self, path: impl AsRef<Path>) -> Result<Writer<File>> {
-        self.admit(true)?;
+        self.admit()?;
         let file = File::create(path)?;
         self.seekable(file)
     }
 
     /// What every opener checks before it touches a sink: the plan is not refused, and its
-    /// target is one this version writes on a sink of that kind.
-    fn admit(&self, seekable: bool) -> Result<()> {
+    /// target is one this version writes.
+    fn admit(&self) -> Result<()> {
         if let Some(error) = self.report.refusal() {
             return Err(error);
         }
         match &self.xisf {
-            Some(header) => match unwritten(header, &self.settings, seekable) {
+            Some(header) => match unwritten(header, &self.settings) {
                 None => Ok(()),
                 Some(what) => Err(Error::Unsupported(format!(
                     "cannot write XISF {what}: this version of astroframe writes XISF blocks \
-                     attached unaligned, in the little-endian byte order and the Planar \
-                     storage, and compresses or checksums them on a sequential sink"
+                     attached unaligned, in the little-endian byte order and the Planar storage"
                 ))),
             },
             None => Ok(()),
@@ -267,7 +275,9 @@ pub struct Writer<W: Write, O: SampleObserver = NoObserver> {
     /// `K`: what the conversion returns for one piece of a run, allocated when the first
     /// converted samples arrive and reused for every later piece.
     scratch: Option<Samples>,
-    /// The stored pixel blocks of a held XISF unit, in image order, until `finish`.
+    /// The stored pixel blocks of an XISF unit whose header is written last, in image order,
+    /// until `finish`: with their segments when the unit is held, and what they decided alone
+    /// when they streamed into the sink.
     unit: Vec<HeldBlock>,
 }
 
@@ -326,6 +336,12 @@ struct Out<W> {
     /// Under `fits_checksum` on a seekable sink, the sum of the data unit being written, which
     /// every byte handed to the sink joins.
     sum: Option<OnesSum>,
+    /// Under an XISF `checksum` on a seekable sink, the digest of the uncompressed block being
+    /// written, which every byte handed to the sink joins until the block is whole.
+    digest: Option<Hasher>,
+    /// The unit is held to `finish`, on a sequential sink: each stored subblock is kept as a
+    /// segment of its block. Otherwise it goes to the sink as it is stored.
+    holds: bool,
 }
 
 /// One HDU as the writer places it. An XISF unit is laid out the same way: its header, with
@@ -399,8 +415,17 @@ impl<W: Write> Writer<W> {
             )));
         }
         // A held unit converts runs straight into the subblock buffer, or accumulates them,
-        // and writes each header and stored subblock whole: it has no run buffer.
-        let buffer = match holds_unit(&plan) {
+        // and writes each header and stored subblock whole: it has no run buffer. Nor has a
+        // unit whose header is written last into its reservation when every block is
+        // compressed; an uncompressed digested block streams through the run buffer.
+        let last = header_last(&plan);
+        let holds = last && seek.is_none();
+        let compressed = plan
+            .report
+            .images()
+            .iter()
+            .all(|r| r.compression().is_some());
+        let buffer = match holds || (last && compressed) {
             true => Vec::new(),
             false => plain_buffer(RUN_BUFFER, "the run buffer")?,
         };
@@ -413,6 +438,8 @@ impl<W: Write> Writer<W> {
                 bound,
                 buffer,
                 sum: None,
+                digest: None,
+                holds,
             },
             plan,
             observer: NoObserver,
@@ -604,12 +631,14 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     /// returns it with the final report, whose [`WriteReport::bytes_written`] is the length of
     /// the unit from where the sink stood when the writer was built. A FITS file, and an XISF
     /// unit whose header went out at open, is whole in the sink when the last image's last
-    /// sample has been accepted, so `finish` writes nothing to it. A held XISF unit, one that
-    /// compresses or checksums its blocks, is written here: the header, every stored size,
-    /// digest and position in it, then the blocks. Its report then states each block's
-    /// [`stored_bytes`](crate::ImageReport::stored_bytes), and a block that did not shrink adds
-    /// a [`Note`](crate::Effect::Note) on its image. It never syncs a file: durability is the
-    /// caller's, through the `File` it returns.
+    /// sample has been accepted, so `finish` writes nothing to it. An XISF unit that compresses
+    /// or checksums its blocks has its header written here, every stored size, digest and
+    /// position in it: on a sequential sink the unit is held, and the header then the blocks go
+    /// out; on a seekable one the blocks are in the sink already, and the header is written
+    /// into the reservation the opener wrote, after a check that it fits there. Its report then
+    /// states each block's [`stored_bytes`](crate::ImageReport::stored_bytes), and a block that
+    /// did not shrink adds a [`Note`](crate::Effect::Note) on its image. It never syncs a file:
+    /// durability is the caller's, through the `File` it returns.
     ///
     /// A caller that may be short of samples asks [`remaining`](Self::remaining) first: the
     /// call consumes the writer whatever its outcome, and a failed one returns neither the sink
@@ -620,9 +649,10 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     ///
     /// [`Error::InvalidRequest`] when the writer failed earlier, and when an image is
     /// incomplete, naming it and the samples still owed, with nothing written.
-    /// [`Error::Io`] when the flush fails; for a held unit also when the sink fails, an
-    /// allocation is refused or an internal check fails, the sink then holding an unspecified
-    /// prefix.
+    /// [`Error::Io`] when the flush fails; for a header written here also when the sink fails,
+    /// an allocation is refused or an internal check fails, the sink then holding an
+    /// unspecified prefix, and, on a seekable sink, when a seek fails or the sink is not where
+    /// it was told to be after the header is written, as a file opened for appending is not.
     pub fn finish(mut self) -> Result<(W, WriteReport)> {
         if self.poisoned {
             return Err(invalid(POISONED));
@@ -637,6 +667,8 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         }
         if self.holds_unit() {
             self.write_unit()?;
+        } else if let (true, Some(seek)) = (self.reserves(), self.out.seek) {
+            self.write_reserved(seek)?;
         }
         self.out.sink.flush()?;
         let mut report = self.plan.report;
@@ -746,13 +778,26 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         result
     }
 
-    /// What every opener writes: an XISF unit's header whole; or a data-less primary, and the
-    /// first image's header unless its data unit is held.
+    /// What every opener writes: an XISF unit's header whole, or the reservation of one written
+    /// last; or a data-less primary, and the first image's header unless its data unit is held.
     fn at_open(&mut self) -> Result<()> {
         if self.holds_unit() {
             // Every header and block waits for `finish`.
             self.headers = self.hdus.len();
             return Ok(());
+        }
+        if self.reserves() {
+            // The header written at `finish` states the time, which is read once, here.
+            if let Some(header) = &mut self.plan.xisf {
+                fix_time(header);
+            }
+            // The preamble, the header at its longest and the bytes to the first block: zero,
+            // so that no signature exists until `finish` writes the header over them.
+            let length = self.hdus.first().map_or(0, |unit| unit.end);
+            let zeros = zeroed(length, "the XISF header reservation")?;
+            self.out.write(&zeros).map_err(|f| self.fault(f))?;
+            self.headers = self.hdus.len();
+            return self.check_end(0);
         }
         if let Some(header) = &self.plan.xisf {
             let length = self.hdus.first().map_or(0, |unit| unit.end);
@@ -772,8 +817,15 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         Ok(())
     }
 
+    /// An XISF unit whose header is written last, held to `finish` on a sequential sink.
     fn holds_unit(&self) -> bool {
-        holds_unit(&self.plan)
+        self.out.holds
+    }
+
+    /// An XISF unit whose header is written last into the reservation the opener writes, on a
+    /// seekable sink, its blocks streamed.
+    fn reserves(&self) -> bool {
+        !self.out.holds && header_last(&self.plan)
     }
 
     /// Whether image `image`'s shuffled block is gathered from the caller's samples, one
@@ -915,6 +967,11 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             None if self.holds_unit() => Destination::Subblock,
             None => Destination::Run,
         };
+        // An uncompressed block whose digest the header states, streamed, is hashed as it goes
+        // to the sink, from its first byte.
+        if self.done == 0 && self.reserves() && report.compression().is_none() {
+            self.out.digest = self.plan.settings.checksum.and_then(Hasher::new);
+        }
         if into == Destination::Held && self.held.is_empty() {
             let bytes = self.hdus.get(image + dataless).map_or(0, |h| h.samples);
             let what = format!("the accumulated samples of image {image}");
@@ -1061,7 +1118,9 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             self.done = 0;
             return Ok(());
         }
-        if self.holds_data_unit(h) {
+        if self.reserves() {
+            self.stream_block(h, whole)?;
+        } else if self.holds_data_unit(h) {
             let held = std::mem::take(&mut self.held);
             let mut data = OnesSum::default();
             // The fill is zeros, which add nothing to a ones' complement sum: the held samples
@@ -1093,7 +1152,9 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
     }
 
     /// The last sample of image `image` of a held unit, HDU `h`, has arrived, and its block is
-    /// held as stored, one segment per subblock, until `finish`. An unshuffled block fed in
+    /// held as stored, one segment per subblock, until `finish`; in a unit whose header goes
+    /// into its reservation each stored subblock goes to the sink instead, and what the block
+    /// decided is kept for the header. An unshuffled block fed in
     /// stored order has already streamed into its subblocks. Any other is whole in memory
     /// now: the caller's samples `whole` for a shuffled block supplied so, or the accumulated
     /// image. A shuffled block is gathered from it a subblock at a time into the subblock
@@ -1165,8 +1226,14 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
                 if coding.output.is_empty() {
                     coding.output = encoder_output(cut.compression, n, image)?;
                 }
-                cut.store(&mut coding.block, piece, length, &mut coding.output)
-                    .map_err(|o| self.failed(o))?;
+                let stored = cut.store(
+                    &mut coding.block,
+                    piece,
+                    length,
+                    &mut coding.output,
+                    &mut self.out,
+                );
+                stored.map_err(|f| fault(&self.plan, &self.out, self.supply, self.observed, f))?;
                 start = end;
             }
         }
@@ -1179,6 +1246,61 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             .map(Hasher::finish);
         block.coded = block.shrank || shuffle;
         self.unit.push(block);
+        Ok(())
+    }
+
+    /// The last sample of the current image, HDU `h`, has arrived in a unit whose header goes
+    /// into its reservation: the rest of its block goes to the sink, a compressed one as
+    /// [`hold`](Self::hold) stores it and an uncompressed one from the run buffer or the
+    /// accumulated image, its digest then complete. The block is placed where it began, at the
+    /// end of the one before rounded to the alignment, and not at its reserved position, which
+    /// only bounds it: the next block begins at this one's rounded end.
+    fn stream_block(&mut self, h: usize, whole: Option<SampleSlice<'_>>) -> Result<()> {
+        let image = self.image;
+        let report = self.plan.report.images().get(image);
+        if report.is_some_and(|r| r.compression().is_some()) {
+            self.hold(image, h, whole)?;
+        } else {
+            let held = std::mem::take(&mut self.held);
+            self.out.flush().map_err(|f| self.fault(f))?;
+            if !held.is_empty() {
+                self.out.write(&held).map_err(|f| self.fault(f))?;
+            }
+            let size = self.hdus.get(h).map_or(0, |hdu| hdu.samples);
+            self.unit.push(HeldBlock {
+                size,
+                subblocks: vec![(size, size)],
+                digest: self.out.digest.take().map(Hasher::finish),
+                ..HeldBlock::default()
+            });
+        }
+        let stored = self.unit.last().map_or(0, |block| block.size);
+        let begin = self.hdus.get(h).map_or(0, |hdu| hdu.begin);
+        let alignment = u64::from(self.plan.settings.block_alignment.max(1));
+        let following = h + 1 < self.hdus.len();
+        let ends = begin.checked_add(stored);
+        let end = match following {
+            true => ends.and_then(|ends| ends.checked_next_multiple_of(alignment)),
+            false => ends,
+        };
+        let (Some(ends), Some(end)) = (ends, end) else {
+            return Err(self.failed(Observed::Position {
+                base: begin,
+                offset: stored,
+            }));
+        };
+        if let Some(hdu) = self.hdus.get_mut(h) {
+            *hdu = Hdu {
+                begin,
+                header: 0,
+                samples: stored,
+                fill: end - ends,
+                end,
+            };
+        }
+        if let Some(next) = self.hdus.get_mut(h + 1) {
+            next.begin = end;
+        }
         Ok(())
     }
 
@@ -1212,6 +1334,24 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
         Ok(())
     }
 
+    /// A unit whose header goes into its reservation, at `finish`: its blocks are in the sink,
+    /// so the header is rendered with every stored size, digest and position, compared with the
+    /// reservation, and only then written over the reservation's first bytes, at the position
+    /// the sink stood at when the writer was built. The rest of the reservation keeps the zeros
+    /// the opener wrote.
+    fn write_reserved(&mut self, seek: SeekFn<W>) -> Result<()> {
+        let Some(mut header) = self.plan.xisf.take() else {
+            return Ok(());
+        };
+        let length = self.hdus.first().map_or(0, |unit| unit.header);
+        let mut bytes = plain_buffer(length, "the XISF header")?;
+        reserved_header(&mut header, &self.hdus, &self.unit, &mut bytes)
+            .map_err(|o| self.failed(o))?;
+        self.out
+            .patch(0, &bytes, seek, "the XISF header")
+            .map_err(|f| self.fault(f))
+    }
+
     /// The final `DATASUM` and `CHECKSUM` of HDU `h`, whose data unit sums to `data`, written
     /// over the blank cards its header went out with.
     fn patch(&mut self, h: usize, data: u32, seek: SeekFn<W>) -> Result<()> {
@@ -1227,7 +1367,7 @@ impl<W: Write, O: SampleObserver> Writer<W, O> {
             }));
         };
         self.out
-            .patch(position, &header[cards], seek)
+            .patch(position, &header[cards], seek, "the checksum cards")
             .map_err(|f| self.fault(f))
     }
 
@@ -1316,7 +1456,7 @@ impl Place {
     ) -> std::result::Result<(), Fault> {
         match self.into {
             Destination::Gathered => return Ok(()),
-            Destination::Subblock => return self.subblocks(coding, cut, offset, samples),
+            Destination::Subblock => return self.subblocks(out, coding, cut, offset, samples),
             Destination::Held => {
                 // Station 3 put the run inside the image, whose bytes `held` is; a run outside
                 // them is the check, never a run left unstored.
@@ -1365,8 +1505,9 @@ impl Place {
     /// subblocks of `coding`'s block, each compressed once its last byte arrives. The samples
     /// that fit the subblock being filled are stored into it in one pass; a sample that a
     /// boundary cuts is stored on the stack and its bytes go to the subblocks either side.
-    fn subblocks(
+    fn subblocks<W: Write>(
         self,
+        out: &mut Out<W>,
         coding: &mut Coding,
         cut: Option<Cut<'_>>,
         offset: usize,
@@ -1393,7 +1534,7 @@ impl Place {
                 let mut one = [0u8; 8];
                 let one = &mut one[..self.width];
                 store(part(samples, at, at + 1), self.flip, self.order, one);
-                coding.feed(cut, one).map_err(Fault::Check)?;
+                coding.feed(cut, one, out)?;
                 at += 1;
                 continue;
             }
@@ -1404,7 +1545,7 @@ impl Place {
             coding.input.resize(from + bytes, 0);
             store(piece, self.flip, self.order, &mut coding.input[from..]);
             coding.at += bytes as u64;
-            coding.complete(cut).map_err(Fault::Check)?;
+            coding.complete(cut, out)?;
             at = to;
         }
         Ok(())
@@ -1419,28 +1560,38 @@ impl Coding {
     }
 
     /// `bytes` of the block, through as many subblocks as they reach.
-    fn feed(&mut self, cut: Cut<'_>, mut bytes: &[u8]) -> std::result::Result<(), Observed> {
+    fn feed<W: Write>(
+        &mut self,
+        cut: Cut<'_>,
+        mut bytes: &[u8],
+        out: &mut Out<W>,
+    ) -> std::result::Result<(), Fault> {
         while !bytes.is_empty() {
             let Some(room) = self.room(cut) else {
-                return Err(Observed::Held {
+                return Err(Fault::Check(Observed::Held {
                     offset: self.at,
                     samples: bytes.len() as u64,
                     width: 1,
                     held: self.at,
-                });
+                }));
             };
             let take = bytes.len().min(usize::try_from(room).unwrap_or(usize::MAX));
             self.input.extend_from_slice(&bytes[..take]);
             self.at += take as u64;
             bytes = &bytes[take..];
-            self.complete(cut)?;
+            self.complete(cut, out)?;
         }
         Ok(())
     }
 
-    /// Stores the subblock being filled once its last byte has arrived. The block's last
-    /// subblock takes the buffer with it, and the output buffer goes with it.
-    fn complete(&mut self, cut: Cut<'_>) -> std::result::Result<(), Observed> {
+    /// Stores the subblock being filled once its last byte has arrived, into `out` unless the
+    /// unit is held. The block's last subblock takes the buffer with it, and the output buffer
+    /// goes with it.
+    fn complete<W: Write>(
+        &mut self,
+        cut: Cut<'_>,
+        out: &mut Out<W>,
+    ) -> std::result::Result<(), Fault> {
         let length = cut.subblock(self.start);
         if self.at < self.start + length {
             return Ok(());
@@ -1450,7 +1601,7 @@ impl Coding {
             true => Piece::Last(std::mem::take(&mut self.input)),
             false => Piece::Borrowed(&self.input),
         };
-        cut.store(&mut self.block, piece, length, &mut self.output)?;
+        cut.store(&mut self.block, piece, length, &mut self.output, out)?;
         self.input.clear();
         self.start = self.at;
         if last {
@@ -1518,46 +1669,60 @@ impl Cut<'_> {
     }
 
     /// Subblock `piece`, `planned` bytes as the plan cut it, through its encoder into `output`
-    /// and onto `block`: its compressed form, or its own bytes for the raw fallback, in a
-    /// segment of its exact length, checked by `subblock-growth` before it is held.
-    fn store(
+    /// and onto `block`: its compressed form, or its own bytes for the raw fallback, checked by
+    /// `subblock-growth` before it is placed. A held unit keeps it in a segment of its exact
+    /// length; any other hands it to `out` in one write.
+    fn store<W: Write>(
         self,
         block: &mut HeldBlock,
         piece: Piece<'_>,
         planned: u64,
         output: &mut [u8],
-    ) -> std::result::Result<(), Observed> {
+        out: &mut Out<W>,
+    ) -> std::result::Result<(), Fault> {
         let length = piece.bytes().len() as u64;
         let compressed = self
             .compression
             .and_then(|compression| encode(self.header, compression, piece.bytes(), output));
-        let segment = match compressed {
-            Some(n) => {
-                drop(piece);
-                output.get(..n).map(<[u8]>::to_vec).unwrap_or_default()
-            }
-            None => piece.into_segment(),
-        };
-        let stored = segment.len() as u64;
+        let stored = compressed.map_or(length, |n| n as u64);
         if stored > planned {
-            return Err(Observed::SubblockGrowth {
+            return Err(Fault::Check(Observed::SubblockGrowth {
                 image: self.image,
                 subblock: block.subblocks.len() as u64,
                 stored,
                 input: planned,
-            });
+            }));
         }
         // The digest covers each subblock as it is stored, so the block is hashed once.
         if block.subblocks.is_empty() {
             block.hasher = self.digest.and_then(Hasher::new);
         }
-        if let Some(hasher) = &mut block.hasher {
-            hasher.update(&segment);
+        let hash = |block: &mut HeldBlock, bytes: &[u8]| {
+            if let Some(hasher) = &mut block.hasher {
+                hasher.update(bytes);
+            }
+        };
+        match compressed {
+            Some(n) => {
+                drop(piece);
+                let bytes = output.get(..n).unwrap_or_default();
+                hash(block, bytes);
+                match out.holds {
+                    true => block.segments.push(bytes.to_vec()),
+                    false => out.write(bytes)?,
+                }
+            }
+            None => {
+                hash(block, piece.bytes());
+                match out.holds {
+                    true => block.segments.push(piece.into_segment()),
+                    false => out.write(piece.bytes())?,
+                }
+            }
         }
         block.size = block.size.saturating_add(stored);
         block.shrank |= compressed.is_some();
         block.subblocks.push((stored, length));
-        block.segments.push(segment);
         Ok(())
     }
 }
@@ -1581,10 +1746,10 @@ fn encoder_output(compression: Option<Compression>, n: u64, image: usize) -> Res
     Ok(output)
 }
 
-/// Whether the unit is held to `finish`: an XISF unit whose blocks are compressed or digested,
-/// since the header states what the stored bytes decided. The openers admit one on a sequential
-/// sink alone.
-fn holds_unit(plan: &WritePlan) -> bool {
+/// Whether the unit's header is written last: an XISF unit whose blocks are compressed or
+/// digested, since the header states what the stored bytes decided. A sequential sink holds
+/// the unit to `finish`; a seekable one streams its blocks after the header's reservation.
+fn header_last(plan: &WritePlan) -> bool {
     plan.settings.checksum.is_some()
         || plan
             .report
@@ -1625,10 +1790,17 @@ impl<W: Write> Out<W> {
         result
     }
 
-    /// Writes `bytes` over what the sink holds at `at`, from `start`, and seeks back to the end
-    /// of what was written. A sink that stands anywhere else after that seek, as a file opened
-    /// for appending does, which writes at its end whatever the seek, is a sink fault.
-    fn patch(&mut self, at: u64, bytes: &[u8], seek: SeekFn<W>) -> std::result::Result<(), Fault> {
+    /// Writes `bytes`, which are `what`, over what the sink holds at `at`, from `start`, and
+    /// seeks back to the end of what was written. A sink that stands anywhere else after that
+    /// seek, as a file opened for appending does, which writes at its end whatever the seek, is
+    /// a sink fault.
+    fn patch(
+        &mut self,
+        at: u64,
+        bytes: &[u8],
+        seek: SeekFn<W>,
+        what: &str,
+    ) -> std::result::Result<(), Fault> {
         let length = bytes.len() as u64;
         let end = at.checked_add(length).filter(|&end| end <= self.written);
         let back = end.and_then(|end| i64::try_from(self.written - end).ok());
@@ -1658,9 +1830,9 @@ impl<W: Write> Out<W> {
         let now = seek(&mut self.sink, SeekFrom::Current(back))?;
         if now != expected {
             return Err(Fault::Io(io::Error::other(format!(
-                "after patching the checksum cards the sink stands at byte {now}, and the unit \
-                 ends at byte {expected}: the sink writes elsewhere than it seeks to, as a file \
-                 opened for appending does, so the cards cannot be patched"
+                "after patching {what} the sink stands at byte {now}, and the unit ends at byte \
+                 {expected}: the sink writes elsewhere than it seeks to, as a file opened for \
+                 appending does, so {what} cannot be patched"
             ))));
         }
         Ok(())
@@ -1683,6 +1855,9 @@ impl<W: Write> Out<W> {
         self.written = end;
         if let Some(sum) = &mut self.sum {
             sum.add(bytes);
+        }
+        if let Some(digest) = &mut self.digest {
+            digest.update(bytes);
         }
         Ok(())
     }
@@ -1784,20 +1959,14 @@ fn layout(plan: &WritePlan) -> Option<Vec<Hdu>> {
     Some(hdus)
 }
 
-/// Why this version does not write the XISF unit `header` resolves on a sink that can seek or
-/// not, or `None` when it does: the unit holds pixel blocks alone, attached one after another,
-/// and either the header goes out at open, over uncompressed blocks, or the unit is held to
-/// `finish` on a sequential sink, its compressed blocks split as the plan recorded.
+/// Why this version does not write the XISF unit `header` resolves, or `None` when it does: the
+/// unit holds pixel blocks alone, attached one after another, and either the header goes out at
+/// open, over uncompressed blocks, or it is written last, over blocks compressed, split as the
+/// plan recorded, or digested.
 #[cfg(feature = "xisf")]
-fn unwritten(header: &XisfHeader, settings: &Settings, seekable: bool) -> Option<&'static str> {
+fn unwritten(header: &XisfHeader, settings: &Settings) -> Option<&'static str> {
     use crate::xisf::encode::Location;
     let blocks = || header.images.iter().map(|image| &image.block);
-    if seekable && blocks().any(|b| b.codec.is_some()) {
-        return Some("with a compressed block on a seekable sink");
-    }
-    if seekable && blocks().any(|b| b.checksum.is_some()) {
-        return Some("with a block checksum on a seekable sink");
-    }
     if blocks().any(|b| !matches!(b.location, Location::Attachment)) {
         return Some("with an embedded block");
     }
@@ -1826,7 +1995,7 @@ fn unwritten(header: &XisfHeader, settings: &Settings, seekable: bool) -> Option
 
 /// A build without the `xisf` feature resolves no XISF header.
 #[cfg(not(feature = "xisf"))]
-fn unwritten(header: &XisfHeader, _settings: &Settings, _seekable: bool) -> Option<&'static str> {
+fn unwritten(header: &XisfHeader, _settings: &Settings) -> Option<&'static str> {
     match *header {}
 }
 
@@ -2023,6 +2192,69 @@ fn xisf_header(
     }
     out.resize(out.len() + unit.fill as usize, 0);
     Ok(())
+}
+
+/// The first bytes of a unit whose header is written last into its reservation, into `out`:
+/// the signature, the header's length, the reserved bytes and the header, with
+/// `XISF:CompressionCodecs` and `XISF:CompressionLevel` settled from what each of `held`'s
+/// blocks decided and every block at the position `hdus` places it. The bytes after it, to the
+/// first block, are the reservation's zeros and are not part of `out`. A header longer than the
+/// reservation `hdus` begins with is the check `xisf-header-reservation`, before any byte is
+/// written.
+#[cfg(feature = "xisf")]
+fn reserved_header(
+    header: &mut XisfHeader,
+    hdus: &[Hdu],
+    held: &[HeldBlock],
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), Observed> {
+    use std::time::SystemTime;
+    let (Some(unit), Some(blocks)) = (hdus.first(), hdus.get(1..)) else {
+        return Err(Observed::UnitSize);
+    };
+    let reservation = unit.header.checked_sub(16).ok_or(Observed::UnitSize)?;
+    let decided = decided(held);
+    header.settle_codecs(&decided);
+    let positions: Vec<u64> = blocks.iter().map(|block| block.begin).collect();
+    let time = header.time.unwrap_or_else(SystemTime::now);
+    // The preamble states the header's length, known once it is rendered after it.
+    out.resize(16, 0);
+    header.render(time, &positions, &decided, out);
+    let rendered = out.len() as u64 - 16;
+    if rendered > reservation {
+        return Err(Observed::Reservation {
+            rendered,
+            reservation,
+        });
+    }
+    let field = u32::try_from(rendered).map_err(|_| Observed::HeaderField { length: rendered })?;
+    let mut preamble = Vec::with_capacity(16);
+    crate::xisf::encode::preamble(field, &mut preamble);
+    out[..16].copy_from_slice(&preamble);
+    Ok(())
+}
+
+/// A build without the `xisf` feature resolves no XISF header.
+#[cfg(not(feature = "xisf"))]
+fn reserved_header(
+    header: &mut XisfHeader,
+    _hdus: &[Hdu],
+    _held: &[HeldBlock],
+    _out: &mut Vec<u8>,
+) -> std::result::Result<(), Observed> {
+    match *header {}
+}
+
+/// `XISF:CreationTime` fixed: the time stated, or the clock read now.
+#[cfg(feature = "xisf")]
+fn fix_time(header: &mut XisfHeader) {
+    header.time.get_or_insert_with(std::time::SystemTime::now);
+}
+
+/// A build without the `xisf` feature resolves no XISF header.
+#[cfg(not(feature = "xisf"))]
+fn fix_time(header: &mut XisfHeader) {
+    match *header {}
 }
 
 /// A build without the `xisf` feature resolves no XISF header.
@@ -2229,6 +2461,8 @@ enum Check {
     XisfLayoutConvergence,
     /// A stored subblock is no longer than its input, before it is placed.
     SubblockGrowth,
+    /// The rendered header fits the header reservation, before the seek to the recorded start.
+    XisfHeaderReservation,
 }
 
 impl fmt::Display for Check {
@@ -2237,6 +2471,7 @@ impl fmt::Display for Check {
             Check::PositionOverflow => "position-overflow",
             Check::XisfLayoutConvergence => "xisf-layout-convergence",
             Check::SubblockGrowth => "subblock-growth",
+            Check::XisfHeaderReservation => "xisf-header-reservation",
         })
     }
 }
@@ -2292,6 +2527,9 @@ enum Observed {
     /// The XISF header renders another length than the layout fixed.
     #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
     HeaderLength { rendered: u64, laid_out: u64 },
+    /// A header written last renders longer than its reservation.
+    #[cfg_attr(not(feature = "xisf"), allow(dead_code))]
+    Reservation { rendered: u64, reservation: u64 },
     /// A stored subblock of an image's block is longer than its input.
     SubblockGrowth {
         image: usize,
@@ -2308,6 +2546,7 @@ impl Observed {
             | Observed::Attachments { .. }
             | Observed::HeaderLength { .. } => Check::XisfLayoutConvergence,
             Observed::SubblockGrowth { .. } => Check::SubblockGrowth,
+            Observed::Reservation { .. } => Check::XisfHeaderReservation,
             _ => Check::PositionOverflow,
         }
     }
@@ -2383,6 +2622,13 @@ impl fmt::Display for Observed {
             Observed::HeaderLength { rendered, laid_out } => write!(
                 f,
                 "the rendered header is {rendered} bytes and the layout fixed {laid_out}"
+            ),
+            Observed::Reservation {
+                rendered,
+                reservation,
+            } => write!(
+                f,
+                "the rendered header is {rendered} bytes and the reservation is {reservation}"
             ),
             Observed::SubblockGrowth {
                 image,
@@ -3006,7 +3252,10 @@ mod tests {
         let calls = writer.out.sink.calls;
         writer.out.start = u64::MAX - 100;
         let written = writer.out.written;
-        match writer.out.patch(written - 160, &[0; 160], seek) {
+        match writer
+            .out
+            .patch(written - 160, &[0; 160], seek, "the checksum cards")
+        {
             Err(Fault::Check(observed @ Observed::Position { .. })) => assert_eq!(
                 observed.to_string(),
                 format!(
@@ -3188,7 +3437,9 @@ mod tests {
         writer.at_open().expect("the header goes out");
         writer.out.start = u64::MAX - 100;
         let written = writer.out.written;
-        let patched = writer.out.patch(written - 160, &[0; 160], seek);
+        let patched = writer
+            .out
+            .patch(written - 160, &[0; 160], seek, "the checksum cards");
         errors.push(patched.map_err(|f| writer.fault(f)));
         // Through `create`, at a path holding the sentinel.
         let path =
@@ -3367,17 +3618,23 @@ mod xisf_tests {
     use crate::spec::{Document, ImageSpec};
     use crate::write::{SampleConverter, WriteOptions, WritePlan};
 
-    /// A sink that records every call made on it.
+    /// A sink that records every call made on it, and seeks within what it holds.
     #[derive(Default)]
     struct Recording {
         bytes: Vec<u8>,
+        position: usize,
         calls: usize,
     }
 
     impl Write for Recording {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.calls += 1;
-            self.bytes.extend_from_slice(buf);
+            let end = self.position + buf.len();
+            if self.bytes.len() < end {
+                self.bytes.resize(end, 0);
+            }
+            self.bytes[self.position..end].copy_from_slice(buf);
+            self.position = end;
             Ok(buf.len())
         }
 
@@ -3385,6 +3642,34 @@ mod xisf_tests {
             self.calls += 1;
             Ok(())
         }
+    }
+
+    impl io::Seek for Recording {
+        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+            self.calls += 1;
+            let position = match to {
+                io::SeekFrom::Start(n) => i64::try_from(n).map_err(io::Error::other)?,
+                io::SeekFrom::Current(n) => self.position as i64 + n,
+                io::SeekFrom::End(n) => self.bytes.len() as i64 + n,
+            };
+            self.position = usize::try_from(position).map_err(io::Error::other)?;
+            Ok(self.position as u64)
+        }
+    }
+
+    /// A writer over `sink`, seekable, of the sentinel's document under `compression`, its
+    /// header written last into the reservation the opener writes. The test keeps the sink,
+    /// which a failed `finish` does not return.
+    fn reserving(
+        compression: crate::write::Compression,
+        sink: &mut Recording,
+    ) -> Writer<&mut Recording> {
+        use std::io::Seek;
+        let plan = options().with_compression(compression).plan(&document());
+        assert!(!plan.is_refused(), "{}", plan.report());
+        assert!(plan.admit().is_ok());
+        let seek = <&mut Recording as Seek>::seek;
+        Writer::from_plan(plan, sink, Some(seek), 0).expect("opens")
     }
 
     /// One text in every field of the document and the options that holds text on an XISF
@@ -3437,7 +3722,7 @@ mod xisf_tests {
     fn plan() -> WritePlan {
         let plan = options().plan(&document());
         assert!(!plan.is_refused(), "{}", plan.report());
-        assert!(plan.admit(false).is_ok());
+        assert!(plan.admit().is_ok());
         plan
     }
 
@@ -3511,7 +3796,7 @@ mod xisf_tests {
                 .with_compression(Compression::new(Codec::Lz4))
                 .plan(&document());
             assert!(!plan.is_refused(), "{}", plan.report());
-            assert!(plan.admit(false).is_ok());
+            assert!(plan.admit().is_ok());
             plan
         };
         let samples: Vec<u16> = (0..15u16)
@@ -3697,7 +3982,7 @@ mod xisf_tests {
         let plan = options().plan(&document);
         assert!(!plan.is_refused(), "{}", plan.report());
         assert!(
-            matches!(plan.admit(false), Err(Error::Unsupported(_))),
+            matches!(plan.admit(), Err(Error::Unsupported(_))),
             "{}",
             plan.report()
         );
@@ -3714,6 +3999,85 @@ mod xisf_tests {
             )
             .replace("2kw 1pr", "2kw 2pr")
         );
+    }
+
+    /// `xisf-header-reservation`, tripped by a reservation shortened to ten bytes, the first
+    /// block where the plan placed it: the block streams after the reservation, and `finish`
+    /// renders the header, finds it longer than the reservation, and stops before the seek to
+    /// the recorded start. The recording sees no seek and no write after the block, the unit's
+    /// first sixteen bytes are still zero, and the error is `Io` with the fixed message; the
+    /// call consumed the writer, so no later call exists to make. The same plan unshortened
+    /// writes its header into the reservation.
+    #[test]
+    fn header_reservation_is_io_before_the_seek() {
+        use crate::write::{Codec, Compression};
+        let zlib = || Compression::new(Codec::Zlib);
+        let samples = [SAMPLE; 15];
+        let mut whole = Recording::default();
+        let mut writer = reserving(zlib(), &mut whole);
+        writer.at_open().expect("the reservation goes out");
+        writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect("writes");
+        writer.finish().expect("the header fits its reservation");
+        let rendered = u32::from_le_bytes(whole.bytes[8..12].try_into().expect("four bytes"));
+        assert_eq!(&whole.bytes[..8], b"XISF0100");
+
+        let mut sink = Recording::default();
+        let mut writer = reserving(zlib(), &mut sink);
+        let (header, reservation) = (writer.hdus[0].header, writer.hdus[0].end as usize);
+        writer.hdus[0].header = 16 + 10;
+        writer.hdus[0].fill += header - (16 + 10);
+        writer.at_open().expect("the reservation goes out");
+        writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect("the block streams");
+        let calls = writer.out.sink.calls;
+        let Err(error) = writer.finish().map(drop) else {
+            panic!("the header passes its reservation, and finish wrote it");
+        };
+        assert_eq!(
+            message(&error),
+            expected_under(
+                "xisf-header-reservation",
+                &format!("the rendered header is {rendered} bytes and the reservation is 10"),
+                "seekable",
+                "whole",
+                "Zlib(level=default,shuffle=false,subblocks=Auto)",
+            )
+        );
+        assert_eq!(sink.calls, calls, "no seek and no write after the check");
+        // The reservation is zero throughout, signature included, and the block after it is
+        // the block the unshortened write placed there.
+        assert!(
+            sink.bytes[..reservation].iter().all(|&b| b == 0),
+            "no signature"
+        );
+        assert_eq!(sink.bytes.len(), whole.bytes.len());
+        assert_eq!(sink.bytes[reservation..], whole.bytes[reservation..]);
+    }
+
+    /// The zero-filled header reservation is reserved fallibly, its size narrowed to `usize`
+    /// first: a reservation no machine can hold is `Io` with `OutOfMemory`, naming it, before
+    /// any byte reaches the sink.
+    #[test]
+    fn a_reservation_too_large_to_hold_is_out_of_memory() {
+        use crate::write::{Codec, Compression};
+        let mut sink = Recording::default();
+        let mut writer = reserving(Compression::new(Codec::Lz4), &mut sink);
+        writer.hdus[0].end = u64::MAX;
+        let error = writer.at_open().expect_err("refused");
+        match &error {
+            Error::Io(e) => assert_eq!(e.kind(), io::ErrorKind::OutOfMemory),
+            other => panic!("expected Io, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            "i/o error: 18446744073709551615 bytes for the XISF header reservation could not be \
+             allocated"
+        );
+        drop(writer);
+        assert_eq!(sink.calls, 0, "nothing reaches the sink");
     }
 
     /// `position-overflow` on an XISF unit, tripped by a bound lowered under the writer: the
@@ -3782,12 +4146,24 @@ mod xisf_tests {
             .map(|i| SAMPLE.wrapping_add(i.wrapping_mul(40_503)))
             .collect();
         errors.push(writer.write_image(SampleSlice::U16(&mixed)));
-        assert_eq!(errors.len(), 5);
+        let mut sink = Recording::default();
+        let mut writer = reserving(
+            crate::write::Compression::new(crate::write::Codec::Lz4),
+            &mut sink,
+        );
+        writer.hdus[0].header = 16;
+        writer.at_open().expect("the reservation goes out");
+        writer
+            .write_image(SampleSlice::U16(&mixed))
+            .expect("the block streams");
+        errors.push(writer.finish().map(drop));
+        assert_eq!(errors.len(), 6);
         for (i, error) in errors.into_iter().enumerate() {
             let text = message(&error.expect_err("trips"));
             let check = match i {
                 0 => "xisf-layout-convergence",
                 4 => "subblock-growth",
+                5 => "xisf-header-reservation",
                 _ => "position-overflow",
             };
             assert!(

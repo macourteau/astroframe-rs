@@ -6,7 +6,7 @@
 //!
 //! | Row of criterion 27 | Asserted |
 //! | --- | --- |
-//! | Pure, and the verdict is the outcome | Two plans have equal reports and residencies; a plan not refused builds a writer on both sink kinds, which take the samples and finish, and write the same bytes |
+//! | Pure, and the verdict is the outcome | Two plans have equal reports and residencies; a plan not refused builds a writer on both sink kinds, which take the samples and finish, and write the same bytes, or, for an XISF header written last into a seekable sink's reservation, the same stored blocks |
 //! | Lossless means round trip | `samples_lossless()` holds exactly when the plan is not refused and no `Converted` finding is on `Subject::Samples`, and then no Samples or Scaling difference exists; `metadata_lossless()` holds exactly when none is `NotWritten` or `Altered`, and then no value is lost |
 //! | Complete | Every difference is named where the diff addresses it (image, subject, position): a value lost by `NotWritten` or `Altered`; a value restated by a `Note`, a copy of a card the writer owns among them, whose fact the diff holds against the reread image |
 //! | Truthful | An item under `NotWritten` or `Altered` is lost on reread; one under `Note` is not; one under `NonConforming` rereads as stated; no `NotWritten` or `Altered` finding is on `Subject::Samples` |
@@ -43,9 +43,9 @@ pub fn assert_query_and_write_agree(
     )
 }
 
-/// [`assert_query_and_write_agree`] on the sink kinds `sinks` alone, for a configuration this
-/// version writes on one kind and declines on the other: a compressed XISF unit, written on a
-/// sequential sink.
+/// [`assert_query_and_write_agree`] on the sink kinds `sinks` alone, for a set that writes each
+/// unit on one kind. Every unit written is reread and graded, and two units of one plan must be
+/// one unit ([`assert_same_unit`]).
 #[track_caller]
 pub fn assert_query_and_write_agree_on(
     options: &WriteOptions,
@@ -82,7 +82,6 @@ pub fn assert_query_and_write_agree_on(
         );
         return Vec::new();
     }
-    let findings = plan.report().findings();
     assert_predicates(&plan, what);
     assert_converted(&plan, document, what);
 
@@ -95,20 +94,28 @@ pub fn assert_query_and_write_agree_on(
             write(options.plan(document), seekable, samples, what)
         })
         .collect();
-    let (bytes, after) = written.remove(0);
-    for (other, _) in &written {
-        assert!(
-            *other == bytes,
-            "{what}: the sink kinds write different bytes"
-        );
+    let (first, _) = &written[0];
+    for (i, (bytes, after)) in written.iter().enumerate() {
+        assert_same_unit(options, first, bytes, what);
+        assert_same_list_afterwards(&report, after, bytes.len(), what);
+        // A unit of the same bytes as the first rereads as the first did.
+        if i == 0 || bytes != first {
+            assert_reread_agrees(&plan, bytes, samples, what);
+        }
     }
-    assert_same_list_afterwards(&report, &after, bytes.len(), what);
+    written.swap_remove(0).0
+}
 
-    let diff = match options.format {
-        Format::Fits => diff_fits(plan.document(), plan.report().images(), &bytes, samples),
+/// Criteria 27 and 28 on one written unit: every difference its reread shows is named by a
+/// finding, as the predicates allow, and every finding is truthful.
+#[track_caller]
+fn assert_reread_agrees(plan: &WritePlan, bytes: &[u8], samples: &[Native], what: &str) {
+    let findings = plan.report().findings();
+    let diff = match plan.report().target() {
+        Format::Fits => diff_fits(plan.document(), plan.report().images(), bytes, samples),
         _ => {
-            xml(&bytes, plan.document(), what);
-            diff_xisf(plan.document(), plan.report().images(), &bytes, samples)
+            xml(bytes, plan.document(), what);
+            diff_xisf(plan.document(), plan.report().images(), bytes, samples)
         }
     };
     for difference in &diff {
@@ -136,7 +143,51 @@ pub fn assert_query_and_write_agree_on(
     for finding in findings {
         assert_truthful(finding, &diff, what);
     }
-    bytes
+}
+
+/// Two units one plan wrote, on two sink kinds, are one unit: the same bytes, or, when an XISF
+/// header states what the stored bytes decide and a seekable sink wrote it last into its
+/// reservation, the same stored blocks, in the same order (criterion *Supply does not change
+/// bytes*): only the header's positions and the slack after it may differ.
+#[track_caller]
+fn assert_same_unit(options: &WriteOptions, first: &[u8], other: &[u8], what: &str) {
+    let header_last = options.format == Format::Xisf
+        && (options.compression.is_some() || options.checksum.is_some());
+    if !header_last {
+        assert!(
+            first == other,
+            "{what}: the sink kinds write different bytes"
+        );
+        return;
+    }
+    let (ours, theirs) = (attachments(first), attachments(other));
+    assert_eq!(
+        ours.len(),
+        theirs.len(),
+        "{what}: the sink kinds store different blocks"
+    );
+    for (a, b) in ours.into_iter().zip(theirs) {
+        assert!(
+            first[a] == other[b],
+            "{what}: the sink kinds store different blocks"
+        );
+    }
+}
+
+/// The byte range of each `attachment:position:size` an XISF unit's header states, in order.
+fn attachments(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let length = u32::from_le_bytes(bytes[8..12].try_into().expect("a length")) as usize;
+    let header = std::str::from_utf8(&bytes[16..16 + length]).expect("UTF-8");
+    header
+        .split("location=\"attachment:")
+        .skip(1)
+        .map(|rest| {
+            let value = &rest[..rest.find('"').expect("a closing quote")];
+            let (position, size) = value.split_once(':').expect("position:size");
+            let position: usize = position.parse().expect("a position");
+            position..position + size.parse::<usize>().expect("a size")
+        })
+        .collect()
 }
 
 #[cfg(feature = "xisf")]

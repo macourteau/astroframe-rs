@@ -21,7 +21,7 @@ use astroframe::{
     SampleSlice, WriteOptions, Writer,
 };
 use common::kind;
-use common::sinks::{Call, Failing, Recording, Stalled};
+use common::sinks::{Appending, Call, Failing, FailingCursor, Recording, Stalled};
 
 const POISONED: &str = "invalid request: this writer failed earlier and cannot continue";
 
@@ -59,6 +59,46 @@ fn write(options: &WriteOptions, document: &Document, images: &[SampleSlice<'_>]
     let bytes = writer.finish().expect("finishes").0;
     common::xml::assert_xisf_header_parses(&bytes, &planned, "a unit of this suite");
     bytes
+}
+
+/// The unit `document` writes on a seekable sink, its header graded by `roxmltree`.
+fn write_seekable(
+    options: &WriteOptions,
+    document: &Document,
+    images: &[SampleSlice<'_>],
+) -> Vec<u8> {
+    let plan = options.plan(document);
+    assert!(!plan.is_refused(), "{}", plan.report());
+    let planned = plan.document().clone();
+    let mut writer = plan.seekable(Cursor::new(Vec::new())).expect("opens");
+    for samples in images {
+        writer.write_image(*samples).expect("writes");
+    }
+    let bytes = writer.finish().expect("finishes").0.into_inner();
+    common::xml::assert_xisf_header_parses(&bytes, &planned, "a seekable unit of this suite");
+    bytes
+}
+
+/// The options whose header states what the stored bytes decide, and so is written last: a
+/// codec unsplit, shuffled, split into subblocks a run crosses, and a digest alone and beside a
+/// codec, where the build computes one.
+fn written_last() -> Vec<WriteOptions> {
+    let mut cases = vec![
+        xisf().with_compression(Compression::new(Codec::Zlib)),
+        xisf().with_compression(Compression::new(Codec::Lz4).with_shuffle(true)),
+        xisf().with_compression(
+            Compression::new(Codec::Zlib).with_subblocks(astroframe::Subblocks::Bytes(500)),
+        ),
+    ];
+    if cfg!(feature = "checksum") {
+        cases.push(xisf().with_checksum(Checksum::Sha256));
+        cases.push(
+            xisf()
+                .with_checksum(Checksum::Sha3_512)
+                .with_compression(Compression::new(Codec::Lz4)),
+        );
+    }
+    cases
 }
 
 // ------------------------------------------------------------------ a scanner of the unit
@@ -346,6 +386,77 @@ fn the_header_length_fixed_point_converges_at_every_digit_boundary() {
     }
 }
 
+/// The same criterion for a header written last into its reservation on a seekable sink, under
+/// zlib, two images whose blocks shrink: the comment grows byte by byte across each power of ten
+/// of the header's length from 10^3 to 10^6. At every length the first block begins where the
+/// reservation ends, at the least fixed point of the layout over the header at its widest,
+/// computed here from the sequential unit's header with each stored size replaced by the
+/// uncompressed one, which the reservation takes; the header written into it is no longer than
+/// it, and a longer one would be the failed `xisf-header-reservation` check; the positions the
+/// header states are where the blocks are, the second where the first ends; every gap byte is
+/// zero; and the blocks are the sequential unit's.
+#[test]
+fn the_header_length_fixed_point_converges_into_its_reservation() {
+    let options = xisf().with_compression(Compression::new(Codec::Zlib));
+    let mut document = small();
+    document.push(u16_spec(10, 10, 1));
+    let (first, second) = (vec![7u16; 15], vec![5u16; 100]);
+    let uncompressed = [30u64, 200];
+    let images = [SampleSlice::U16(&first), SampleSlice::U16(&second)];
+    let digits = |n: u64| n.to_string().len() as u64;
+    let with_comment = |comment: &str| {
+        let mut probe = document.clone();
+        probe.images_mut()[0]
+            .keywords_mut()
+            .push(Keyword::literal("K", "1").with_comment(comment));
+        probe
+    };
+    let base = unit(&write(&options, &with_comment(""), &images))
+        .header
+        .len();
+    for power in [1_000usize, 10_000, 100_000, 1_000_000] {
+        let (mut below, mut above) = (false, false);
+        for header in power - 40..power + 24 {
+            let probe = with_comment(&"c".repeat(header - base));
+            let what = format!("a header of about {header} bytes");
+            let sequential = write(&options, &probe, &images);
+            let exact = unit(&sequential);
+            // `F` at its widest: the exact header less its positions' digits, each stored size
+            // at the digits of the uncompressed one.
+            let mut f = exact.header.len() as u64;
+            for (&(position, size), &u) in exact.blocks.iter().zip(&uncompressed) {
+                assert!(size < u, "{what}: the block shrank");
+                f = f - digits(position) - digits(size) + digits(u);
+            }
+            let mut reserved = f + 2;
+            let first_block = loop {
+                let p1 = 16 + reserved;
+                let next = f + digits(p1) + digits(p1 + uncompressed[0]);
+                if next == reserved {
+                    break p1;
+                }
+                reserved = next;
+            };
+            let bytes = write_seekable(&options, &probe, &images);
+            let unit = unit(&bytes);
+            unit.assert_laid_out(&what);
+            assert_eq!(unit.blocks[0].0, first_block, "{what}: the reservation");
+            assert!(16 + unit.header.len() as u64 <= first_block, "{what}");
+            assert_eq!(
+                unit.blocks[1].0,
+                unit.blocks[0].0 + unit.blocks[0].1,
+                "{what}: the second block where the first ends"
+            );
+            for i in 0..2 {
+                assert_eq!(unit.block(i), exact.block(i), "{what}: block {i}");
+            }
+            below |= first_block < power as u64;
+            above |= first_block >= power as u64;
+        }
+        assert!(below && above, "the first block crosses {power}");
+    }
+}
+
 // ------------------------------------------------------------------ the two sink kinds
 
 /// The header is whole in the sink when the opener returns, every block's position resolved,
@@ -415,7 +526,146 @@ fn the_header_is_final_at_open_and_finish_writes_nothing() {
     assert_eq!(files[0], files[1]);
 }
 
-/// A unit begins where the sink stands when its writer is built, and every position it states
+/// A compressed or checksummed unit on a seekable sink writes its header last, into the
+/// reservation the opener wrote, and holds no block. The opener writes the reservation alone,
+/// zero bytes; each block streams as its samples arrive, the unit's first sixteen bytes still
+/// zero; and `finish` seeks to where the sink stood when the writer was built, never to the
+/// sink's own start, writes the signature and the header there in one write, seeks back by the
+/// distance to the end of the unit, and flushes. The first block begins where the reservation
+/// ends, the second where the first ends, which a shrunk first block puts short of the position
+/// reserved for it, and every gap byte is zero.
+#[test]
+fn a_header_written_last_streams_its_blocks_after_its_reservation() {
+    let mut document = Document::from(u16_spec(40, 30, 1));
+    document.push(u16_spec(20, 10, 3));
+    let first = vec![7u16; 1200];
+    let second = ramp(600);
+    let before: Vec<u8> = (0..1000).map(|i| (i % 251) as u8 | 1).collect();
+    for options in written_last() {
+        let what = format!("{options:?}");
+        let compressed = options.compression.is_some();
+        let (sink, log) = Recording::holding(before.clone(), 1000);
+        let mut writer = options.plan(&document).seekable(sink).expect("opens");
+        assert!(writer.is_seekable());
+        let reservation = {
+            let log = log.borrow();
+            let reservation = log.bytes.len() - 1000;
+            assert_eq!(
+                log.calls,
+                [Call::Seek(SeekFrom::Current(0)), Call::Write(reservation)],
+                "{what}: the opener writes the reservation and nothing else"
+            );
+            assert!(log.bytes[1000..].iter().all(|&b| b == 0), "{what}: zeros");
+            reservation
+        };
+        writer
+            .write_image(SampleSlice::U16(&first))
+            .expect("image 0");
+        let streamed = log.borrow().bytes.len() - 1000;
+        assert!(streamed > reservation, "{what}: image 0's block streams");
+        for (k, run) in second.chunks(70).enumerate() {
+            writer
+                .write_at(k * 70, SampleSlice::U16(run))
+                .expect("image 1");
+        }
+        assert_eq!(
+            log.borrow().bytes[1000..1016],
+            [0; 16],
+            "{what}: no signature yet"
+        );
+        let calls = log.borrow().calls.len();
+        let (_, report) = writer.finish().expect("finishes");
+        let log = log.borrow();
+        assert_eq!(
+            log.bytes[..1000],
+            before[..],
+            "{what}: the bytes before the unit"
+        );
+        let bytes = &log.bytes[1000..];
+        let unit = unit(bytes);
+        let header = 16 + unit.header.len();
+        assert_eq!(
+            log.calls[calls..],
+            [
+                Call::Seek(SeekFrom::Start(1000)),
+                Call::Write(header),
+                Call::Seek(SeekFrom::Current((bytes.len() - header) as i64)),
+                Call::Flush,
+            ],
+            "{what}: finish writes the header into the reservation"
+        );
+        unit.assert_laid_out(&what);
+        let (p1, s1) = unit.blocks[0];
+        assert_eq!(
+            p1, reservation as u64,
+            "{what}: the first block ends the reservation"
+        );
+        assert!(
+            header as u64 <= p1,
+            "{what}: the header fits its reservation"
+        );
+        assert_eq!(
+            unit.blocks[1].0,
+            p1 + s1,
+            "{what}: the second where the first ends"
+        );
+        if compressed {
+            assert!(s1 < 2400, "{what}: the first block shrank");
+        }
+        assert_eq!(report.bytes_written(), Some(bytes.len() as u64), "{what}");
+        for (i, &(_, size)) in unit.blocks.iter().enumerate() {
+            assert_eq!(report.images()[i].stored_bytes(), Some(size), "{what}");
+        }
+    }
+}
+
+/// The stored blocks of one plan are byte-identical on either sink kind, under each supply, for
+/// every configuration whose header is written last; only the header and the slack after it
+/// can differ. A unit of plain blocks is the same bytes on both.
+#[test]
+fn the_stored_blocks_are_the_same_on_either_sink() {
+    let mut document = Document::from(u16_spec(40, 30, 1));
+    document.push(u16_spec(20, 10, 3));
+    let first = vec![7u16; 1200];
+    let second = ramp(600);
+    let images = [SampleSlice::U16(&first), SampleSlice::U16(&second)];
+    for options in written_last() {
+        let what = format!("{options:?}");
+        let sequential = write(&options, &document, &images);
+        let reference = unit(&sequential);
+        for runs in [false, true] {
+            let plan = options.plan(&document);
+            let mut writer = plan.seekable(Cursor::new(Vec::new())).expect("opens");
+            if runs {
+                for (samples, run) in [(&first, 333), (&second, 70)] {
+                    for (k, piece) in samples.chunks(run).enumerate() {
+                        writer
+                            .write_at(k * run, SampleSlice::U16(piece))
+                            .expect("a run");
+                    }
+                }
+            } else {
+                for samples in images {
+                    writer.write_image(samples).expect("writes");
+                }
+            }
+            let bytes = writer.finish().expect("finishes").0.into_inner();
+            let seekable = unit(&bytes);
+            seekable.assert_laid_out(&what);
+            assert_eq!(seekable.blocks.len(), 2);
+            for i in 0..2 {
+                assert_eq!(
+                    seekable.block(i),
+                    reference.block(i),
+                    "{what}, runs {runs}: block {i}"
+                );
+            }
+        }
+    }
+    let plain = write(&xisf(), &document, &images);
+    assert_eq!(write_seekable(&xisf(), &document, &images), plain);
+}
+
 /// is measured from there: 1000 bytes before it are untouched and the unit after them is the
 /// unit written alone, and bytes a seekable sink holds past its end are still there.
 #[test]
@@ -460,11 +710,64 @@ fn a_sink_begins_where_its_writer_is_built() {
     }
 }
 
+/// Criterion 42 for a unit whose header is written last: on a sequential sink holding 1000
+/// bytes, and on a seekable one standing at byte 1000 with bytes of its own past where the
+/// unit ends. The 1000 bytes are untouched, the unit after them is the unit written to an empty
+/// sink of its kind, its positions measured from byte 1000, the slack of a reservation is the
+/// zero bytes the opener wrote over the sink's own, and the bytes past the unit's end are still
+/// there after the header was written back. Read from offset 1000 it decodes to the samples.
+#[test]
+fn a_sink_begins_where_its_writer_is_built_when_the_header_is_written_last() {
+    let samples = ramp(15);
+    let before: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+    for options in written_last() {
+        let what = format!("{options:?}");
+        let images = [SampleSlice::U16(&samples)];
+        let alone = write(&options, &small(), &images);
+        let mut sink = before.clone();
+        let mut writer = options.plan(&small()).sequential(&mut sink).expect("opens");
+        writer.write_image(images[0]).expect("writes");
+        writer.finish().expect("finishes");
+        assert_eq!(sink[..1000], before[..], "{what}");
+        assert_eq!(sink[1000..], alone[..], "{what}: sequential");
+
+        let alone = write_seekable(&options, &small(), &images);
+        let mut held = before.clone();
+        held.extend_from_slice(&vec![0xA5u8; alone.len() + 777]);
+        let mut cursor = Cursor::new(held);
+        cursor.seek(SeekFrom::Start(1000)).expect("seeks");
+        let mut writer = options.plan(&small()).seekable(&mut cursor).expect("opens");
+        writer.write_image(images[0]).expect("writes");
+        let (_, report) = writer.finish().expect("finishes");
+        let bytes = cursor.into_inner();
+        assert_eq!(report.bytes_written(), Some(alone.len() as u64), "{what}");
+        assert_eq!(bytes.len(), 1000 + alone.len() + 777, "{what}: truncated");
+        assert_eq!(bytes[..1000], before[..], "{what}");
+        let unit_bytes = &bytes[1000..1000 + alone.len()];
+        unit(unit_bytes).assert_laid_out(&what);
+        assert_eq!(unit_bytes, &alone[..], "{what}: seekable");
+        assert!(
+            bytes[1000 + alone.len()..].iter().all(|&b| b == 0xA5),
+            "{what}"
+        );
+        #[cfg(feature = "read")]
+        for prefixed in [sink, bytes] {
+            let mut source = Cursor::new(prefixed);
+            source.seek(SeekFrom::Start(1000)).expect("seeks");
+            let mut reader = astroframe::Reader::seekable(source).expect("reads at the offset");
+            assert!(reader.next_image().expect("an image"), "{what}");
+            let back = reader.read_samples().expect("samples");
+            common::roundtrip::assert_same_samples(
+                &back,
+                astroframe::Samples::U16(samples.clone()),
+                &what,
+            );
+        }
+    }
+}
+
 /// The XISF configurations this version does not write are `Unsupported` from every opener
-/// before the sink is touched, and the same document without the setting writes. A compressed
-/// or checksummed unit, split into subblocks or not, is written on a sequential sink and
-/// declined on a seekable one, which streams it through a header reservation this version does
-/// not make.
+/// before the sink is touched, and the same document without the setting writes.
 #[test]
 fn a_configuration_this_version_does_not_write_is_unsupported() {
     let mut block = small();
@@ -500,36 +803,6 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
             log.borrow().calls.is_empty() && log2.borrow().calls.is_empty(),
             "{what}"
         );
-    }
-    for compression in [
-        Compression::new(Codec::Lz4),
-        Compression::new(Codec::Zlib).with_shuffle(true),
-        Compression::new(Codec::Lz4).with_subblocks(astroframe::Subblocks::Bytes(8)),
-    ] {
-        let options = xisf().with_compression(compression);
-        let what = format!("{options:?}");
-        let (sink, log) = Recording::new();
-        let error = options.plan(&small()).seekable(sink).expect_err(&what);
-        assert_eq!(kind(&error), "Unsupported", "{what}: {error}");
-        assert!(error.decline_class().is_some(), "{what}");
-        assert!(log.borrow().calls.is_empty(), "{what}");
-        write(&options, &small(), &[SampleSlice::U16(&ramp(15))]);
-    }
-    // A sequential sink does not refuse a checksum; a seekable one does, with or without a codec.
-    #[cfg(feature = "checksum")]
-    for options in [
-        xisf().with_checksum(Checksum::Sha256),
-        xisf()
-            .with_checksum(Checksum::Sha1)
-            .with_compression(Compression::new(Codec::Lz4)),
-    ] {
-        let what = format!("{options:?}");
-        let (sink, log) = Recording::new();
-        let error = options.plan(&small()).seekable(sink).expect_err(&what);
-        assert_eq!(kind(&error), "Unsupported", "{what}: {error}");
-        assert!(error.decline_class().is_some(), "{what}");
-        assert!(log.borrow().calls.is_empty(), "{what}");
-        write(&options, &small(), &[SampleSlice::U16(&ramp(15))]);
     }
     // A big-endian unit of one-byte samples states no byte order, and writes.
     let bytes = write(
@@ -950,7 +1223,132 @@ fn a_failing_sink_under_a_held_unit_is_io_at_finish() {
     }
 }
 
-/// The reader verifies every algorithm the writer writes, under the `checksum` feature: a unit
+/// Criterion 41 under a header reservation: a seekable sink that fails after accepting `n` bytes,
+/// for every `n` short of what the complete write hands it (the reservation, the blocks and the
+/// header written over the reservation), on the 5 × 3 image under each supply. Every run ends in
+/// `Io` from some call, and every later call on that writer fails. The sink seeks for real, so
+/// the run of the whole count writes the unit an unfailing sink gets. A sink that writes at its
+/// end whatever the seek, as a file opened for appending does, is `Io` at `finish`.
+#[test]
+fn a_failing_sink_under_a_header_reservation_is_io_at_every_write_site() {
+    let samples = ramp(15);
+    let mut cases = written_last();
+    cases.push(xisf().with_compression(
+        Compression::new(Codec::Lz4).with_subblocks(astroframe::Subblocks::Bytes(8)),
+    ));
+    for options in cases {
+        let unfailing = write_seekable(&options, &small(), &[SampleSlice::U16(&samples)]);
+        let handed = {
+            let mut writer = options
+                .plan(&small())
+                .seekable(FailingCursor::after(usize::MAX))
+                .expect("opens");
+            writer
+                .write_image(SampleSlice::U16(&samples))
+                .expect("writes");
+            usize::MAX - writer.finish().expect("finishes").0.left
+        };
+        assert!(
+            handed > unfailing.len(),
+            "{options:?}: the header is handed over too"
+        );
+        for n in 0..handed {
+            for runs in [false, true] {
+                let what = format!("{options:?}, n = {n}, runs = {runs}");
+                let opened = options.plan(&small()).seekable(FailingCursor::after(n));
+                let mut writer = match opened {
+                    Ok(writer) => writer,
+                    Err(error) => {
+                        assert_eq!(kind(&error), "Io", "{what}: {error}");
+                        continue;
+                    }
+                };
+                let result = if runs {
+                    (0..15)
+                        .try_for_each(|i| writer.write_at(i, SampleSlice::U16(&samples[i..i + 1])))
+                } else {
+                    writer.write_image(SampleSlice::U16(&samples))
+                };
+                match result {
+                    Err(error) => {
+                        assert_eq!(kind(&error), "Io", "{what}: {error}");
+                        for later in [
+                            writer.write_image(SampleSlice::U16(&samples)),
+                            writer.write_at(0, SampleSlice::U16(&samples[..1])),
+                        ] {
+                            assert_eq!(later.expect_err(&what).to_string(), POISONED, "{what}");
+                        }
+                        let error = writer.finish().expect_err(&what);
+                        assert_eq!(error.to_string(), POISONED, "{what}");
+                    }
+                    Ok(()) => {
+                        let error = writer.finish().expect_err(&what);
+                        assert_eq!(kind(&error), "Io", "{what}: {error}");
+                    }
+                }
+            }
+        }
+        let mut writer = options
+            .plan(&small())
+            .seekable(FailingCursor::after(handed))
+            .expect("opens");
+        writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect("writes");
+        let (sink, _) = writer.finish().expect("the whole write fits");
+        assert_eq!(sink.cursor.into_inner(), unfailing, "{options:?}");
+
+        let mut writer = options
+            .plan(&small())
+            .seekable(Appending::default())
+            .expect("opens");
+        writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect("writes");
+        let error = writer.finish().expect_err("an appending sink");
+        assert_eq!(kind(&error), "Io", "{options:?}: {error}");
+    }
+}
+
+/// What a write under a header reservation leaves when it stops before `finish`, abandoned or
+/// at a failing sink, is a zero-filled reservation and then blocks: not an XISF file, since the
+/// signature is part of what `finish` writes, so this crate's reader fails to construct on it as
+/// `Malformed`.
+#[cfg(feature = "read")]
+#[test]
+fn a_reservation_without_its_header_is_not_an_xisf_file() {
+    let mut document = small();
+    document.push(u16_spec(5, 3, 1));
+    let samples = ramp(15);
+    for options in written_last() {
+        let what = format!("{options:?}");
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = options
+            .plan(&document)
+            .seekable(&mut cursor)
+            .expect("opens");
+        writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect("image 0");
+        drop(writer);
+        let mut sink = FailingCursor::after(cursor.get_ref().len() + 3);
+        let mut writer = options.plan(&document).seekable(&mut sink).expect("opens");
+        writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect("image 0");
+        let error = writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect_err("the sink fails");
+        assert_eq!(kind(&error), "Io", "{what}: {error}");
+        for prefix in [cursor.into_inner(), sink.cursor.into_inner()] {
+            assert!(prefix.len() > 16, "{what}");
+            assert_eq!(prefix[..16], [0; 16], "{what}: no signature");
+            let error = astroframe::Reader::seekable(Cursor::new(prefix)).expect_err(&what);
+            assert_eq!(kind(&error), "Malformed", "{what}: {error}");
+        }
+    }
+}
+
 /// of each digest, plain and compressed, rereads equal; one flipped bit in the stored block, or
 /// in the digest the header states, is `ChecksumMismatch` at the pixel call, before anything is
 /// decoded.

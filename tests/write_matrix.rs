@@ -16,9 +16,9 @@
 //! `Subblocks` value on each compressed spelling, with the named split shapes no set reaches,
 //! the criterion *A stated subblock size is honoured exactly*; and the checksum set, each
 //! digest on each coding, which checks every `checksum` attribute against a digest the test
-//! computes itself over the stored bytes. A compressed or checksummed unit is written on a
-//! sequential sink, the one kind this version holds a unit on. They reread every unit, so they
-//! need `read`.
+//! computes itself over the stored bytes. Each unit the query and the write are compared on is
+//! written on both sink kinds, a seekable one reserving the header a compressed or checksummed
+//! unit writes last. They reread every unit, so they need `read`.
 
 #![cfg(feature = "write")]
 
@@ -693,6 +693,9 @@ mod xisf {
     use super::common::roundtrip::{Native, assert_same_samples};
     use super::common::xml::assert_xisf_header_parses;
 
+    /// The sink kinds every unit the query and the write are compared on is written on.
+    const BOTH: &[SinkKind] = &[SinkKind::Sequential, SinkKind::Seekable];
+
     // ------------------------------------------------------------------ the axes
 
     /// Each digest by the primary spelling of Table 9, which §10.5 writes in a `checksum`
@@ -1001,12 +1004,8 @@ mod xisf {
         let options = coded(coding);
         let plan = options.plan(document);
         assert!(!plan.is_refused(), "{what}: {}", plan.report());
-        let sinks: &[SinkKind] = match coding {
-            None => &[SinkKind::Sequential, SinkKind::Seekable],
-            Some(_) => &[SinkKind::Sequential],
-        };
         if supply == Supply::Whole {
-            assert_query_and_write_agree_on(&options, document, images, sinks, what);
+            assert_query_and_write_agree_on(&options, document, images, BOTH, what);
         }
         let planned = plan.document().clone();
         let (bytes, report) = write(plan, supply, images);
@@ -1175,13 +1174,7 @@ mod xisf {
         let plan = options.plan(document);
         assert!(!plan.is_refused(), "{what}: {}", plan.report());
         if agree {
-            assert_query_and_write_agree_on(
-                options,
-                document,
-                images,
-                &[SinkKind::Sequential],
-                what,
-            );
+            assert_query_and_write_agree_on(options, document, images, BOTH, what);
         }
         let planned = plan.document().clone();
         let (bytes, report) = write(plan, supply, images);
@@ -1447,13 +1440,7 @@ mod xisf {
                 let plan = stated_level.plan(&document);
                 assert!(!plan.is_refused(), "{what}: {}", plan.report());
                 let findings = plan.report().findings().to_vec();
-                assert_query_and_write_agree_on(
-                    &stated_level,
-                    &document,
-                    &images,
-                    &[SinkKind::Sequential],
-                    &what,
-                );
+                assert_query_and_write_agree_on(&stated_level, &document, &images, BOTH, &what);
                 let (bytes, _) = write(plan, Supply::Whole, &images);
                 reread(&bytes, &images, &what);
                 let text = header(&bytes);
