@@ -224,7 +224,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [i686-unknown-linux-gnu, wasm32-wasip1]
+        target: [i686-unknown-linux-gnu, wasm32-wasip1, wasm32-unknown-unknown]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.98
@@ -238,17 +238,36 @@ jobs:
         if: matrix.target == 'wasm32-wasip1'
         with:
           tool: wasmtime
+      # The default set, as everywhere, compiled for the target. The third target has no
+      # clock and no runner: it is checked and runs nothing. An XISF plan with no stated
+      # `creation_time` is refused there, and the constant that decides it
+      # (`cfg!(all(target_family = "wasm", target_os = "unknown"))`) has to keep compiling on
+      # the one target where it is true. `libzstd` is not offered on `wasm32`, so no
+      # command here asks for it. The third target is checked without `--all-targets`: the library
+      # is what must compile where there is no clock, and nothing there runs a test.
+      - name: Check
+        run: |
+          set -eu
+          if [ "${{ matrix.target }}" = "wasm32-unknown-unknown" ]; then
+            cargo check --locked --target ${{ matrix.target }}
+          else
+            cargo check --locked --all-targets --target ${{ matrix.target }}
+          fi
       # **The exhaustive numeric tests**, not the whole suite. This lane exists to prove the
       # bit-exactness guarantee on architectures CI does not otherwise run: i686 exercises
       # the checked u64-to-usize narrowing, which is why the caps suite joins it there, with
-      # the plan-cost test at the image size a 32-bit `usize` can describe and the FITS round
+      # the plan-cost test at the image size a 32-bit `usize` can describe, the write sizes
+      # (2^30 `Float64` samples are out of memory at the narrowing) and the FITS round
       # trips of every sample type, which touch no file, and
       # wasm32 exercises the NaN carve-out, WebAssembly leaving a NaN result's payload and
-      # sign bit nondeterministic. The memory criteria are deliberately excluded — they write
-      # a 52 MB fixture and size a 104 MB destination, which says nothing about 32-bit
-      # correctness and much about the runner. A wasmtime guest has no preopened filesystem,
-      # so anything touching a real file cannot run there and would say nothing if it did.
+      # sign bit nondeterministic: `tests/write_roundtrip_memory.rs` runs on both targets
+      # for its float rows, written to and reread from memory. The peak-memory criteria are
+      # deliberately excluded — they write a 52 MB fixture and size a 104 MB destination,
+      # which says nothing about 32-bit correctness and much about the runner. A wasmtime
+      # guest has no preopened filesystem, so anything touching a real file cannot run there
+      # and would say nothing if it did.
       - name: Exhaustive numeric tests
+        if: matrix.target != 'wasm32-unknown-unknown'
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
         run: |
@@ -259,7 +278,7 @@ jobs:
               --test write_roundtrip_memory
           else
             cargo test --locked --target ${{ matrix.target }} \
-              --test normalization
+              --test normalization --test write_roundtrip_memory
           fi
 
   deny:
@@ -317,7 +336,10 @@ jobs:
           # an expected value with `mul_add` produces a *wrong oracle* and then agrees with
           # itself, so the check that is supposed to catch a fused multiply-add on the decode
           # path passes green while the comparison it rests on has already fused one.
-          hits="$(git ls-files 'src/*.rs' 'tests/*.rs' \
+          #
+          # `examples/` is in scope as well: the write modules are under `src/`, and an example
+          # that rounds a sample by hand is a second arithmetic the guarantee does not cover.
+          hits="$(git ls-files 'src/*.rs' 'tests/*.rs' 'examples/*.rs' \
                   | xargs grep -nE 'mul_add|algebraic_|\bpowi\b|to_degrees|to_radians|fmuladd' \
                   | sed 's|//.*||' \
                   | grep -E 'mul_add|algebraic_|\bpowi\b|to_degrees|to_radians|fmuladd' || true)"
@@ -564,6 +586,33 @@ jobs:
                     | grep -nE 'try_reserve|(^|[^:_[:alnum:]])(zeroed|reserve|allocate)\(' || true)"
             [ -z "$hits" ] || { echo "$hits"; fail "$fn in src/write/writer.rs allocates fallibly"; }
           done
+
+          # The writer's code is one code in every configuration, and its checks run in release.
+          # The files are the write modules, the shared description (`src/spec.rs`) and the
+          # two encoders with the compressor.
+          write_files="$(git ls-files 'src/write/*.rs' src/spec.rs src/fits/encode.rs \
+                         src/xisf/encode.rs src/xisf/compress.rs)"
+          [ -n "$write_files" ] || fail "no write file is tracked"
+
+          # No `#[cfg]` sits on a statement or an expression there, because a configuration
+          # that removes a statement is a second function body no other lane reads. A `#[cfg]`
+          # is allowed on an item: the line after it (and after any further attributes) must
+          # open one, or be a `pub` field. Comments are stripped and the scan reads the whole
+          # file, so a rustfmt-wrapped attribute is one unit.
+          for f in $write_files; do
+            hits="$(sed 's|//.*||' "$f" | perl -0777 -ne '
+                while (/#\[cfg\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*([^\n]*)/g) {
+                  my $next = $1;
+                  next if $next =~ /^(?:pub\b|macro_rules!|(?:const|async|unsafe)?\s*(?:fn|impl|trait|extern|struct|enum|union|type|mod|use|static|const)\b)/;
+                  print "$next\n";
+                }')"
+            [ -z "$hits" ] || { echo "$f: $hits"; fail "$f has a #[cfg] on something that is not an item"; }
+          done
+
+          # No `debug_assert` there: a check that exists only in debug builds is not one. The
+          # writer's own invariants are checked in release builds and returned as `Io`.
+          hits="$(for f in $write_files; do sed 's|//.*||' "$f" | grep -nE '\bdebug_assert' | sed "s|^|$f:|"; done || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "a debug_assert in the write code"; }
 
           # Cargo's every-feature flag is not the spelling of "everything pure Rust": with
           # `libzstd` in the manifest it means "and compile C". In the workflows, `tools/`,
