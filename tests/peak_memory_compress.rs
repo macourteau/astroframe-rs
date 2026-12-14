@@ -161,8 +161,13 @@ fn a_seekable_sink_holds_no_stored_block(noise: &[u16]) {
         ("lz4, split, runs", split(false), true, buffers),
         ("lz4, split, shuffled, whole", split(true), false, buffers),
     ];
-    #[cfg(feature = "checksum")]
-    for runs in [false, true] {
+    // Without the `checksum` feature a digest refuses the plan.
+    let digested: &[bool] = if cfg!(feature = "checksum") {
+        &[false, true]
+    } else {
+        &[]
+    };
+    for &runs in digested {
         let what = if runs {
             "digest, runs"
         } else {
