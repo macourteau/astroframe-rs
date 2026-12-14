@@ -1537,6 +1537,19 @@ fn block_text_past_the_header_cap_is_the_settings_doing() {
         inline.report()
     );
     assert_eq!(class(inline), "LimitExceeded");
+    // Zeros a codec stores in a few bytes each: the bound is their uncompressed text.
+    for codec in [Codec::Zlib, Codec::Lz4] {
+        let options = xisf(Strict)
+            .with_max_inline_block_bytes(60_000)
+            .with_compression(Compression::new(codec));
+        let inline = plan(&options, &blocks);
+        assert_eq!(
+            setting(&inline, "max_inline_block_bytes"),
+            [REFUSED_RL],
+            "{codec:?}: {}",
+            inline.report()
+        );
+    }
     // Embedded property blocks count as well, under `Setting("location")`.
     let embedded = plan(
         &xisf(Strict).with_location(BlockLocation::EmbeddedBase64),
@@ -3162,6 +3175,60 @@ mod compressed {
         }
     }
 
+    /// A property block takes an unshuffled pixel block's stored form: one that does not shrink
+    /// is stored as given with neither `compression` nor `subblocks`, and a split one stores
+    /// each subblock that did not shrink raw, with an equal pair, beside one that did.
+    #[test]
+    fn a_property_block_takes_the_raw_fallback_of_an_unshuffled_block() {
+        let noise = le(&random(100, 3));
+        let mut split = noise.clone();
+        split.extend(le(&ramp(50)));
+        let mut spec = image(SampleFormat::U16, 5, 3, 1);
+        spec.properties_mut().extend([
+            bytes("P:Noise", PropertyType::UI8Vector, &noise, vector(200)),
+            bytes("P:Split", PropertyType::UI8Vector, &split, vector(300)),
+        ]);
+        let document = Document::from(spec);
+        let samples = ramp(15);
+        for codec in [Codec::Zlib, Codec::Lz4] {
+            let compression = Compression::new(codec).with_subblocks(Subblocks::Bytes(100));
+            let (bytes, _, _) = write(Some(compression), &document, &[SampleSlice::U16(&samples)]);
+            let text = &header(&bytes);
+            let plain = property(text, "P:Noise").expect("written");
+            assert!(!plain.contains("compression="), "{codec:?}: {plain}");
+            assert!(!plain.contains("subblocks="), "{codec:?}: {plain}");
+            let (position, size) = attachment(plain);
+            assert_eq!(bytes[position..position + size], noise[..], "{codec:?}");
+            let cut = property(text, "P:Split").expect("written");
+            let name = codec.as_str();
+            assert!(
+                cut.contains(&format!("compression=\"{name}:300\"")),
+                "{cut}"
+            );
+            let pairs = cut.split("subblocks=\"").nth(1).expect("subblocks");
+            let pairs = &pairs[..pairs.find('"').expect("a quote")];
+            let pairs: Vec<&str> = pairs.split(':').collect();
+            assert_eq!(pairs[..2], ["100,100", "100,100"], "{codec:?}: {cut}");
+            let (c, u) = pairs[2].split_once(',').expect("c,u");
+            assert_eq!(u, "100");
+            assert!(c.parse::<u64>().expect("decimal") < 100, "{codec:?}: {cut}");
+        }
+    }
+
+    /// The `position:size` of an attached element.
+    fn attachment(element: &str) -> (usize, usize) {
+        let location = element
+            .split("location=\"attachment:")
+            .nth(1)
+            .expect("attached");
+        let location = &location[..location.find('"').expect("a quote")];
+        let (position, size) = location.split_once(':').expect("position:size");
+        (
+            position.parse().expect("decimal"),
+            size.parse().expect("decimal"),
+        )
+    }
+
     /// A shuffled block in which nothing shrank keeps its `compression`, is stored at its own
     /// length in shuffled order, the order the attribute says, and is never rewritten in
     /// natural order; a `Note` on its image is appended at `finish`, and `compression()` stays
@@ -3501,6 +3568,169 @@ mod checksummed {
             let text = header(&bytes);
             assert!(!text.contains("checksum"), "{text}");
             assert!(!text.contains("ChecksumAlgorithms"), "{text}");
+        }
+    }
+
+    /// The start tag of the property `id`.
+    fn property_tag<'a>(text: &'a str, id: &str) -> &'a str {
+        let at = text
+            .find(&format!("<Property id=\"{id}\""))
+            .unwrap_or_else(|| panic!("{id} is not written: {text}"));
+        &text[at..at + text[at..].find('>').expect("a start tag")]
+    }
+
+    /// The element of the property `id`, start tag to end; an embedded block's `compression`
+    /// is on its `Data` child, as a pixel block's is.
+    fn property_element<'a>(text: &'a str, id: &str) -> &'a str {
+        let tag = property_tag(text, id);
+        let at = text.find(tag).expect("the tag");
+        match tag.ends_with('/') {
+            true => tag,
+            false => &text[at..at + text[at..].find("</Property>").expect("an end tag")],
+        }
+    }
+
+    /// Every block-valued property of image 0 of `bytes`, fetched, as (identifier, bytes).
+    #[cfg(feature = "read")]
+    fn fetched(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut reader = astroframe::Reader::seekable(std::io::Cursor::new(bytes)).expect("reads");
+        assert!(reader.next_image().expect("walks"));
+        let header = reader.current_header().expect("a header");
+        let mut list: Vec<_> = header.properties().iter().cloned().collect();
+        reader
+            .read_property_blocks(&mut list)
+            .expect("every digest verifies");
+        list.iter()
+            .filter_map(|p| {
+                let bytes = p.value().as_bytes()?;
+                Some((p.id().to_owned(), bytes.as_slice().to_vec()))
+            })
+            .collect()
+    }
+
+    /// The checksum row with property blocks: in each location, plain and compressed, every
+    /// block the writer stores carries a digest over its stored bytes on its own `Image` or
+    /// `Property` element and never on a `Data` child. An attached, an embedded and an inline
+    /// property block, and the empty vector, whose digest is over zero bytes and which carries
+    /// no `compression` under a codec.
+    #[test]
+    fn the_checksum_is_on_image_or_property_in_every_location() {
+        let large: Vec<u8> = (0..200u32).map(|i| (i / 8) as u8).collect();
+        let small: Vec<u8> = (1..=8).collect();
+        let mut spec = image(SampleFormat::U16, 4, 3, 1);
+        spec.properties_mut().extend([
+            bytes("P:Large", PropertyType::UI8Vector, &large, vector(200)),
+            bytes("P:Small", PropertyType::UI8Vector, &small, vector(8)),
+            bytes("P:Empty", PropertyType::UI8Vector, &[], vector(0)),
+        ]);
+        let document = Document::from(spec);
+        let samples = vec![random(12)];
+        let locations = [
+            BlockLocation::Attachment,
+            BlockLocation::EmbeddedBase64,
+            BlockLocation::EmbeddedBase16,
+        ];
+        for location in locations {
+            for compression in [None, Some(Compression::new(Codec::Zlib))] {
+                let what = format!("{location:?}, {compression:?}");
+                let mut options = stated(Strict)
+                    .with_checksum(Checksum::Sha256)
+                    .with_location(location)
+                    .with_max_inline_block_bytes(16);
+                if let Some(compression) = compression {
+                    options = options.with_compression(compression);
+                }
+                let bytes = write(&options, &document, &samples);
+                let text = header(&bytes);
+                let image = images(&text)[0];
+                let tag = &image[..image.find('>').expect("a start tag")];
+                assert!(tag.contains(" checksum=\"sha-256:"), "{what}: {tag}");
+                for data in text.split("<Data").skip(1) {
+                    let tag = &data[..data.find('>').expect("a start tag")];
+                    assert!(!tag.contains("checksum"), "{what}: <Data{tag}>");
+                }
+                for (id, stored) in [("P:Large", &large), ("P:Small", &small)] {
+                    let tag = property_tag(&text, id);
+                    assert!(tag.contains(" checksum=\"sha-256:"), "{what}: {tag}");
+                    if !property_element(&text, id).contains(" compression=") {
+                        let want = common::digest::checksum_attr("sha-256", stored);
+                        assert!(tag.contains(&want), "{what}: {tag}");
+                    }
+                }
+                let large_tag = property_tag(&text, "P:Large");
+                let large_element = property_element(&text, "P:Large");
+                assert_eq!(
+                    large_element.contains(" compression=\"zlib:200\""),
+                    compression.is_some(),
+                    "{what}: {large_element}"
+                );
+                if location == BlockLocation::Attachment {
+                    let at = large_tag
+                        .split("location=\"attachment:")
+                        .nth(1)
+                        .expect("attached");
+                    let at = &at[..at.find('"').expect("a quote")];
+                    let (position, size) = at.split_once(':').expect("position:size");
+                    let (position, size): (usize, usize) = (
+                        position.parse().expect("decimal"),
+                        size.parse().expect("decimal"),
+                    );
+                    let want = common::digest::checksum_attr("sha-256", &bytes[position..][..size]);
+                    assert!(large_tag.contains(&want), "{what}: {large_tag}");
+                }
+                let empty = property_tag(&text, "P:Empty");
+                let over_nothing = common::digest::checksum_attr("sha-256", &[]);
+                assert!(empty.contains(&over_nothing), "{what}: {empty}");
+                assert!(!empty.contains("compression"), "{what}: {empty}");
+                #[cfg(feature = "read")]
+                assert_eq!(
+                    fetched(&bytes),
+                    [
+                        ("P:Large".to_owned(), large.clone()),
+                        ("P:Small".to_owned(), small.clone()),
+                        ("P:Empty".to_owned(), vec![]),
+                    ],
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// An inline property block is encoded as an embedded one is, Base64 or Base16 by
+    /// `location`, and keeps `compression`, `subblocks` and `checksum` on its own element.
+    #[test]
+    fn an_inline_block_keeps_its_coding_and_digest_on_its_element() {
+        let block: Vec<u8> = (0..64u32).map(|i| (i / 16) as u8).collect();
+        let mut spec = image(SampleFormat::U16, 4, 3, 1);
+        spec.properties_mut().push(bytes(
+            "P:Inline",
+            PropertyType::UI8Vector,
+            &block,
+            vector(64),
+        ));
+        let document = Document::from(spec);
+        let compression = Compression::new(Codec::Zlib).with_subblocks(Subblocks::Bytes(32));
+        for (location, form) in [
+            (BlockLocation::Attachment, "inline:base64"),
+            (BlockLocation::EmbeddedBase64, "inline:base64"),
+            (BlockLocation::EmbeddedBase16, "inline:hex"),
+        ] {
+            let options = stated(Strict)
+                .with_checksum(Checksum::Sha1)
+                .with_compression(compression)
+                .with_location(location)
+                .with_max_inline_block_bytes(64);
+            let bytes = write(&options, &document, &[random(12)]);
+            let text = header(&bytes);
+            let tag = property_tag(&text, "P:Inline");
+            assert!(tag.contains(&format!("location=\"{form}\"")), "{tag}");
+            assert!(tag.contains(" compression=\"zlib:64\""), "{tag}");
+            assert!(tag.contains(" subblocks=\""), "{tag}");
+            assert!(tag.contains(" checksum=\"sha-1:"), "{tag}");
+            let element = property_element(&text, "P:Inline");
+            assert!(!element.contains("<Data"), "{location:?}: {element}");
+            #[cfg(feature = "read")]
+            assert_eq!(fetched(&bytes), [("P:Inline".to_owned(), block.clone())]);
         }
     }
 
