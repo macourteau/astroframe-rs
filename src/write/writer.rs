@@ -3118,6 +3118,17 @@ mod xisf_tests {
     /// The message a failed check on the sentinel's plan gives, with what this build supplies
     /// spliced in.
     fn expected(check: &str, observed: &str, sink: &str, supply: &str) -> String {
+        expected_under(check, observed, sink, supply, "none")
+    }
+
+    /// [`expected`], the plan's `compression` setting reported as `compression`.
+    fn expected_under(
+        check: &str,
+        observed: &str,
+        sink: &str,
+        supply: &str,
+        compression: &str,
+    ) -> String {
         let features: Vec<&str> = [
             ("read", cfg!(feature = "read")),
             ("write", cfg!(feature = "write")),
@@ -3135,8 +3146,8 @@ mod xisf_tests {
              incomplete and must be discarded. Please report it at \
              https://github.com/macourteau/astroframe-rs/issues and paste this message whole. It \
              carries what the report needs: astroframe {}; features {}; {}-{}, {}-bit; target \
-             XISF; options format=Xisf conformance=Lenient limits=default compression=none \
-             checksum=none byte_order=Little location=Attachment block_alignment=0 \
+             XISF; options format=Xisf conformance=Lenient limits=default \
+             compression={compression} checksum=none byte_order=Little location=Attachment block_alignment=0 \
              max_inline_block_bytes=0 creator_application=set creator_os=set \
              creation_time=set fits_layout=Derived fits_string_padding=Eight \
              fits_checksum=false metadata-converters=1 sample-converters=1 observer=none; sink \
@@ -3159,6 +3170,64 @@ mod xisf_tests {
             }
             other => panic!("expected Io, got {other:?}"),
         }
+    }
+
+    /// `subblock-growth`, tripped by an accumulated block eight bytes longer than the thirty
+    /// its samples take: LZ4 does not shrink it, the raw fallback stores it whole, and the check
+    /// fails before the block is held. A held unit hands the sink nothing before `finish`, so
+    /// the recording has seen no call; the error is `Io` with the fixed message, and every
+    /// later call is `InvalidRequest`. The same plan, the block its own size, writes.
+    #[test]
+    fn subblock_growth_is_io_before_the_block_is_placed() {
+        use crate::write::{Codec, Compression};
+        let compressed = || {
+            let plan = options()
+                .with_compression(Compression::new(Codec::Lz4))
+                .plan(&document());
+            assert!(!plan.is_refused(), "{}", plan.report());
+            assert!(plan.admit(false).is_ok());
+            plan
+        };
+        let samples: Vec<u16> = (0..15u16)
+            .map(|i| SAMPLE ^ i.wrapping_mul(40_503))
+            .collect();
+        let mut writer =
+            Writer::from_plan(compressed(), Recording::default(), None, 0).expect("opens");
+        writer
+            .at_open()
+            .expect("a held unit writes nothing at open");
+        writer.held = vec![0; 38];
+        let error = writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect_err("the stored block is longer than its input");
+        assert_eq!(
+            message(&error),
+            expected_under(
+                "subblock-growth",
+                "subblock 0 of image 0 is stored in 38 bytes and its input is 30",
+                "sequential",
+                "whole",
+                "Lz4(level=default,shuffle=false,subblocks=Auto)",
+            )
+        );
+        assert_eq!(writer.out.sink.calls, 0, "nothing reaches the sink");
+        for later in [
+            writer.write_image(SampleSlice::U16(&samples)),
+            writer.write_at(0, SampleSlice::U16(&samples)),
+        ] {
+            match later {
+                Err(Error::InvalidRequest(reason)) => assert_eq!(reason, POISONED),
+                other => panic!("expected InvalidRequest, got {other:?}"),
+            }
+        }
+        assert!(matches!(writer.finish(), Err(Error::InvalidRequest(_))));
+        let mut writer =
+            Writer::from_plan(compressed(), Recording::default(), None, 0).expect("opens");
+        writer.at_open().expect("opens");
+        writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect("writes");
+        writer.finish().expect("finishes");
     }
 
     /// `xisf-layout-convergence`, tripped by a header the plan counted one byte long: the
@@ -3285,13 +3354,26 @@ mod xisf_tests {
         writer.out.bound = writer.out.written;
         errors.push(writer.write_image(SampleSlice::U16(&samples)));
         std::fs::remove_file(&path).expect("removes the file");
-        assert_eq!(errors.len(), 4);
+        let compressed = options()
+            .with_compression(crate::write::Compression::new(crate::write::Codec::Lz4))
+            .plan(&document());
+        let mut writer =
+            Writer::from_plan(compressed, Recording::default(), None, 0).expect("opens");
+        writer
+            .at_open()
+            .expect("a held unit writes nothing at open");
+        writer.held = vec![0; 38];
+        let mixed: Vec<u16> = (0..15u16)
+            .map(|i| SAMPLE ^ i.wrapping_mul(40_503))
+            .collect();
+        errors.push(writer.write_image(SampleSlice::U16(&mixed)));
+        assert_eq!(errors.len(), 5);
         for (i, error) in errors.into_iter().enumerate() {
             let text = message(&error.expect_err("trips"));
-            let check = if i == 0 {
-                "xisf-layout-convergence"
-            } else {
-                "position-overflow"
+            let check = match i {
+                0 => "xisf-layout-convergence",
+                4 => "subblock-growth",
+                _ => "position-overflow",
             };
             assert!(
                 text.starts_with(&format!("astroframe internal check failed: {check}: ")),

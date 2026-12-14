@@ -7122,6 +7122,44 @@ mod tests {
         WriteOptions::new(Format::Xisf).with_compression(compression)
     }
 
+    /// The shuffle's item size is the stored sample's width, 2, 4 or 8, under `Planar` and
+    /// `Normal` storage alike, and no shuffle at all for a one-byte sample: the item size the
+    /// `compression` attribute is rendered from.
+    #[cfg(feature = "xisf")]
+    #[test]
+    fn the_shuffle_item_is_the_sample_width_in_either_storage() {
+        let options = compressed(Compression::new(Codec::Lz4).with_shuffle(true));
+        let formats = [
+            (SampleFormat::U8, None),
+            (SampleFormat::U16, Some(2)),
+            (SampleFormat::I16, Some(2)),
+            (SampleFormat::U32, Some(4)),
+            (SampleFormat::F32, Some(4)),
+            (SampleFormat::U64, Some(8)),
+            (SampleFormat::F64, Some(8)),
+        ];
+        for storage in [PixelStorage::Planar, PixelStorage::Normal] {
+            for (format, item) in formats {
+                let mut spec = ImageSpec::new(3, 2, 3, format).expect("sizes");
+                spec.pixel_storage = Some(storage);
+                spec.bounds = SampleRange::new(0.0, 1.0);
+                if format == SampleFormat::I16 {
+                    spec = spec.with_fits_scaling(1.0, 32768.0).expect("the pair");
+                }
+                let plan = options
+                    .clone()
+                    .with_conformance(Conformance::Lenient)
+                    .plan(&Document::from(spec));
+                assert!(!plan.is_refused(), "{}", plan.report());
+                let header = plan.xisf.as_ref().expect("an XISF header");
+                let block = &header.images[0].block;
+                let want = item.map(|i| (crate::xisf::wire::codec::LZ4, true, Some(i)));
+                let want = want.unwrap_or((crate::xisf::wire::codec::LZ4, false, None));
+                assert_eq!(block.codec, Some(want), "{format:?} under {storage:?}");
+            }
+        }
+    }
+
     #[cfg(feature = "xisf")]
     #[test]
     fn shuffled_whole_holds_the_image_and_a_buffer_its_size() {
