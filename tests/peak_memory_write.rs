@@ -32,6 +32,9 @@ mod alloc;
 #[path = "../fuzz/src/input.rs"]
 mod input;
 
+#[cfg(all(feature = "read", feature = "fits", feature = "xisf"))]
+mod common;
+
 use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
@@ -251,6 +254,100 @@ fn peak_write_memory_meets_the_stated_target() {
         compressed_rows(&mono, &e);
         embedded_and_property_block_rows(&mono, &e);
         total_allocation_is_within_the_fuzz_oracle(&mono);
+    }
+    #[cfg(all(feature = "read", feature = "fits"))]
+    {
+        drop(mono);
+        a_hostile_source_written_to_xisf_holds_what_residency_states();
+    }
+}
+
+/// The two shapes of § Hardening → What a hostile source can make the writer hold, read at
+/// default `Limits` and written to an XISF target, which writes every document keyword under
+/// every image and never emits `Reference`: a FITS file of 256 `IMAGE` extensions under a
+/// primary of 4096 cards, and an XISF unit whose 256 distinct images each reach one `CONTINUE`
+/// chain of a mebibyte through `Reference`. On either sink the peak, from the opener to the end
+/// of `finish`, is at most what `residency` states.
+#[cfg(all(feature = "read", feature = "fits", feature = "xisf"))]
+fn a_hostile_source_written_to_xisf_holds_what_residency_states() {
+    use common::Hdu;
+    let fits = {
+        let mut primary = Hdu::primary().card("BITPIX", "8").card("NAXIS", "0");
+        // 4096 cards with `END`, the most the default `Limits` admit.
+        for k in 0..4096 - 5 {
+            primary = primary.card(&format!("K{k:07}"), &format!("{k}"));
+        }
+        primary = primary.card("EXTEND", "T");
+        let mut hdus = vec![primary];
+        for _ in 0..256 {
+            hdus.push(
+                Hdu::extension("IMAGE")
+                    .image_2d(16, 1, 1)
+                    .card("PCOUNT", "0")
+                    .card("GCOUNT", "1")
+                    .unsigned_convention(16)
+                    .data_i16(&[7]),
+            );
+        }
+        common::file(&hdus)
+    };
+    let xisf = {
+        let pad = "v".repeat(1 << 19);
+        let images = (0..256)
+            .map(|i| {
+                format!(
+                    r#"<Image geometry="1:1:1" sampleFormat="UInt16" location="embedded"><Data encoding="base64">AAA=</Data><FITSKeyword name="U{i:05}" value="1" comment=""/><Reference ref="k0"/><Reference ref="k1"/></Image>"#
+                )
+            })
+            .collect::<String>();
+        common::xisf::Unit::new()
+            .xml(&format!(
+                r#"<FITSKeyword uid="k0" name="LONGSTR" value="'{pad}&amp;'" comment=""/><FITSKeyword uid="k1" name="CONTINUE" value="'{pad}'" comment=""/>{images}"#
+            ))
+            .build()
+    };
+    let (signed, unsigned) = ([7i16], [7u16]);
+    for (what, bytes, samples) in [
+        ("FITS, 256 extensions", fits, SampleSlice::I16(&signed)),
+        ("XISF, 256 chains", xisf, SampleSlice::U16(&unsigned)),
+    ] {
+        let mut reader = astroframe::Reader::seekable(std::io::Cursor::new(&bytes)).expect("opens");
+        let mut document = Document::new();
+        while reader.next_image().expect("advances") {
+            let header = reader.current_header().expect("a header");
+            document.push_header(&header).expect("pushes the header");
+        }
+        drop(reader);
+        assert_eq!(document.images().len(), 256, "{what}");
+        for sink in [SinkKind::Seekable, SinkKind::Sequential] {
+            let plan = options(Format::Xisf).plan(&document);
+            assert!(!plan.is_refused(), "{what}: {}", plan.report());
+            let stated = plan.residency(sink, Supply::Whole).bytes();
+            alloc::reset();
+            let report = if sink == SinkKind::Seekable {
+                let mut writer = plan.seekable(Discard::default()).expect("opens");
+                for _ in 0..256 {
+                    writer.write_image(samples).expect("writes");
+                }
+                writer.finish().expect("finishes").1
+            } else {
+                let mut writer = plan.sequential(std::io::sink()).expect("opens");
+                for _ in 0..256 {
+                    writer.write_image(samples).expect("writes");
+                }
+                writer.finish().expect("finishes").1
+            };
+            let peak = alloc::peak() as u64;
+            eprintln!(
+                "{what} of {} bytes, {sink:?}: unit of {} bytes, peak {peak}, residency {stated}",
+                bytes.len(),
+                report.bytes_written().unwrap_or(0)
+            );
+            assert!(
+                peak <= stated,
+                "{what}, {sink:?}: a peak of {peak} bytes, above the {stated} residency states"
+            );
+        }
     }
 }
 

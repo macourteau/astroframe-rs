@@ -540,6 +540,11 @@ trait Emit {
     fn element(&mut self);
     /// ` name="value"`, the value escaped as an attribute value.
     fn attribute(&mut self, name: &str, value: &str);
+    /// ` name="'value'"`: a character string between quotes, each quote in it doubled, escaped
+    /// as an attribute value. What [`keyword_value`] gives such a keyword, written without
+    /// that copy of it, which for a value at the reader's cap is a mebibyte the writer would
+    /// hold beside its header.
+    fn quoted(&mut self, name: &str, value: &str);
     /// ` name="value"` for a value of numbers and separators, which no escape changes. Counted
     /// without being formatted, so that what a plan allocates does not depend on an image's
     /// dimensions.
@@ -618,7 +623,10 @@ fn keyword_element<E: Emit>(e: &mut E, item: &KeywordItem) {
     let k = &item.keyword;
     open(e, element::FITS_KEYWORD);
     e.attribute("name", k.name());
-    e.attribute("value", &keyword_value(k));
+    match k.value_kind() {
+        ValueKind::CharacterString => e.quoted("value", k.value()),
+        _ => e.attribute("value", &keyword_value(k)),
+    }
     let comment = k.comment().filter(|_| item.comment).unwrap_or("");
     e.attribute("comment", comment);
     e.markup("/>");
@@ -920,6 +928,12 @@ impl Emit for Length {
         self.attribute_len(name, attribute_bytes(value));
     }
 
+    fn quoted(&mut self, name: &str, value: &str) {
+        // A quote is no attribute reference, so each doubled one adds one byte.
+        let quotes = value.bytes().filter(|&b| b == b'\'').count() as u64;
+        self.attribute_len(name, 2 + quotes + attribute_bytes(value));
+    }
+
     fn number(&mut self, name: &str, value: fmt::Arguments<'_>) {
         struct Count(u64);
         impl fmt::Write for Count {
@@ -1048,6 +1062,19 @@ impl Emit for Render<'_> {
         self.out.extend_from_slice(b"=\"");
         escaped(self.out, value, attribute_reference);
         self.out.push(b'"');
+    }
+
+    fn quoted(&mut self, name: &str, value: &str) {
+        self.out.push(b' ');
+        self.out.extend_from_slice(name.as_bytes());
+        self.out.extend_from_slice(b"=\"'");
+        for (k, piece) in value.split('\'').enumerate() {
+            if k > 0 {
+                self.out.extend_from_slice(b"''");
+            }
+            escaped(self.out, piece, attribute_reference);
+        }
+        self.out.extend_from_slice(b"'\"");
     }
 
     fn number(&mut self, name: &str, value: fmt::Arguments<'_>) {

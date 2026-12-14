@@ -123,6 +123,7 @@ fn streamed(source: &Path, options: &WriteOptions, to: &Path) -> usize {
 
 /// `source` read whole by `read_samples`, then written by `write_image`. The baseline is taken
 /// with the samples resident, since they are the caller's: what the bound grades is the writer.
+#[cfg(feature = "libzstd")]
 fn whole(source: &Path, options: &WriteOptions, to: &Path) -> usize {
     let plan = options.plan(&document(source));
     assert!(!plan.is_refused(), "{}", plan.report());

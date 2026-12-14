@@ -2179,8 +2179,12 @@ pub(super) const CONVERSION_SCRATCH: u64 = 256 << 10;
 /// The writer's own state beside the buffers § Streaming and memory names: its positions, the
 /// text of the values it generates, a digest's state, and the card or element being rendered.
 /// *Peak write memory meets the stated target* measured under 2 KiB of it for a unit of one
-/// image, the most under an XISF digest on a seekable sink.
+/// image, the most under an XISF digest on a seekable sink, and 9,321 bytes for 256 images,
+/// whose positions are a list grown by doubling: [`WRITER_STATE_PER_IMAGE`] covers those.
 const WRITER_STATE: u64 = 4 << 10;
+
+/// What an XISF writer's state grows by for each image of the document.
+const WRITER_STATE_PER_IMAGE: u64 = 64;
 
 /// What the writer's buffers are sized from, kept from planning for
 /// [`WritePlan::residency`].
@@ -2374,8 +2378,11 @@ impl Unit {
             .saturating_add(self.header)
             .saturating_add(WRITER_STATE);
         if xisf {
-            // An XISF header is allocated with the preamble before it.
-            bytes = bytes.saturating_add(XISF_PREAMBLE);
+            // An XISF header is allocated with the preamble before it, and the writer keeps
+            // each image's positions to the header it writes.
+            bytes = bytes
+                .saturating_add(XISF_PREAMBLE)
+                .saturating_add(WRITER_STATE_PER_IMAGE.saturating_mul(self.images.len() as u64));
         }
         if xisf && !sequential && (self.compressed || self.checksum) {
             // The reservation the opener writes in the header's place is one allocation, and
@@ -7179,7 +7186,10 @@ mod tests {
     fn h(options: &WriteOptions, document: &Document) -> u64 {
         let plan = super::plan(options, document);
         assert!(plan.unit.header > 0);
-        plan.unit.header + XISF_PREAMBLE + WRITER_STATE
+        plan.unit.header
+            + XISF_PREAMBLE
+            + WRITER_STATE
+            + WRITER_STATE_PER_IMAGE * document.images().len() as u64
     }
 
     #[cfg(any(feature = "fits", feature = "xisf"))]
