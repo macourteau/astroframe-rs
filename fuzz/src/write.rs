@@ -370,9 +370,13 @@ type Walked<'a> = Option<Reader<Seekable<Cursor<&'a [u8]>>>>;
 pub fn transcode(data: &[u8]) -> usize {
     alloc::reset();
     let mut implied = 0usize;
-    let (mut document, samples, mut reader) = describe(data, &mut implied);
-    fetch(&mut reader, &mut document);
-    drop(reader);
+    // The reader goes out of scope with the read half, before the write; a block rather than
+    // `drop`, since a build with no format has a `Reader` that implements no `Drop`.
+    let (document, samples) = {
+        let (mut document, samples, mut reader) = describe(data, &mut implied);
+        fetch(&mut reader, &mut document);
+        (document, samples)
+    };
     let read = alloc::total();
     let read_bound = property_blocks_bound(data.len()).saturating_add(implied);
     assert!(
