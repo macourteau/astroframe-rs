@@ -35,15 +35,18 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # The default set, which is every feature but `libzstd`: what a consumer gets, the
+      # pure-Rust graph. `libzstd` compiles C and has a lane of its own below, so no command
+      # here asks for every feature, which would mean "and compile C".
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Documentation
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --no-deps
         env:
           # Enforces `#![warn(missing_docs)]` and catches broken intra-doc links, which are
           # easy to introduce here: rustdoc reads a specification citation like `[23]` as a
           # link.
           RUSTDOCFLAGS: -D warnings
-      - run: cargo test --locked --all-features
+      - run: cargo test --locked
       # The corpus is 84 GB, lives on one machine, and carries observatory coordinates at
       # full precision. No lane may depend on it. The corpus-backed tests are `#[ignore]`d
       # and read this variable, so the guard is that the variable is never set here.
@@ -60,12 +63,12 @@ jobs:
       # jobs: a separate job buys a second runner and a second full compile for no coverage.
       # They stay named so a failure still says which criterion broke.
       - name: Criterion — peak decode memory, allocation half
-        run: cargo test --locked --all-features --test peak_memory
+        run: cargo test --locked --test peak_memory
       - name: Criterion — fuzz corpus replays on stable
-        run: cargo test --locked --all-features --test fuzz_replay
+        run: cargo test --locked --test fuzz_replay
       # Cheap early warning that packaging works at all: it catches an `exclude` that drops
       # a file the build needs, which no ordinary build ever sees.
-      - run: cargo package --locked --all-features
+      - run: cargo package --locked
 
   build:
     name: Feature powerset
@@ -136,7 +139,7 @@ jobs:
       - name: Every declared example builds
         run: |
           set -eu
-          cargo build --locked --all-features --examples
+          cargo build --locked --examples
           names="$(sed -n '/^\[\[example\]\]/,/^$/s/^name *= *"\(.*\)"/\1/p' Cargo.toml)"
           [ -n "$names" ] || { echo "Cargo.toml declares no example" >&2; exit 1; }
           for name in $names; do
@@ -144,6 +147,47 @@ jobs:
               || { echo "example $name is declared and was not built" >&2; exit 1; }
           done
           echo "every declared example was built"
+
+  # The one feature that compiles C, outside the powerset: it supplies the `Codec::Zstd`
+  # encoder behind an unchanged API, so in the loop it would double the count for one call.
+  # Its round trip decodes libzstd's frames with the `ruzstd` reader under default `Limits`.
+  libzstd:
+    name: libzstd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets --features libzstd -- -D warnings
+      # The whole suite with the feature: the zstd rows of `tests/write_matrix.rs` (9,072 core
+      # units against 6,480 without it), *No zstd frame declares a window above the reader's
+      # cap* in `tests/write_reader_limits.rs`, the `Send + Sync` assertions of
+      # `tests/writer.rs`, the refused-workspace test in `tests/zstd_allocation.rs`, and the
+      # counted context and workspace of `tests/peak_memory_compress.rs`.
+      - run: cargo test --locked --features libzstd
+      # The one exception to the pure-Rust rule cannot grow unseen: the packages under
+      # `zstd`, on every target and with build edges, are exactly these twelve (probed
+      # against `zstd` 0.14.5), and the default graph holds none of the three `zstd` crates.
+      # `libc` and `cfg-if` are in the default graph already, so a difference of the two
+      # graphs would not name them; the subtree does.
+      - name: The libzstd feature adds exactly its graph
+        run: |
+          set -eu
+          want="cc cfg-if find-msvc-tools getrandom jobserver libc pkg-config r-efi shlex zstd zstd-safe zstd-sys"
+          got="$(cargo tree --locked --target all -e normal,build --features libzstd \
+                   --prefix depth --no-dedupe | awk '
+            { d = $0; sub(/[^0-9].*/, "", d); d += 0; line = $0; sub(/^[0-9]+/, "", line)
+              split(line, f, " ") }
+            inside && d <= depth { inside = 0 }
+            f[1] == "zstd" && !inside { inside = 1; depth = d }
+            inside { print f[1] }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+          [ "$got" = "$want" ] || { echo "libzstd's graph is '$got'; expected '$want'" >&2; exit 1; }
+          default="$(cargo tree --locked --target all -e normal,build --prefix none \
+                       | awk '{print $1}' | grep -xE 'zstd|zstd-safe|zstd-sys' || true)"
+          [ -z "$default" ] || { echo "the default graph holds $default" >&2; exit 1; }
+          echo "libzstd adds exactly: $want"
 
   msrv:
     name: MSRV
@@ -170,7 +214,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "false"
-      - run: cargo check --locked --all-features --all-targets
+      # The default set: the `libzstd` call site is a few lines against a crate declaring
+      # 1.64, and is not checked on the floor.
+      - run: cargo check --locked --all-targets
 
   targets:
     name: ${{ matrix.target }}
@@ -208,11 +254,11 @@ jobs:
         run: |
           set -eu
           if [ "${{ matrix.target }}" = "i686-unknown-linux-gnu" ]; then
-            cargo test --locked --all-features --target ${{ matrix.target }} \
+            cargo test --locked --target ${{ matrix.target }} \
               --test normalization --test fits_caps --test write_sizes \
               --test write_roundtrip_memory
           else
-            cargo test --locked --all-features --target ${{ matrix.target }} \
+            cargo test --locked --target ${{ matrix.target }} \
               --test normalization
           fi
 
@@ -519,6 +565,16 @@ jobs:
             [ -z "$hits" ] || { echo "$hits"; fail "$fn in src/write/writer.rs allocates fallibly"; }
           done
 
+          # Cargo's every-feature flag is not the spelling of "everything pure Rust": with
+          # `libzstd` in the manifest it means "and compile C". In the workflows, `tools/`,
+          # `.oss-scanner/`, `CLAUDE.md` and `CONTRIBUTING.md` it appears on the `cargo deny`
+          # lines alone, where the licences and advisories must hold for everything a consumer
+          # can switch on. The pattern is split so that this file does not match itself.
+          flag='--all-''features'
+          hits="$(git ls-files .github/workflows tools .oss-scanner CLAUDE.md CONTRIBUTING.md \
+                  | xargs grep -nF -- "$flag" | grep -vE 'cargo deny '"$flag"' check' || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "$flag outside a cargo deny line"; }
+
           echo "all grep-shaped criteria pass"
 
   deps-greps:
@@ -552,7 +608,7 @@ jobs:
           set -eu
           cargo vendor --locked --versioned-dirs vendor/ >/dev/null
 
-          cargo tree --locked --all-features --edges normal --prefix none --no-dedupe \
+          cargo tree --locked --edges normal --prefix none --no-dedupe \
             | sed 's/ (\*)$//' \
             | awk 'NF>=2 {print $1 "-" substr($2,2)}' \
             | sort -u > normal-graph.txt
@@ -616,7 +672,7 @@ jobs:
   ci-ok:
     name: CI
     runs-on: ubuntu-latest
-    needs: [build-test, build, msrv, targets, deny, greps, deps-greps, tag-matches-manifest]
+    needs: [build-test, build, libzstd, msrv, targets, deny, greps, deps-greps, tag-matches-manifest]
     if: always()
     steps:
       - name: Fail unless every job succeeded or was deliberately skipped

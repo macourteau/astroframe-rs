@@ -41,8 +41,10 @@ nothing.
 
 Feature gates, all on by default: `fits` (hand-rolled, no dependency); `xisf` (`quick-xml`,
 `lz4_flex` with `safe-decode` + `checked-decode`, `flate2` on `miniz_oxide`, `ruzstd`, `base64`);
-`checksum` (`sha1`, `sha2`, `sha3`; inert without `xisf`). With the empty set the crate compiles and
-every constructor returns `Unsupported`.
+`checksum` (`sha1`, `sha2`, `sha3`; inert without `xisf`). Off by default: `libzstd` (`zstd`,
+binding the bundled libzstd, compiled from C), which supplies the zstd encoder of the writer and
+nothing of the reader; this image builds with it. With the empty set the crate compiles and every
+constructor returns `Unsupported`.
 
 ## What the crate promises on hostile input
 
@@ -208,13 +210,13 @@ hashes are in scope only when astroframe hands the dependency input it was suppo
 
 The checkout is at `/src`. The image is offline (`CARGO_NET_OFFLINE=true`) with every dependency of
 the root crate and of `fuzz/` (its own workspace) fetched. Already built: `cargo test --locked
---all-features --all-targets --no-run` and `cargo test --locked --no-default-features --features
+--features libzstd --all-targets --no-run` and `cargo test --locked --no-default-features --features
 read,write,fits,xisf --no-run`. `cargo +nightly fuzz build` (AddressSanitizer) is attempted too; nightly
 drift can make it fail, and that failure is not a finding.
 
-- **Tests.** `cargo test --locked --all-features` runs the suite, and `cargo test --locked
+- **Tests.** `cargo test --locked --features libzstd` runs the suite, every feature on, and `cargo test --locked
   --no-default-features --features read,write,fits,xisf` runs the checksum-off configuration. For one file:
-  `cargo test --locked --all-features --test <name> -- <filter>` (`ls tests/`).
+  `cargo test --locked --features libzstd --test <name> -- <filter>` (`ls tests/`).
   `tests/COVERAGE.md` maps each invariant to its tests.
 - **Overflow.** The test profile has `opt-level = 2` with overflow checks on, so an arithmetic
   overflow panics under `cargo test`. Rerun with `--release` to describe release behaviour

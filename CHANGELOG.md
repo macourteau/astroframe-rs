@@ -110,6 +110,9 @@ release that ships the writer, and the version stays 0.4.1 until then.
   has brought that crate in, and gates the description of an output listed under Added.
 - **The examples live in `examples/read/`** under the names they had, each declared in
   `Cargo.toml`. `cargo run --example 01_header` is unchanged.
+- CI and the local commands build the default set rather than every feature, so no lane but
+  the `libzstd` one compiles C; that lane checks the feature adds exactly the twelve packages
+  under `zstd`. docs.rs builds the default set, which documents every public item.
 
 ### Added
 
@@ -161,7 +164,7 @@ release that ships the writer, and the version stays 0.4.1 until then.
   `require_lossless` is the one strict form; a refused plan's error has the class of its first
   refusal. `WritePlan::residency` bounds what the writer will hold on a `SinkKind` under a
   `Supply`, as a `Residency` class and a byte count. The plan judges the settings (a setting of
-  the other format; a digest without `checksum`; `Codec::Zstd`, which no build encodes; levels,
+  the other format; a digest without `checksum`; `Codec::Zstd` without `libzstd`; levels,
   subblock sizes and the creator statements out of range) and each image's sample format and
   scaling against the target. No function the reader calls changed, so no decoded output
   moves: the suite under `--all-features` and under `fits,xisf` passes as it did.
@@ -320,6 +323,16 @@ release that ships the writer, and the version stays 0.4.1 until then.
   `Property::with_format`; `BlockBytes::new`; `Cfa::new` and `Cfa::with_name`;
   `Resolution::new`; and one setter per parameter of `DisplayFunction`. They validate nothing:
   what a value may hold is the writer's to judge.
+- `Codec::Zstd` written under a `libzstd` feature, off by default and the one feature that
+  compiles C: the optional `zstd` crate, with its Rust allocator shim, binds the bundled
+  libzstd 1.6.0 and stores one frame per subblock at levels 1 to 19, `zstd` and `zstd+sh`.
+  The opener creates libzstd's context before it writes a byte, and a refused allocation libzstd
+  asks for is `Io` with `ErrorKind::OutOfMemory` from the call that asked, the writer poisoned,
+  never the raw fallback. No level sets a window above the reader's default `zstd_window_bytes`.
+  Without the feature a zstd plan is refused at step 2b as before, and every build with `xisf`
+  reads zstd through `ruzstd`. No decoded output moves: the reader is unchanged, and the suite
+  under the default set, under `--features libzstd` and under `read,fits,xisf,checksum` passes
+  as it did, with libzstd's frames reread through `ruzstd`.
 
 ### Documentation
 
@@ -345,6 +358,10 @@ release that ships the writer, and the version stays 0.4.1 until then.
   values.
 - The README and the crate documentation describe block-valued properties, the two fetches and
   the two caps.
+- The library design names `libzstd` as the single exception to the pure-Rust rule, outside the
+  default graph: its three crates and their BSD licences, the optional `zstd` row and its MSRV,
+  `ruzstd` decode-only, the `libzstd` lane, and no C dependency in the default set. The README
+  and the crate documentation describe the feature.
 - The corpus tier fetches every property block in the corpus, reproducing the counts of the
   property-blocks design's § Problem: `corpus::every_property_block_fetches_and_the_counts_hold`.
 

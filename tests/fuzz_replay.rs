@@ -1159,7 +1159,7 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
 /// `#[ignore]`d because it writes to the repository; run it deliberately:
 ///
 /// ```text
-/// cargo test --all-features --test fuzz_replay -- --ignored seed_the_fuzz_corpus
+/// cargo test --test fuzz_replay -- --ignored seed_the_fuzz_corpus
 /// ```
 ///
 /// libFuzzer also writes its own discoveries into these directories during a run. Those are

@@ -56,7 +56,7 @@ examples="${CARGO_TARGET_DIR:-$root/target}/release/examples"
 
 # `--release`, because the examples say so themselves: the debug profile decodes megapixel
 # frames slowly enough to turn a sweep into an afternoon.
-cargo build --release --locked --all-features --examples --manifest-path "$root/Cargo.toml"
+cargo build --release --locked --examples --manifest-path "$root/Cargo.toml"
 
 list="$(mktemp)"
 trap 'rm -f "$list"' EXIT

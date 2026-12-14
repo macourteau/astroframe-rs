@@ -34,11 +34,6 @@ exclude = [
     "/tools",
 ]
 
-# Without this docs.rs builds default features only, and the feature-gated half of the API
-# — every XISF type and the checksum surface — documents as though it does not exist.
-[package.metadata.docs.rs]
-all-features = true
-
 # `fits` and `xisf` say which formats, `read` and `write` which directions. A direction gates
 # its public items; a format gates none and is a run-time answer.
 [features]
@@ -54,7 +49,8 @@ checksum = ["dep:sha1", "dep:sha2", "dep:sha3"]
 # The `Codec::Zstd` encoder, off by default and the one feature that compiles C: the single named
 # exception to the pure-Rust rule. It gates no public item, so it is not in the feature powerset
 # and has a CI lane of its own. Reading zstd needs nothing of it: every `xisf` build decodes
-# zstd through `ruzstd`.
+# zstd through `ruzstd`. docs.rs builds the default set, which documents every public item, so
+# no `[package.metadata.docs.rs]` table asks it for every feature and for a C build with them.
 libzstd = ["write", "xisf", "dep:zstd"]
 
 [dependencies]
@@ -148,7 +144,7 @@ opt-level = 2
 # reads as `0x6afe4`. `debug = 1` is line tables only, which is what a sampling profiler needs
 # and costs no run-time speed.
 #
-#   cargo build --profile profiling --all-features --tests
+#   cargo build --profile profiling --tests
 #   ASTROFRAME_CORPUS=/path/to/corpus samply record \
 #     target/profiling/deps/decode_throughput-<hash> --ignored --nocapture
 [profile.profiling]

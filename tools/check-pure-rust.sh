@@ -13,7 +13,11 @@
 # lane that exists for another reason is not the same as the check, and it names no package
 # when it goes red.
 #
-# What is checked, over the non-dev graph:
+# What is checked, over the non-dev graph of the default feature set, which is the rule's
+# scope: `libzstd`, off by default, is its one named exception. That feature compiles libzstd
+# from C through `zstd-sys` and `cc`, and its packages are graded by name in the `libzstd`
+# lane of `.github/workflows/ci.yml`, which fails when the exception grows. So no command here
+# turns every feature on, and the default graph is graded by name below.
 #
 #   1. No package declares `links`. That key is the definitive marker of native library
 #      linkage; `libz-sys`, reached by `flate2`'s C backends, carries `links = "z"`.
@@ -74,9 +78,9 @@ tree="$(mktemp)"
 meta="$(mktemp)"
 trap 'rm -f "$tree" "$meta"' EXIT
 
-cargo tree --locked --all-features --target all --edges normal,build \
+cargo tree --locked --target all --edges normal,build \
     --prefix depth --no-dedupe --manifest-path "$manifest" > "$tree"
-cargo metadata --format-version 1 --all-features --locked --manifest-path "$manifest" > "$meta"
+cargo metadata --format-version 1 --locked --manifest-path "$manifest" > "$meta"
 
 python3 - "$tree" "$meta" "$mode" <<'PYTHON'
 import json

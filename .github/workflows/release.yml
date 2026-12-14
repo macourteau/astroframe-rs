@@ -101,7 +101,7 @@ jobs:
       # runs and passes, or the release stops.
       - name: Test the commit being published
         if: steps.tagged.outputs.exists == 'false'
-        run: cargo test --locked --all-features
+        run: cargo test --locked
 
       # Trusted Publishing over OIDC: no registry token is stored anywhere. Note the
       # bootstrap caveat above — a crate that does not yet exist on crates.io cannot be
@@ -114,7 +114,7 @@ jobs:
         if: steps.tagged.outputs.exists == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked --all-features
+        run: cargo publish --locked
 
       # Tagged only after the publish succeeds. A tag for a version that is not on the
       # registry is the confusing half-state; a publish with no tag is trivially fixed.

@@ -19,14 +19,37 @@ Every one of these runs locally, and CI runs the same things. CI is confirmation
 discovery.
 
 ```sh
+# The default set is every feature but `libzstd`, the one that compiles C, so these commands
+# name no feature. Turning every feature on would mean "and compile C", and only the
+# `cargo deny` line below does it.
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 
 # `missing_docs` and broken intra-doc links are both errors in CI, and neither clippy nor the
 # doctests reach them — only rustdoc does. Specification citations are what break this: a
 # reference written `[23]` reads to rustdoc as a link to an item named `23`.
-RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
+```
+
+For anything touching the zstd encoder, also run the `libzstd` lane, the only commands that
+need a C compiler:
+
+```sh
+cargo clippy --locked --all-targets --features libzstd -- -D warnings
+cargo test --locked --features libzstd
+
+# The packages under `zstd`, every target and build edges included, must be exactly
+# `cc cfg-if find-msvc-tools getrandom jobserver libc pkg-config r-efi shlex zstd zstd-safe
+# zstd-sys`, and the default graph must print nothing for the second command.
+cargo tree --locked --target all -e normal,build --features libzstd --prefix depth --no-dedupe \
+  | awk '{ d = $0; sub(/[^0-9].*/, "", d); d += 0; line = $0; sub(/^[0-9]+/, "", line)
+           split(line, f, " ") }
+         inside && d <= depth { inside = 0 }
+         f[1] == "zstd" && !inside { inside = 1; depth = d }
+         inside { print f[1] }' | sort -u | tr '\n' ' '
+cargo tree --locked --target all -e normal,build --prefix none \
+  | awk '{print $1}' | grep -xE 'zstd|zstd-safe|zstd-sys'
 ```
 
 For anything touching features, the numeric path, or packaging, also run:
@@ -60,10 +83,10 @@ done
 # and the check silently runs on the wrong compiler. That is a *false pass*.
 rustup toolchain install 1.88 --profile minimal
 RT=~/.rustup/toolchains/1.88-$(rustc -vV | sed -n 's/^host: //p')/bin
-RUSTC=$RT/rustc $RT/cargo check --locked --all-features --all-targets
+RUSTC=$RT/rustc $RT/cargo check --locked --all-targets
 
 cargo deny --all-features check licenses
-cargo package --locked --all-features
+cargo package --locked
 ```
 
 ## Tests and fixtures

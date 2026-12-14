@@ -318,7 +318,7 @@ fn native_samples_match_fitsrs_on_a_sequential_source() {
 /// errors a synthetic fixture cannot, because a fixture is built by the same understanding it
 /// tests.
 ///
-/// Run with `ASTROFRAME_CORPUS=/path/to/corpus cargo test --all-features -- --ignored
+/// Run with `ASTROFRAME_CORPUS=/path/to/corpus cargo test -- --ignored
 /// --nocapture`.
 #[test]
 #[ignore = "corpus tier: developer-invoked, needs ASTROFRAME_CORPUS"]

@@ -98,7 +98,10 @@ Apache-2.0's explicit patent grant among them. The dependency graph
 does not constrain the choice either way: `quick-xml`, `lz4_flex` and `ruzstd` are MIT-only,
 and MIT's terms are satisfiable under Apache-2.0 distribution; every other runtime
 dependency is already dual-licensed this way (§ Dependencies). The `deny` lane
-(§ Operations) enforces both halves ship.
+(§ Operations) enforces both halves ship. The `libzstd` feature's three crates, `zstd` and
+`zstd-safe` under BSD-3-Clause and `zstd-sys` under BSD-3-Clause AND BSD-2-Clause for the
+libzstd C source it bundles, are outside the default graph: a consumer who switches the feature
+on takes their notices with the binary, and the `deny` lane checks every feature.
 
 ## Technical Plan
 
@@ -2131,8 +2134,11 @@ enforcement mechanism for invariant I5 and the second enforcement path for I4.
 Verified current on 2026-08-18. The FITS reader is hand-rolled and has **no** runtime
 dependency; every crate below serves XISF.
 
-**Every runtime dependency is pure Rust, and that is a requirement rather than an
-observation.** The reason is the cross-compilation story: a graph with no C in it builds for
+**The default feature set is pure Rust, and that is a requirement rather than an
+observation. `libzstd` is the single named exception:** off by default, it binds libzstd, C
+compiled by `zstd-sys`, for the writer's `Codec::Zstd` encoder alone, and is not offered on
+`wasm32` ([the write design](2026-12-12-astroframe-write.md), § Dependencies, owns the
+decision). The reason is the cross-compilation story: a graph with no C in it builds for
 any target the Rust toolchain supports with no host toolchain, no `cc`, no build script that
 shells out, and no per-target packaging. That is what makes the `i686` and `wasm32` target
 lanes cheap enough to run on every push, and those lanes are in turn what keeps
@@ -2141,7 +2147,9 @@ for `x86_64-*`, `aarch64-*`, SSE2 `i686-*` and `wasm32-*`, and a guarantee scope
 targets nobody builds for is a guarantee nobody checks.
 
 Two rows below are decided by this rule and would otherwise read differently: `flate2`'s
-`rust_backend` over its C backends, and `ruzstd` over the far faster `zstd` bindings. Both
+`rust_backend` over its C backends, and `ruzstd` over the far faster `zstd` bindings for
+decoding. `ruzstd` stays decode-only: the `zstd` row encodes, under `libzstd`, and no build
+decodes through it. Both
 cost throughput — § Streaming's measured profile puts roughly 83% of a compressed decode
 inside those two crates — and the trade is deliberate. A consumer that needs the C codecs'
 speed more than it needs the target list should say so, and that is a change to this
@@ -2155,6 +2163,7 @@ section, not a local substitution in `Cargo.toml`.
 | `ruzstd` | MIT | `zstd` decompression, decode-only and pure Rust. `default-features = false` plus `std`: its default set enables `hash`, which pulls `twox-hash` — the very dependency the `lz4_flex` line sheds. Its `dict_builder` feature is also left off; that module is the one place in the whole graph that does floating-point arithmetic. It sets this crate's MSRV | `xisf` |
 | `base64` | MIT/Apache-2.0 | `embedded` blocks in Base64. `default-features = false` and `std`, which keeps its hand-written SIMD path out of the build: this crate does not put SIMD `unsafe` on an attacker-reachable decode path to save microseconds. Confirm the exact feature name against the pinned manifest. The Base16 alternative needs no dependency at all | `xisf` |
 | `sha1`, `sha2`, `sha3` | MIT/Apache-2.0 | block checksum verification | `checksum` |
+| `zstd` | BSD-3-Clause; `zstd-sys`, the bundled libzstd, BSD-3-Clause AND BSD-2-Clause | **Optional**, the zstd *encoder* of the writer and nothing of the reader: `zstd = { version = "0.14", optional = true, default-features = false, features = ["with-rust-allocator"] }`. Dropping the default set sheds the legacy decoders and the dictionary builder; `with-rust-allocator` routes libzstd's context and workspace through the Rust global allocator. The one C dependency, outside the default graph | `libzstd` |
 | `thiserror` | MIT/Apache-2.0 | error derives | always |
 | `fitsrs` | Apache-2.0/MIT | **dev-dependency only** — an independent FITS decoder to differential-test against | — |
 
@@ -2191,13 +2200,14 @@ line comments first. The argument for why these constructs are banned is written
 module that must not use them, so a grep over raw source flags its own rationale, and the
 only way to keep the lane green would be to delete the explanation.
 
-Versions are pinned in `Cargo.toml`, not here. No C dependency anywhere — that is
-deliberate; a cfitsio binding was rejected partly because it lists Windows MSVC as
-unsupported.
+Versions are pinned in `Cargo.toml`, not here. No C dependency in the default feature set —
+that is deliberate; a cfitsio binding was rejected partly because it lists Windows MSVC as
+unsupported. The `libzstd` feature is the one exception, named above.
 
-**Crate layout: one crate, five cargo features, all on by default.** `read` and `write`
-name the directions, `fits` and `xisf` the formats, and `checksum` the XISF block
-verification. A direction gates its public items; a format gates none and is a run-time
+**Crate layout: one crate, five cargo features on by default and a sixth off.** `read` and
+`write` name the directions, `fits` and `xisf` the formats, and `checksum` the XISF block
+verification. `libzstd`, off, supplies the zstd encoder behind an unchanged API, so it gates
+no public item and stays outside the feature powerset with a CI lane of its own. A direction gates its public items; a format gates none and is a run-time
 answer, `Unsupported` ([the write design](2026-12-12-astroframe-write.md), § Features and
 packaging, owns the table). Not `astroframe-fits` + `astroframe-xisf` behind a
 facade. The decisive argument is invariant I1 itself: the normalization primitive
@@ -2219,6 +2229,7 @@ syntax, not inherited from any consumer**:
 | `quick-xml` 0.41 | 1.79 |
 | `base64` 0.23, `thiserror` 2.0 | 1.71 |
 | `flate2` 1.1 | 1.67 |
+| `zstd` 0.14, `zstd-safe` 8.4, `zstd-sys` 2.2 (`libzstd` only) | 1.64 |
 
 The maximum is **1.88**, set by the crate's own use of let-chains — `if let … && let …` and
 `if let … && <bool>`, which edition 2024 stabilizes only from 1.88. The table lists the
@@ -2268,6 +2279,7 @@ stage carries grep-shaped checks, and few libraries this size fuzz.
 | --- | --- | --- |
 | `build-test` | every push | `cargo fmt --check`, `cargo clippy -D warnings`, rustdoc with `-D warnings`, and `cargo test` — the exhaustive normalization tests, the full adversarial suite, the allocation half of the peak-memory criterion, and the committed fuzz corpus replayed on stable. Then `cargo package`, which catches an `exclude` that drops a file the build needs |
 | `build` | every push | The feature powerset: all 32 combinations, from the generated loop, each linted with `--all-targets`, so the examples are compiled with `-D warnings` in every configuration that has them. Then what the powerset compiles and never runs: the tests without `checksum`, without `read`, and without a format; rustdoc with each direction off; the `lz4_flex` encoder feature following `write` in a tree without dev edges; and a binary built for every declared example |
+| `libzstd` | every push | The one feature outside the powerset, and the one that compiles C: clippy and the test suite with `--features libzstd`, which writes zstd and rereads it through `ruzstd`, and a check that the feature adds exactly the twelve packages under `zstd` to the graph. Every other lane builds the default set, so none of them compiles C |
 | `msrv` | every push | `cargo check` on the floor the manifest declares, read *from* the manifest so the two cannot disagree |
 | `targets` | every push | The exhaustive numeric tests on **32-bit** (`i686`, exercising the `usize` narrowing) and on `wasm32` (the NaN carve-out). Without it the bit-exactness guarantee is only ever proved on whichever architecture CI happens to run |
 | `greps` | every push | The grep-shaped criteria over tracked files — banned constructs, fixture coordinates, machine-local paths, derived names, no committed frame, no redistributed specification, and a `use` of any format module inside `src/normalize.rs`, without which invariant I1's "mechanical enforcement" is enforcement by review |
