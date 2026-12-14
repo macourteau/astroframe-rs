@@ -22,9 +22,16 @@ pub(crate) fn subblock(bytes: u64, size: Option<u64>, at: u64) -> u64 {
 
 /// The encoders of one unit, with the state that outlives a subblock: libzstd's compression
 /// context, which the opener creates before it writes a byte and every zstd subblock of the
-/// unit reuses. zlib and LZ4 keep nothing between calls.
+/// unit reuses, and the zlib compressor, created at the first zlib subblock and reset for each
+/// later one at the same level. LZ4 keeps nothing between calls.
+///
+/// The zlib compressor's state is a few hundred kilobytes whatever the subblock's length, so a
+/// fresh one per subblock made a block cut every 7 bytes allocate that state once per 7 bytes
+/// (the `write_xisf_block` fuzz target found it). Reset, it is allocated once, and a reset
+/// stream compresses as a new one does.
 pub(crate) struct Encoder {
     zstd: Option<Zstd>,
+    zlib: Option<(u32, flate2::Compress)>,
 }
 
 impl Encoder {
@@ -36,7 +43,7 @@ impl Encoder {
             Some(level) => Zstd::new(level)?,
             None => None,
         };
-        Ok(Encoder { zstd })
+        Ok(Encoder { zstd, zlib: None })
     }
 
     /// `input`, one subblock, compressed under `codec` at the resolved `level` into `out`, the
@@ -57,7 +64,7 @@ impl Encoder {
         out: &mut [u8],
     ) -> io::Result<Option<usize>> {
         let length = match codec {
-            Codec::Zlib => level.and_then(|level| zlib(level, input, out)),
+            Codec::Zlib => level.and_then(|level| zlib(&mut self.zlib, level, input, out)),
             Codec::Lz4 => lz4_flex::block::compress_into(input, out).ok(),
             Codec::Zstd => match (&mut self.zstd, level) {
                 (Some(zstd), Some(level)) => zstd.compress(level, input, out)?,
@@ -69,12 +76,27 @@ impl Encoder {
 }
 
 /// The zlib stream of §10.6.4, header and Adler-32 trailer included, from `flate2` on the
-/// `miniz_oxide` backend the reader inflates with. A stream that does not end inside `out` has
-/// not shrunk the subblock.
-fn zlib(level: i32, input: &[u8], out: &mut [u8]) -> Option<usize> {
+/// `miniz_oxide` backend the reader inflates with, through the unit's compressor in `held`. A
+/// stream that does not end inside `out` has not shrunk the subblock.
+fn zlib(
+    held: &mut Option<(u32, flate2::Compress)>,
+    level: i32,
+    input: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
     use flate2::{Compress, Compression, FlushCompress, Status};
     let level = u32::try_from(level).ok()?;
-    let mut encoder = Compress::new(Compression::new(level), true);
+    let encoder = match held {
+        Some((at, encoder)) if *at == level => {
+            encoder.reset();
+            encoder
+        }
+        _ => {
+            &mut held
+                .insert((level, Compress::new(Compression::new(level), true)))
+                .1
+        }
+    };
     match encoder.compress(input, out, FlushCompress::Finish) {
         Ok(Status::StreamEnd) => usize::try_from(encoder.total_out()).ok(),
         Ok(Status::Ok | Status::BufError) | Err(_) => None,
@@ -179,6 +201,26 @@ mod tests {
             .read_to_end(&mut out)
             .expect("a zlib stream");
         out
+    }
+
+    /// One unit's zlib compressor, reset between subblocks and replaced when the level changes,
+    /// writes each subblock as a compressor made for it alone does.
+    #[test]
+    fn a_reset_zlib_compressor_writes_what_a_new_one_writes() {
+        let smooth: Vec<u8> = (0..4096u32).map(|i| (i / 9) as u8).collect();
+        let subblocks = [&smooth[..1000], &smooth[1000..1700], &smooth[1700..]];
+        let mut encoder = Encoder::new(None).expect("no context");
+        for level in [6, 6, 1, 9, 9] {
+            for input in subblocks {
+                let (mut held, mut fresh) = (vec![0u8; 8192], vec![0u8; 8192]);
+                let n = encoder
+                    .compress(Codec::Zlib, Some(level), input, &mut held)
+                    .expect("no allocation is refused")
+                    .expect("smooth bytes shrink");
+                let m = compress(Codec::Zlib, Some(level), input, &mut fresh).expect("shrinks");
+                assert_eq!(held[..n], fresh[..m], "level {level}");
+            }
+        }
     }
 
     /// The recorded size cuts every `size` bytes, the last subblock shorter, a boundary inside
