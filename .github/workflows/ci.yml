@@ -58,12 +58,16 @@ jobs:
             exit 1
           fi
           echo "ASTROFRAME_CORPUS is unset, as required"
-      # These two are strict subsets of the `cargo test`
-      # above, which already builds and runs both binaries, so they are steps rather than
-      # jobs: a separate job buys a second runner and a second full compile for no coverage.
+      # These are strict subsets of the `cargo test` above, which already builds and runs
+      # their binaries, so they are steps rather than jobs: a separate job buys a second
+      # runner and a second full compile for no coverage.
       # They stay named so a failure still says which criterion broke.
       - name: Criterion — peak decode memory, allocation half
         run: cargo test --locked --test peak_memory
+      - name: Criterion — peak write memory, allocation half
+        run: cargo test --locked --test peak_memory_write --test peak_memory_compress
+      - name: Criterion — every written header parses under an independent XML parser
+        run: cargo test --locked --test write_xml_independent
       - name: Criterion — fuzz corpus replays on stable
         run: cargo test --locked --test fuzz_replay
       # Cheap early warning that packaging works at all: it catches an `exclude` that drops
