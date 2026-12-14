@@ -10,9 +10,10 @@
 //! same tuple in the same order, and on an XISF copy every property no finding names, at its
 //! scope and in order, and every image attribute.
 //!
-//! An XISF document holding a block-valued property is a configuration this version's XISF
-//! writer does not write, whose opener returns `Unsupported`; the oracle reports such an input
-//! as [`Copied::Unwritten`] instead of copying it.
+//! Every block-valued property is fetched by the reader that described it before the plan is
+//! made, the source's and the copy's alike, and compares by its bytes, dimensions and byte
+//! order. A block the reader does not hand over stays a description, which the plan reports
+//! `NotWritten`, `ValueUnavailable`, a listed case.
 //!
 //! It names only the crate's public API, so `tests/copy_lenient_replay.rs` includes this file
 //! by path and replays the committed corpus through it on stable.
@@ -22,7 +23,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
     Cause, Conformance, DecodeOptions, Document, Effect, Finding, Format, Header, ImageSpec,
-    Keyword, Property, PropertyValue, Samples, Scaling, Subject, ValueKind, WriteOptions,
+    Keyword, Property, PropertyValue, Reader, Samples, Scaling, Seekable, Subject, ValueKind,
+    WriteOptions,
 };
 
 /// What [`check`] did with an input.
@@ -30,10 +32,9 @@ use astroframe::{
 pub enum Copied {
     /// No position the reader accepts: nothing to copy.
     Nothing,
-    /// An XISF document this version's XISF writer does not write: block-valued properties.
-    Unwritten,
-    /// The copy was written and reread as the document.
-    Positions(usize),
+    /// The copy of this many positions, and of this many fetched property blocks, was written
+    /// and reread as the document.
+    Positions { positions: usize, blocks: usize },
 }
 
 /// The cards the writer renders from the image: a caller's copy states a fact, and the copy's
@@ -129,7 +130,13 @@ fn property(
     Option<String>,
 ) {
     let value = match p.value() {
-        PropertyValue::Text(text) => Some(text.to_string()),
+        PropertyValue::Text(text) => Some(format!("text {text}")),
+        PropertyValue::Bytes(b) => Some(format!(
+            "bytes {:?} {:?} {:02x?}",
+            b.dimensions(),
+            b.byte_order(),
+            b.as_slice()
+        )),
         _ => None,
     };
     (
@@ -176,19 +183,6 @@ fn attributes(spec: &ImageSpec, bounds: bool) -> String {
     )
 }
 
-/// What this version's XISF writer does not write: a block-valued property at any scope.
-fn unwritten_xisf(document: &Document) -> bool {
-    let block = |list: &[Property]| {
-        list.iter()
-            .any(|p| matches!(p.value(), PropertyValue::Block(_) | PropertyValue::Bytes(_)))
-    };
-    block(document.properties())
-        || document
-            .images()
-            .iter()
-            .any(|spec| block(spec.properties()))
-}
-
 /// A keyword as the reread compares it.
 fn tuple(k: &Keyword) -> (String, String, ValueKind, Option<String>) {
     (
@@ -222,12 +216,15 @@ fn pair(header: &Header) -> Option<(u64, u64)> {
     }
 }
 
-/// Every position of `data` the reader accepts, as `options` reads it: its header and samples.
-/// A position it declines, or whose samples it refuses, is not accepted; an error walking the
-/// file ends the walk.
-fn accepted(data: &[u8], options: DecodeOptions) -> Vec<(Header, Samples)> {
+/// The reader [`accepted`] walks, kept to fetch the blocks its headers describe.
+type Walked<'a> = Option<Reader<Seekable<Cursor<&'a [u8]>>>>;
+
+/// Every position of `data` the reader accepts, as `options` reads it: its header and samples,
+/// and the reader. A position it declines, or whose samples it refuses, is not accepted; an
+/// error walking the file ends the walk.
+fn accepted(data: &[u8], options: DecodeOptions) -> (Vec<(Header, Samples)>, Walked<'_>) {
     let Ok(mut reader) = options.seekable(Cursor::new(data)) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut out: Vec<(Header, Samples)> = Vec::new();
     while matches!(reader.next_image(), Ok(true)) {
@@ -238,7 +235,7 @@ fn accepted(data: &[u8], options: DecodeOptions) -> Vec<(Header, Samples)> {
             .first()
             .is_some_and(|(h, _)| h.format() != header.format())
         {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         if header.decline_reason().is_some() {
             continue;
@@ -247,12 +244,31 @@ fn accepted(data: &[u8], options: DecodeOptions) -> Vec<(Header, Samples)> {
             out.push((header, samples));
         }
     }
-    out
+    (out, Some(reader))
+}
+
+/// Every block-valued property of `document` replaced by the bytes `reader` fetches for it, at
+/// each scope; one the reader does not hand over keeps its description.
+fn fetched(reader: &mut Walked<'_>, document: &mut Document) {
+    let Some(reader) = reader else {
+        return;
+    };
+    let mut fetch = |list: &mut [Property]| {
+        for p in list {
+            if let Some(Ok(bytes)) = p.value().as_block().map(|b| reader.read_property_block(b)) {
+                *p = p.clone().with_bytes(bytes);
+            }
+        }
+    };
+    fetch(document.properties_mut());
+    for spec in document.images_mut() {
+        fetch(spec.properties_mut());
+    }
 }
 
 /// The oracle. Panics, naming the broken clause, when the copy of `data` breaks criterion 58.
 pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
-    let positions = accepted(data, *options);
+    let (positions, mut source) = accepted(data, *options);
     if positions.is_empty() {
         return Copied::Nothing;
     }
@@ -262,10 +278,13 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             panic!("position {i} the reader accepts does not describe: {error}");
         }
     }
+    fetched(&mut source, &mut document);
+    let blocks = std::iter::once(document.properties())
+        .chain(document.images().iter().map(|s| s.properties()))
+        .flatten()
+        .filter(|p| p.value().as_bytes().is_some())
+        .count();
     let format = positions[0].0.format();
-    if format == Format::Xisf && unwritten_xisf(&document) {
-        return Copied::Unwritten;
-    }
     let write = WriteOptions::new(format)
         .with_conformance(Conformance::Lenient)
         .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
@@ -339,7 +358,7 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         Err(error) => panic!("finish fails: {error}"),
     };
 
-    let reread = accepted(&bytes, *options);
+    let (reread, mut copy) = accepted(&bytes, *options);
     assert_eq!(reread.len(), positions.len(), "the copy's positions");
     let mut again = Document::new();
     for (i, ((h0, s0), (h1, s1))) in positions.iter().zip(&reread).enumerate() {
@@ -352,6 +371,7 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             panic!("the copy's position {i} does not describe: {error}");
         }
     }
+    fetched(&mut copy, &mut again);
     // FITS: the writer owns the structural cards. XISF: no card is the writer's, and the
     // document keywords reread under every image, after its own.
     let owned = |k: &Keyword| format == Format::Fits && owned(k);
@@ -419,5 +439,8 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             );
         }
     }
-    Copied::Positions(positions.len())
+    Copied::Positions {
+        positions: positions.len(),
+        blocks,
+    }
 }

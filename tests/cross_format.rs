@@ -60,6 +60,27 @@ fn read(bytes: &[u8]) -> Vec<Position> {
     out
 }
 
+/// [`read`], and the document the header constructors give its positions, every property
+/// block fetched by the reader that described it, as a copy is made (§ Same-format copies).
+fn described(bytes: &[u8]) -> (Vec<Position>, Document) {
+    let positions = read(bytes);
+    let mut reader = Reader::seekable(Cursor::new(bytes.to_vec())).expect("reads");
+    let mut document = Document::new();
+    while reader.next_image().expect("walks") {
+        let header = reader.current_header().expect("a header");
+        document.push_header(&header).expect("a decodable position");
+    }
+    reader
+        .read_property_blocks(document.properties_mut())
+        .expect("fetches");
+    for image in document.images_mut() {
+        reader
+            .read_property_blocks(image.properties_mut())
+            .expect("fetches");
+    }
+    (positions, document)
+}
+
 fn time() -> std::time::SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_700_000_000)
 }
@@ -87,8 +108,7 @@ fn cross_under(
     adjust: impl FnOnce(&mut Document),
     what: &str,
 ) -> (WritePlan, Vec<u8>) {
-    let positions = read(source);
-    let mut document = describe(&positions);
+    let (positions, mut document) = described(source);
     adjust(&mut document);
     let plan = options.plan(&document);
     assert!(!plan.is_refused(), "{what}: {}", plan.report());
@@ -647,8 +667,8 @@ fn keyword_tuples_cross_both_copies_and_both_double_crossings() {
 }
 
 /// An XISF unit stating every attribute this writer writes away from its default, keywords,
-/// image properties, and `Metadata` holding a property of its own beside the generated ones a
-/// source carries.
+/// image properties, block-valued ones attached and inline among them, and `Metadata` holding a
+/// property of its own beside the generated ones a source carries.
 fn stating_xisf() -> Vec<u8> {
     let template = concat!(
         r#"<Image geometry="2:1:3" sampleFormat="UInt16" bounds="0:4095" colorSpace="RGB" "#,
@@ -656,6 +676,8 @@ fn stating_xisf() -> Vec<u8> {
         r#"uuid="0b2e4f6a-0000-4000-8000-000000000001" {loc}>"#,
         r#"<Property id="Instrument:Camera:Gain" type="Float32" value="1.5"/>"#,
         r#"<Property id="Instrument:Camera:Name" type="String">cam</Property>"#,
+        r#"<Property id="Pipeline:Curve" type="UI16Vector" length="3" byteOrder="big" {loc1}/>"#,
+        r#"<Property id="Pipeline:State" type="String" comment="opaque" location="inline:hex">6d3331</Property>"#,
         r#"<FITSKeyword name="EXPTIME" value="300" comment="s"/>"#,
         r#"<FITSKeyword name="OBJECT" value="'M31'" comment="target"/>"#,
         r#"<FITSKeyword name="HISTORY" value="" comment="calibrated"/>"#,
@@ -674,7 +696,10 @@ fn stating_xisf() -> Vec<u8> {
     let levels: Vec<u16> = (0..6).map(|v| v * 700).collect();
     Unit::new()
         .xml(metadata)
-        .attached(template, le(&levels, u16::to_le_bytes))
+        .attached_blocks(
+            template,
+            vec![le(&levels, u16::to_le_bytes), vec![0, 1, 0, 2, 0, 3]],
+        )
         .build()
 }
 
@@ -688,7 +713,8 @@ fn generated(id: &str) -> bool {
 
 /// XISF to XISF: everything a `Header` reports crosses untouched, less the generated `Metadata`
 /// properties, whose copies are each one `Note`, `WriterOwned`; the caller and no converter
-/// supply anything. Block values cross once the opener writes property blocks (B-S4).
+/// supply anything. A block value crosses as its bytes, dimensions and byte order, fetched on
+/// each side.
 #[test]
 fn an_xisf_copy_crosses_everything_a_header_reports() {
     let source = stating_xisf();
@@ -715,24 +741,31 @@ fn an_xisf_copy_crosses_everything_a_header_reports() {
     assert_eq!(b.resolution(), a.resolution());
     assert_eq!(b.display_function(), a.display_function());
     assert_eq!(tuples(b.keywords()), tuples(a.keywords()));
-    let properties = |h: &Header| -> Vec<String> {
-        h.properties()
+    let properties = |bytes: &[u8]| -> Vec<String> {
+        let document = described(bytes).1;
+        let images = document.images().iter().flat_map(|s| s.properties());
+        document
+            .properties()
             .iter()
+            .chain(images)
             .filter(|p| !generated(p.id()))
             .map(|p| {
                 format!(
-                    "{} {:?} {:?} {:?} {:?}",
+                    "{} {:?} {:?} {:?} {:?} {:?}",
                     p.id(),
                     p.scope(),
                     p.property_type(),
                     p.value(),
+                    p.format(),
                     p.comment()
                 )
             })
             .collect()
     };
-    assert_eq!(properties(b), properties(a));
-    assert_eq!(properties(a).len(), 3);
+    let crossed = properties(&source);
+    assert_eq!(properties(&bytes), crossed);
+    assert_eq!(crossed.len(), 5);
+    assert_eq!(crossed.iter().filter(|p| p.contains("Bytes(")).count(), 2);
     assert_crossed_samples(&to.native, &from.native, "XISF to XISF");
     let notes: Vec<_> = with(&plan, Effect::Note, Some(Cause::WriterOwned))
         .into_iter()
@@ -823,6 +856,8 @@ fn xisf_to_fits_carries_samples_and_keywords_and_reports_the_rest() {
     want.extend([
         (Some(0), "property Instrument:Camera:Gain".to_owned()),
         (Some(0), "property Instrument:Camera:Name".to_owned()),
+        (Some(0), "property Pipeline:Curve".to_owned()),
+        (Some(0), "property Pipeline:State".to_owned()),
         (None, "property XISF:Title".to_owned()),
     ]);
     let mut got = lost.clone();

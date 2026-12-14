@@ -881,6 +881,73 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
             )
             .build(),
     ));
+    // The block-valued rows a copy reaches: a block in each location, big-endian ones of one
+    // and of two bytes, a matrix and a compressed one, and the rows `Conformance` moves for a
+    // block (a `String` block that is not UTF-8 or holds 0x00, a zero-length one, one under a
+    // scalar type, one under a type the specification does not define), beside a block in
+    // `Metadata`, whose namespace is the last of them.
+    let packed = zlib(&shuffle(&(0u8..32).collect::<Vec<u8>>(), 2));
+    let blocks = [
+        PropertyBlock::new(
+            r#"id="Pipeline:Big" type="UI16Vector" length="3" byteOrder="big""#,
+            &[0, 1, 0, 2, 0, 3],
+            Stored::Attachment,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Bytes" type="UI8Vector" length="3" byteOrder="big""#,
+            &[9, 8, 7],
+            Stored::InlineBase64,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Matrix" type="UI8Matrix" rows="2" columns="2""#,
+            &[1, 2, 3, 4],
+            Stored::EmbeddedHex,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Packed" type="UI16Vector" length="16" compression="zlib+sh:32:2""#,
+            &packed,
+            Stored::Attachment,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Latin" type="String""#,
+            &[0x63, 0xe9],
+            Stored::InlineHex,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Nul" type="String""#,
+            &[0x61, 0, 0x62],
+            Stored::EmbeddedBase64,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Empty" type="String""#,
+            &[],
+            Stored::InlineBase64,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Scalar" type="Float64""#,
+            &1.5f64.to_le_bytes(),
+            Stored::Attachment,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Custom" type="Custom" rows="1" columns="3""#,
+            &[5, 6, 7],
+            Stored::InlineBase64,
+        ),
+    ];
+    seeds.push((
+        "xisf/copy-lenient-blocks".into(),
+        Unit::new()
+            .xml(&format!(
+                r#"<Metadata><Property id="Pipeline:Thumbnail" type="UI8Vector" length="4" location="inline:base64">{}</Property></Metadata>"#,
+                base64(&[1, 2, 3, 4])
+            ))
+            .image_with_properties(
+                r#"geometry="4:3:1" sampleFormat="UInt16""#,
+                le_u16(&common::xisf::samples()),
+                &blocks,
+            )
+            .build(),
+    ));
 
     // **Property blocks**, for `xisf_property_blocks`. A mutator assembles none of these from
     // nothing: a `type` naming a block, a `location` whose form agrees with where the bytes

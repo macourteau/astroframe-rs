@@ -1316,17 +1316,6 @@ mod write {
         Ok((document, images))
     }
 
-    /// What this version's opener refuses on an XISF target that the plan does not: a property
-    /// block, which a later step writes.
-    fn awaits_property_blocks(document: &Document) -> bool {
-        let block = |p: &astroframe::Property| matches!(p.value(), PropertyValue::Bytes(_));
-        document.properties().iter().any(block)
-            || document
-                .images()
-                .iter()
-                .any(|image| image.properties().iter().any(block))
-    }
-
     fn subject_kind(subject: Subject<'_>) -> &'static str {
         match subject {
             Subject::Samples => "samples",
@@ -1403,9 +1392,6 @@ mod write {
                         );
                     }
                 }
-                (false, Err(astroframe::Error::Unsupported(_)))
-                    if options.format == Format::Xisf
-                        && awaits_property_blocks(plan.document()) => {}
                 (false, Err(e)) => fail(
                     tally,
                     format!("not refused, and the write is {}", class(&e)),
@@ -1418,9 +1404,7 @@ mod write {
             return;
         }
         let Some(bytes) = outputs.first() else {
-            tally.count(format!(
-                "{name}: not written by this version's opener (B-S4)"
-            ));
+            tally.count(format!("{name}: not written"));
             return;
         };
         if outputs.iter().any(|other| other != bytes) {
