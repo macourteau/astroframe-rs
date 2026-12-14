@@ -1431,6 +1431,20 @@ fn write_seeds() -> Vec<(&'static str, String, Vec<u8>)> {
             .bytes(&[0, 0, 0, 0, 0, 0, 0])
             .0,
     ));
+    // BZERO = 1e300, which the writer states in exponent form: the one owned card whose value
+    // field holds an exponent, which Appendix A reads with an upper-case `E` or `D` alone.
+    seeds.push((
+        "write_structured",
+        "fits-bzero-exponent".into(),
+        Seed(vec![0])
+            .bytes(&defaults().0)
+            .byte(0)
+            .byte(1)
+            .bytes(&[0, 0, 0, 0, 1, 1, 10, 0])
+            .bytes(&[0; 11])
+            .bytes(&[0, 0, 0, 0, 0, 0, 0])
+            .0,
+    ));
     seeds.push((
         "write_structured",
         "xisf-lenient-big-endian".into(),
