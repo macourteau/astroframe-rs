@@ -2067,6 +2067,48 @@ mod xisf {
         assert_eq!(level_sweep(Codec::Zstd, &ZSTD_LEVELS), 38);
     }
 
+    /// Under `libzstd`, a zstd block is coded at the level its header states: at levels 1, 3, 9
+    /// and 19, an unsplit, unshuffled block of 128 KiB is the frame `zstd::bulk::compress`
+    /// makes of the same bytes at that level, and the four frames differ, so a block coded at
+    /// any other level than the stated one does not pass.
+    #[cfg(feature = "libzstd")]
+    #[test]
+    fn a_zstd_block_is_coded_at_the_stated_level() {
+        let values: Vec<u16> = (0..256u32 * 256)
+            .map(|i| ((i * i / 7) % 1000 + i / 300) as u16)
+            .collect();
+        let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let document = Document::from(spec(SampleFormat::U16, 256, 256, 1));
+        let images = vec![Native::U16(values)];
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        for (level, value) in [(1, "1"), (3, "10"), (9, "39"), (19, "86")] {
+            let what = format!("zstd level {level}");
+            let compression = Compression::new(Codec::Zstd)
+                .with_subblocks(Subblocks::Whole)
+                .with_level(level);
+            let plan = options().with_compression(compression).plan(&document);
+            assert!(!plan.is_refused(), "{what}: {}", plan.report());
+            let (bytes, _) = write(plan, Supply::Whole, &images);
+            assert_eq!(
+                generated(header(&bytes), "XISF:CompressionLevel"),
+                Some(value),
+                "{what}"
+            );
+            let blocks = stated(&bytes);
+            let want = zstd::bulk::compress(&raw, level).expect("libzstd compresses");
+            assert!(
+                blocks[0].stored == want,
+                "{what}: the stored frame is not libzstd's at the stated level"
+            );
+            frames.push(want);
+        }
+        for (i, a) in frames.iter().enumerate() {
+            for b in &frames[i + 1..] {
+                assert!(a != b, "two levels make one frame of this input");
+            }
+        }
+    }
+
     /// `codec` at each level of `levels`, the level and the `XISF:CompressionLevel` value it
     /// states, on a shuffled `UInt16` image and an unshuffled `Float32` one: the units swept.
     fn level_sweep(codec: Codec, levels: &[(i32, &str)]) -> usize {
