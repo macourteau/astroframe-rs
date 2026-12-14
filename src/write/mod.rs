@@ -541,6 +541,15 @@ impl Checksum {
 ///
 /// No `as_str`: both embedded variants are written `location="embedded"`, and differ in the
 /// encoding of the `Data` element.
+///
+/// An embedded block is the header's text: its `Data` child carries the block as stored,
+/// compressed and split as an attached one would be, with its `compression` and `subblocks`,
+/// while its `checksum` stays on the `Image`. The text costs about 1.34 times the stored bytes
+/// in Base64 and twice them in Base16, the unit is held until
+/// [`finish`](crate::Writer::finish) on either sink, and the header is bounded by
+/// [`Limits::xml_header_bytes`](crate::Limits::xml_header_bytes). Nothing recommends embedding
+/// for an image of any size: the embedded locations exist for a consumer that receives the
+/// header alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum BlockLocation {
