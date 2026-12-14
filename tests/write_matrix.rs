@@ -1180,7 +1180,10 @@ mod xisf {
             );
         }
         assert_eq!(units, rows().len() * 6);
-        assert_eq!(units, super::units::SINKS_AND_SUPPLIES);
+        // The table's figure is a build's that computes digests: its checksum rows need one.
+        if cfg!(feature = "checksum") {
+            assert_eq!(units, super::units::SINKS_AND_SUPPLIES);
+        }
     }
 
     /// The subblock set: 7 values × 6 compressed spellings under `libzstd` and 4 without × 2
