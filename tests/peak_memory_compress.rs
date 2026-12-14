@@ -34,6 +34,11 @@
 //!   carries it as text, encoded from the stored block into the one buffer the header is
 //!   written from. The peak is what `residency` states, and for Base64 within 2.6 `S`.
 //!
+//! - Attached property blocks are stored by the opener, one at a time. Held with no codec, each
+//!   is the description's own bytes and nothing copies it. Under a codec its stored form is
+//!   built in one output buffer: a seekable sink is written each from it and holds none, and a
+//!   held unit keeps every stored form to `finish`. Each peak is what `residency` states.
+//!
 //! One test, since the counter is the process's and the harness runs tests on parallel threads.
 
 #![cfg(all(feature = "write", feature = "xisf"))]
@@ -107,6 +112,7 @@ fn the_writer_holds_what_a_compressed_block_needs() {
     a_seekable_sink_holds_no_stored_block(&noise);
     an_aligned_unit_allocates_within_its_residency(&noise);
     an_embedded_unit_holds_its_block_and_its_text(&noise);
+    property_blocks_are_stored_one_at_a_time();
 }
 
 /// A seekable sink that keeps nothing: it counts the bytes it is handed and where it stands.
@@ -787,4 +793,106 @@ fn a_digest_is_computed_as_the_block_is_stored(noise: &[u16]) {
             "{what}: a digest moved the allocation from {without:?} to {with:?}"
         );
     }
+}
+
+/// Three attached property blocks of 1 MiB beside a one-sample image, which zlib shrinks to
+/// about half. Held for a digest with no codec, the opener keeps each block as the caller's
+/// `BlockBytes` and copies none: opening and writing allocate nothing block-sized. Under zlib
+/// the opener stores them one at a time, each from one output buffer of the codec's bound: on
+/// a seekable sink it writes each and holds none afterwards; held, it keeps each stored form,
+/// and nothing else block-sized, to `finish`. Each peak is within the residency of the sink.
+fn property_blocks_are_stored_one_at_a_time() {
+    use astroframe::{BlockBytes, BlockDimensions, ByteOrder, Property, PropertyType};
+    const P: u64 = 1 << 20;
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut spec = ImageSpec::new(1, 1, 1, SampleFormat::U16).expect("sizes");
+    for k in 0..3 {
+        let bytes: Vec<u8> = (0..P)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0x0f) as u8
+            })
+            .collect();
+        let block = BlockBytes::new(
+            bytes,
+            BlockDimensions::Vector { length: P },
+            ByteOrder::Little,
+        );
+        spec.properties_mut().push(Property::block(
+            &format!("Pipeline:Part{k}"),
+            PropertyType::UI8Vector,
+            block,
+        ));
+    }
+    let document = Document::from(spec);
+    let opened = |plan: astroframe::WritePlan, sink: SinkKind| {
+        assert!(plan.metadata_lossless(), "{}", plan.report());
+        let supply = Supply::Whole;
+        let stated = plan.residency(sink, supply).bytes();
+        alloc::reset();
+        let report = match sink {
+            SinkKind::Sequential => {
+                let mut writer = plan.sequential(std::io::sink()).expect("opens");
+                let kept = alloc::live() as u64;
+                writer.write_image(SampleSlice::U16(&[7])).expect("writes");
+                let figures = (kept, alloc::total() as u64, alloc::peak() as u64);
+                writer.finish().expect("finishes");
+                figures
+            }
+            _ => {
+                let mut writer = plan.seekable(Discard::default()).expect("opens");
+                let kept = alloc::live() as u64;
+                writer.write_image(SampleSlice::U16(&[7])).expect("writes");
+                let figures = (kept, alloc::total() as u64, alloc::peak() as u64);
+                writer.finish().expect("finishes");
+                figures
+            }
+        };
+        (stated, report)
+    };
+    #[cfg(feature = "checksum")]
+    {
+        let held = WriteOptions::new(Format::Xisf).with_checksum(astroframe::Checksum::Sha1);
+        let (stated, (kept, total, peak)) = opened(held.plan(&document), SinkKind::Sequential);
+        assert!(
+            total <= SLACK,
+            "held with no codec: {total} bytes allocated, a copy of a property block among them"
+        );
+        assert!(
+            kept <= SLACK && peak <= stated + SLACK,
+            "{kept} kept, a peak of {peak}"
+        );
+    }
+    let zlib = options(Compression::new(Codec::Zlib));
+    // `B(P)` for zlib, the codec's bound, with the encoder's state inside the slack.
+    let bound = P + P.div_ceil(1000) + 64;
+    let (stated, (kept, _, peak)) = opened(zlib.plan(&document), SinkKind::Seekable);
+    assert!(
+        kept <= SLACK,
+        "seekable: {kept} bytes kept after the opener wrote the property blocks"
+    );
+    assert!(
+        peak <= bound + SLACK,
+        "seekable: a peak of {peak} bytes, more than one {bound}-byte output buffer"
+    );
+    assert!(
+        peak <= stated + SLACK,
+        "seekable: a peak of {peak}, residency {stated}"
+    );
+    let (stated, (kept, _, peak)) = opened(zlib.plan(&document), SinkKind::Sequential);
+    assert!(
+        (P..=3 * P / 4 * 3).contains(&kept),
+        "held: {kept} bytes kept after opening, peak {peak}, not the three stored forms of about {} each",
+        P / 2
+    );
+    assert!(
+        peak <= kept + bound + SLACK,
+        "held: a peak of {peak} bytes, more than the {kept} kept and one output buffer"
+    );
+    assert!(
+        peak <= stated + SLACK,
+        "held: a peak of {peak}, residency {stated}"
+    );
 }
