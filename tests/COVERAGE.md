@@ -128,6 +128,35 @@ hung on an 80-byte file, and
 A hang is reachable by a test exactly when some loop can fail to make progress — which is a
 property to assert about the loop, not a hazard to characterize as untestable.
 
+## The leniency table
+
+The reader relaxes some rules of the two specifications on read, as the library design's
+§ FITS decisions and § XISF decisions record them, and the writer's output must not need any of
+them. Each row names the relaxation and the byte-level assertion that shows the writer's output
+is the strict form. `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid`
+grades every row of the four tables of § Conformance → Rules the setting moves on the written
+bytes, and is cited by the row numbers of those tables, counted from 0 in each table's order.
+
+| Target | The reader relaxes | The writer's output, asserted on bytes |
+| --- | --- | --- |
+| FITS | A byte outside 0x20 to 0x7E in a comment or in commentary is decoded lossily | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (rows 6 and 7 of the first table: the bytes lack the character) and `fits_card_boundaries` (every record of the sweep parses under the Appendix A classifier) |
+| FITS | An orphaned `CONTINUE` is commentary | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (row 10: no `CONTINUE` record is written alone) and `fits_write_decisions::an_orphan_continue_that_would_continue_is_never_written` |
+| FITS | A record named `COMMENT`, `HISTORY` or blank is commentary whatever follows the name | `conformance_write::strict_output_is_what_the_validators_see` (the Appendix A classifier reads each such record as commentary, with no value indicator) |
+| FITS | A reserved keyword of the wrong type, an unquoted value that is not a §4.2 value, a lower-case or `=`-holding name, and a zero-led indexed counter are reported verbatim | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (rows 0, 2, 3, 4 and 5 of the first table: no record of the name is written) |
+| FITS | `BLANK` is lexed and applied to no sample; the table, random-group and tile-compression keywords mean nothing in an image HDU | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (row 1 of the first table) |
+| FITS | A `CONTINUE` chain is folded under any keyword name | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (rows 8 and 9: a string too long for its record is left out, so the chain is written only where §4.2.1.2 allows it) and `fits_card_boundaries::a_continue_piece_and_a_hierarch_string_are_never_padded` |
+| FITS | A `HIERARCH` record is read through the same fold | `fits_card_boundaries::names_in_the_hierarch_form` and `fits_card_boundaries::a_hierarch_string_and_its_record` |
+| FITS | `CHECKSUM` and `DATASUM` are reported and not verified | `fits_checksum::fits_checksums_verify` (an independent checker, sharing nothing with the encoder, verifies the written sums) |
+| XISF | The four reserved preamble bytes are ignored | `conformance_write::baseline::a_monolithic_file` (bytes 12 to 15 are zero) |
+| XISF | `attached:` is accepted beside `attachment:`; a missing XML declaration is tolerated | `conformance_write::baseline::an_attached_pixel_block` and `conformance_write::baseline::a_monolithic_file` (the header begins `<?xml` and every block is `attachment:position:size`) |
+| XISF | The header need not be a well-formed standalone document; unknown elements and attributes are ignored | `write_xml_independent::every_written_header_parses_under_an_independent_xml_parser` (an independent parser accepts the header, and every element it holds is matched against an item of the document) |
+| XISF | `Metadata` may be absent | `conformance_write::baseline::the_metadata_element_with_its_mandatory_properties` |
+| XISF | `colorSpace` absent is `Gray`, and the channel count is never compared with it | `conformance_write::baseline::gray_and_rgb` and `conformance_write::xisf_written::each_refused_attribute_row_refuses_every_opener` (`RGB` on one channel is refused) |
+| XISF | Property identifiers, `FITSKeyword` names and values, `id` and `uuid` are reported verbatim and validated by nothing | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (the rows of the second, third and fourth tables: the header lacks each item, or the plan is refused and no byte is written) and `conformance_write::xisf_target::a_version_1_uuid_is_refused` |
+| XISF | `imageType`, `orientation` and a `Resolution` unit outside their tables are classified into an `Other` variant | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (row 2 of the fourth table: refused) |
+| XISF | §8.3 admits number forms the published schema rejects: `0x`, `0b` and `0o` forms, a sign before a prefix, `-0` for an unsigned type, surrounding blanks, the non-finite floats | `conformance_write::xisf_written::the_named_strict_cases_of_the_scalar_text_table` and `conformance_write::baseline::properties_of_every_scalar_type` (the text is written as the `value`, in the type's own grammar) |
+| XISF | Blanks are stripped from embedded Base64 and Base16 before they decode; an `inline` `Image` is read | `conformance_write::needs_no_relaxation::embedded_data_is_the_alphabet_alone_and_no_image_is_inline` |
+
 ## Where the evidence is weakest
 
 Recorded rather than left to be discovered:

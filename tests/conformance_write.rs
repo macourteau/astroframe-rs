@@ -2395,3 +2395,51 @@ mod baseline {
     #[cfg(not(feature = "read"))]
     fn assert_color_space(_: &[u8], _: ColorSpace) {}
 }
+
+/// What the reader accepts of an XISF unit and the writer never needs it to: the output of the
+/// writer is the strict form of each rule the reader relaxes, on its bytes. Each assertion is
+/// named in the leniency table of `tests/COVERAGE.md`.
+#[cfg(feature = "xisf")]
+mod needs_no_relaxation {
+    use super::*;
+    use astroframe::BlockLocation;
+
+    /// The reader strips whitespace before it decodes embedded data, and takes `inline` where
+    /// §11.5 forbids it for an `Image`; the writer's embedded text is the encoding's alphabet
+    /// alone, Base16 in lower case, Base64 padded, and an `Image` is never `inline`.
+    #[test]
+    fn embedded_data_is_the_alphabet_alone_and_no_image_is_inline() {
+        for (location, encoding, allowed) in [
+            (
+                BlockLocation::EmbeddedBase64,
+                "base64",
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=",
+            ),
+            (BlockLocation::EmbeddedBase16, "hex", "0123456789abcdef"),
+        ] {
+            let spec = ImageSpec::new(40, 2, 1, SampleFormat::U16).expect("sizes");
+            let options = options(Format::Xisf).with_location(location);
+            let mut writer = options
+                .plan(&Document::from(spec))
+                .sequential(Vec::new())
+                .expect("opens");
+            writer
+                .write_image(Samples::U16(vec![0xabcd; 80]).as_slice())
+                .expect("writes");
+            let bytes = writer.finish().expect("finishes").0;
+            let header = xisf_header(&bytes);
+            let open = format!(r#"<Data encoding="{encoding}">"#);
+            let start = header.find(&open).expect("embedded data") + open.len();
+            let data = &header[start..start + header[start..].find("</Data>").expect("its end")];
+            assert!(data.len() > 100, "{encoding}");
+            assert!(
+                data.chars().all(|c| allowed.contains(c)),
+                "{encoding}: {data}"
+            );
+            if encoding == "base64" {
+                assert_eq!(data.len() % 4, 0);
+            }
+            assert!(!header.contains(r#"location="inline"#), "{header}");
+        }
+    }
+}
