@@ -213,6 +213,18 @@ release that ships the writer, and the version stays 0.4.1 until then.
   `Normal` storage are not written by this version: an opener given one returns
   `Unsupported`. No decoded output moves: no function the reader calls changed, and the suite
   under `--all-features` and under `read,fits,xisf,checksum` passes as it did.
+- XISF compression, under `write` and `xisf`: `Codec::Zlib` and `Codec::Lz4`, shuffled or not,
+  each block written unsplit on a sequential sink. A compressed unit is held: each block is
+  stored when its image completes and the header goes out at `finish`, its `compression`
+  attribute and `XISF:CompressionCodecs` and `XISF:CompressionLevel` settled from what was
+  stored. A shuffled image supplied whole with no converter is scattered into its shuffled
+  block from the caller's samples; in runs or converted it is accumulated first. A block no
+  encoder shrinks is stored as its own bytes, plain when unshuffled and shuffled under its
+  `+sh` spelling when shuffled, with a `Note` on its image from `finish`. Split blocks and
+  compression on a seekable sink are not written by this version: an opener given one returns
+  `Unsupported`. A stored segment longer than its input is the failed internal check
+  `subblock-growth`. No decoded output moves: the reader's files are unchanged, and the suite
+  under `--all-features` and under `read,fits,xisf,checksum` passes as it did.
 - Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
   edits the plan's copy of the document before any rule runs, and
   `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and
@@ -257,6 +269,9 @@ release that ships the writer, and the version stays 0.4.1 until then.
   header-length fixed point is production code graded by its own criterion while reader
   fixtures stay hand-built, and the preview entry of § Deferred and out of scope notes that a
   `Thumbnail` does not survive a conversion.
+- The library design's Discipline 1 covers the writer's forward shuffle beside the reader's
+  unshuffle, and `docs/implementation-decisions.md` gives the equal-length reading its
+  writer's side and records that the dependency scan covers the encoders.
 - The library design's § Layering gives layer 1 its two directions and says when the writer
   reaches layer 2, and its § Module layout gives the ban on format modules in
   `src/normalize.rs` its converse: no write module names `Normalizer` except
