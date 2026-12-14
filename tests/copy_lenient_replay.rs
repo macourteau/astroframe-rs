@@ -52,7 +52,7 @@ fn every_copy_lenient_seed_copies_as_criterion_58_states() {
                 copied += 1;
                 xisf += usize::from(bytes.starts_with(b"XISF0100"));
                 // The fixture of criterion 58 holding the block rows: every block fetched.
-                if path.ends_with("xisf-copy-lenient-blocks") {
+                if path.ends_with("xisf-copy-lenient-rules") {
                     assert_eq!(blocks, 10, "{}", path.display());
                     with_blocks += 1;
                 }

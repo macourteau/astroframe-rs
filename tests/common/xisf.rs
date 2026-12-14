@@ -115,7 +115,19 @@ impl Unit {
         pixels: Vec<u8>,
         properties: &[PropertyBlock],
     ) -> Self {
-        let mut template = format!("<Image {image} {{loc}}>");
+        self.image_with_children(image, "", pixels, properties)
+    }
+
+    /// [`Unit::image_with_properties`], with the `children` text, verbatim, ahead of the
+    /// property blocks.
+    pub fn image_with_children(
+        self,
+        image: &str,
+        children: &str,
+        pixels: Vec<u8>,
+        properties: &[PropertyBlock],
+    ) -> Self {
+        let mut template = format!("<Image {image} {{loc}}>{children}");
         let mut blocks = vec![pixels];
         for property in properties {
             template.push_str(&property.element(&placeholder(blocks.len())));

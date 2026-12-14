@@ -862,30 +862,11 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
             )
             .build(),
     ));
-    seeds.push((
-        "xisf/copy-lenient-rules".into(),
-        Unit::new()
-            .attached(
-                concat!(
-                    r#"<Image geometry="2:1:1" sampleFormat="UInt8" colorSpace="RGB" id="1 bad" {loc}>"#,
-                    r#"<FITSKeyword name="low.er" value="1" comment="caf&#233;"/>"#,
-                    r#"<FITSKeyword name="" value="" comment="blank name"/>"#,
-                    r#"<FITSKeyword name="COMMENT" value="5" comment="c"/>"#,
-                    r#"<FITSKeyword name="LONG" value="'tail  &amp;'" comment=""/>"#,
-                    r#"<FITSKeyword name="CONTINUE" value="''" comment=""/>"#,
-                    r#"<Property id="P:X" type="Int8" value="300"/>"#,
-                    r#"<Property id="P:X" type="String" location="url(https://example.invalid/x)"/>"#,
-                    r#"</Image>"#
-                ),
-                vec![1, 2],
-            )
-            .build(),
-    ));
-    // The block-valued rows a copy reaches: a block in each location, big-endian ones of one
-    // and of two bytes, a matrix and a compressed one, and the rows `Conformance` moves for a
-    // block (a `String` block that is not UTF-8 or holds 0x00, a zero-length one, one under a
+    // The second also holds the block-valued rows: a block in each location, big-endian ones of
+    // one and of two bytes, a matrix and a compressed one, and the block rows `Conformance`
+    // moves (a `String` block that is not UTF-8 or holds 0x00, a zero-length one, one under a
     // scalar type, one under a type the specification does not define), beside a block in
-    // `Metadata`, whose namespace is the last of them.
+    // `Metadata`.
     let packed = zlib(&shuffle(&(0u8..32).collect::<Vec<u8>>(), 2));
     let blocks = [
         PropertyBlock::new(
@@ -935,20 +916,28 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
         ),
     ];
     seeds.push((
-        "xisf/copy-lenient-blocks".into(),
+        "xisf/copy-lenient-rules".into(),
         Unit::new()
             .xml(&format!(
                 r#"<Metadata><Property id="Pipeline:Thumbnail" type="UI8Vector" length="4" location="inline:base64">{}</Property></Metadata>"#,
                 base64(&[1, 2, 3, 4])
             ))
-            .image_with_properties(
-                r#"geometry="4:3:1" sampleFormat="UInt16""#,
-                le_u16(&common::xisf::samples()),
+            .image_with_children(
+                r#"geometry="2:1:1" sampleFormat="UInt8" colorSpace="RGB" id="1 bad""#,
+                concat!(
+                    r#"<FITSKeyword name="low.er" value="1" comment="caf&#233;"/>"#,
+                    r#"<FITSKeyword name="" value="" comment="blank name"/>"#,
+                    r#"<FITSKeyword name="COMMENT" value="5" comment="c"/>"#,
+                    r#"<FITSKeyword name="LONG" value="'tail  &amp;'" comment=""/>"#,
+                    r#"<FITSKeyword name="CONTINUE" value="''" comment=""/>"#,
+                    r#"<Property id="P:X" type="Int8" value="300"/>"#,
+                    r#"<Property id="P:X" type="String" location="url(https://example.invalid/x)"/>"#,
+                ),
+                vec![1, 2],
                 &blocks,
             )
             .build(),
     ));
-
     // **Property blocks**, for `xisf_property_blocks`. A mutator assembles none of these from
     // nothing: a `type` naming a block, a `location` whose form agrees with where the bytes
     // are, and for an attachment a position past the header that the fixed point solves.
