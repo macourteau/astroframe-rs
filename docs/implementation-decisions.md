@@ -331,6 +331,11 @@ and this decides which bytes a block decodes to (§ The API). FITS has no subblo
 it, and the type exists in every feature configuration so that `DecodeOptions` is one type
 whichever formats are built.
 
+The writer keeps to the default reading from its side: it never emits a compressed subblock of
+exactly its uncompressed length. An encoder output that is not shorter than its input is the raw
+fallback, so a subblock stored at its own length is always its raw bytes, and a reader under
+either value of `EqualLengthSubblocks` decodes it to the same pixels.
+
 ### What counts as the codec refusing an attempt
 
 §10.6.1's attempt succeeds if "the decompression succeeds and generates exactly *u*_i bytes";
@@ -530,6 +535,12 @@ This is the design's own rule working as written: a hit anywhere is a release bl
 review of whether that code sits on a decode path. That review is recorded here rather than in a
 commit message, and the lint lane fails if `typenum` ever leaves the graph, so the exception
 cannot rot into a silent hole.
+
+The writer's encoders come from the crates the reader already decodes with: `lz4_flex` under
+its `safe-encode` feature, and `flate2` on the same `miniz_oxide` backend. The scan reads each
+vendored crate whole, encoder halves included, and finds nothing in either. A hit there, in
+`safe-encode` or in the encoder half of any codec crate, is reviewed and recorded in this same
+form, an entry here and a name in the allow list; none is expected.
 
 ## What real frames found that no fixture did
 

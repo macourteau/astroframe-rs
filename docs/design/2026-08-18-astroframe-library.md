@@ -77,7 +77,8 @@ the decision.
    specification embeds a C++ reference implementation of the byte-shuffling transform
    alongside its mathematical description (§10.6.3). A specification that ships sample
    code is still someone's copyrighted code. Every algorithm here is implemented from
-   the *described* transform.
+   the *described* transform: the forward shuffle the writer runs as well as the
+   unshuffle the reader runs.
 2. **The normalization convention is measured from output, never read out of an
    implementation.** The form in § Normalization is checkable by anyone holding a file:
    the corpus's `Float32` variants land on exactly the bits the integer path produces
