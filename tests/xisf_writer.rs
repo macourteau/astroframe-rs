@@ -2,7 +2,8 @@
 //! unit's layout asserted on its bytes (§9.2, §10, §11) by a scanner written here from the
 //! specification, one whole file as a literal, the header-length fixed point across each power
 //! of ten, the two sink kinds, a failing sink at every write site, supply against the bytes,
-//! and the configurations whose header this version cannot write at open.
+//! the held unit of compressed blocks with each block decompressed by its codec's crate, and
+//! the configurations this version does not write.
 //!
 //! What each element states is graded in `tests/xisf_write_decisions.rs`, and the header's
 //! well-formedness by an independent parser in `tests/write_xml_independent.rs`.
@@ -459,9 +460,10 @@ fn a_sink_begins_where_its_writer_is_built() {
     }
 }
 
-/// The XISF configurations whose header this version cannot write at open are `Unsupported`
-/// from every opener before the sink is touched, and the same document without the setting
-/// writes.
+/// The XISF configurations this version does not write are `Unsupported` from every opener
+/// before the sink is touched, and the same document without the setting writes. A compressed
+/// unit is written on a sequential sink and declined on a seekable one, which streams it
+/// through a header reservation this version does not make.
 #[test]
 fn a_configuration_this_version_does_not_write_is_unsupported() {
     let mut block = small();
@@ -477,7 +479,9 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
     normal.pixel_storage = Some(PixelStorage::Normal);
     let cases = [
         (
-            xisf().with_compression(Compression::new(Codec::Lz4)),
+            xisf().with_compression(
+                Compression::new(Codec::Lz4).with_subblocks(astroframe::Subblocks::Bytes(8)),
+            ),
             small(),
         ),
         (xisf().with_location(BlockLocation::EmbeddedBase64), small()),
@@ -502,6 +506,19 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
             "{what}"
         );
     }
+    for compression in [
+        Compression::new(Codec::Lz4),
+        Compression::new(Codec::Zlib).with_shuffle(true),
+    ] {
+        let options = xisf().with_compression(compression);
+        let what = format!("{options:?}");
+        let (sink, log) = Recording::new();
+        let error = options.plan(&small()).seekable(sink).expect_err(&what);
+        assert_eq!(kind(&error), "Unsupported", "{what}: {error}");
+        assert!(error.decline_class().is_some(), "{what}");
+        assert!(log.borrow().calls.is_empty(), "{what}");
+        write(&options, &small(), &[SampleSlice::U16(&ramp(15))]);
+    }
     // A big-endian unit of one-byte samples states no byte order, and writes.
     let bytes = write(
         &xisf().with_byte_order(ByteOrder::Big),
@@ -515,6 +532,232 @@ fn a_configuration_this_version_does_not_write_is_unsupported() {
         &small(),
         &[SampleSlice::U16(&ramp(15))],
     );
+}
+
+/// `Codec::Zstd`, in a build without `libzstd`: the plan is `Refused`, `Build`, on the
+/// `compression` setting; every opener and both one-call forms return `Unsupported` with the
+/// sink untouched and no file created; the same document under zlib writes.
+#[test]
+fn zstd_is_refused_by_every_opener_and_zlib_writes() {
+    let zstd = xisf().with_compression(Compression::new(Codec::Zstd));
+    let plan = zstd.plan(&small());
+    let refusals: Vec<_> = plan
+        .report()
+        .findings()
+        .iter()
+        .filter(|f| f.effect() == astroframe::Effect::Refused)
+        .map(|f| (f.cause(), f.subject()))
+        .collect();
+    assert_eq!(
+        refusals,
+        [(
+            Some(astroframe::Cause::Build),
+            astroframe::Subject::Setting("compression")
+        )]
+    );
+    let (sink, log) = Recording::new();
+    let error = zstd.plan(&small()).sequential(sink).expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    let (sink, log2) = Recording::new();
+    let error = zstd.plan(&small()).seekable(sink).expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    let (sink, log3) = Recording::new();
+    let samples = ramp(15);
+    let error = zstd
+        .write(sink, &small(), SampleSlice::U16(&samples))
+        .expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    for log in [log, log2, log3] {
+        assert!(log.borrow().calls.is_empty());
+    }
+    let path = std::env::temp_dir().join(format!("astroframe-zstd-{}.xisf", std::process::id()));
+    let error = zstd.plan(&small()).create(&path).expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    let error = zstd
+        .write_file(&path, &small(), SampleSlice::U16(&samples))
+        .expect_err("refused");
+    assert_eq!(kind(&error), "Unsupported", "{error}");
+    assert!(!path.exists(), "a refused plan creates no file");
+    write(
+        &xisf().with_compression(Compression::new(Codec::Zlib)),
+        &small(),
+        &[SampleSlice::U16(&samples)],
+    );
+}
+
+/// A compressed unit on a sequential sink is held: the opener writes nothing, nor does any
+/// sample call, and `finish` writes the header, then the blocks, each stored block in one
+/// write. `stored_bytes` is `None` on the writer's report until then, and states the stored
+/// size afterwards.
+#[test]
+fn a_compressed_unit_is_held_and_written_at_finish() {
+    let mut document = Document::from(u16_spec(40, 30, 1));
+    document.push(u16_spec(20, 10, 3));
+    let first = vec![7u16; 1200];
+    let second = ramp(600);
+    let options = xisf().with_compression(Compression::new(Codec::Zlib).with_shuffle(true));
+    let (sink, log) = Recording::new();
+    let mut writer = options.plan(&document).sequential(sink).expect("opens");
+    assert!(log.borrow().calls.is_empty(), "the opener writes nothing");
+    writer
+        .write_image(SampleSlice::U16(&first))
+        .expect("image 0");
+    for (k, run) in second.chunks(70).enumerate() {
+        writer
+            .write_at(k * 70, SampleSlice::U16(run))
+            .expect("image 1");
+    }
+    assert!(log.borrow().calls.is_empty(), "the samples write nothing");
+    assert!(
+        writer
+            .report()
+            .images()
+            .iter()
+            .all(|i| i.stored_bytes().is_none()),
+        "a compressed block's size is unknown before finish"
+    );
+    let (_, report) = writer.finish().expect("finishes");
+    let bytes = log.borrow().bytes.clone();
+    let unit = unit(&bytes);
+    unit.assert_laid_out("a held unit");
+    let header = 16 + unit.header.len();
+    let writes: Vec<usize> = log
+        .borrow()
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Write(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    let sizes: Vec<usize> = unit.blocks.iter().map(|&(_, size)| size as usize).collect();
+    assert_eq!(
+        writes,
+        [vec![header], sizes.clone()].concat(),
+        "header, then each block"
+    );
+    for (i, &size) in sizes.iter().enumerate() {
+        assert_eq!(report.images()[i].stored_bytes(), Some(size as u64));
+        assert!(size < [2400, 1200][i], "image {i} shrank");
+    }
+    assert_eq!(report.bytes_written(), Some(bytes.len() as u64));
+}
+
+/// `WriteOptions::write` is the forward-only form on any sink: on a seekable one under
+/// compression it holds the unit as a sequential sink does, and writes its bytes.
+#[test]
+fn write_on_a_seekable_sink_holds_the_sequential_unit() {
+    let options = xisf().with_compression(Compression::new(Codec::Lz4).with_shuffle(true));
+    let samples = ramp(15);
+    let (sink, report) = options
+        .write(
+            Cursor::new(Vec::new()),
+            &small(),
+            SampleSlice::U16(&samples),
+        )
+        .expect("writes");
+    let sequential = write(&options, &small(), &[SampleSlice::U16(&samples)]);
+    assert_eq!(sink.into_inner(), sequential);
+    assert_eq!(report.bytes_written(), Some(sequential.len() as u64));
+}
+
+/// § XISF structure, asserted on bytes, for compressed blocks. Each block's `compression`
+/// spells the codec, `+sh` when shuffled, the uncompressed size and, shuffled, the item size,
+/// the sample's width; no `subblocks` for an unsplit block. Each stored block is decompressed
+/// here by its codec's own crate, `flate2` for the zlib format and `lz4_flex`'s bare-block
+/// decoder for LZ4, and is the samples' little-endian bytes, shuffled by `tests/common`'s own
+/// shuffle where the block is.
+#[cfg(feature = "read")]
+#[test]
+fn each_compressed_block_decompresses_to_its_stored_bytes() {
+    use common::xisf::shuffle;
+    use std::io::Read;
+    let width = 31u32;
+    let ramp16: Vec<u16> = (0..width * 7).map(|i| (i / 3) as u16).collect();
+    let ramp32: Vec<f32> = (0..width * 7).map(|i| (i / 5) as f32).collect();
+    let ramp64: Vec<u64> = (0..u64::from(width) * 7).map(|i| i / 2).collect();
+    let mut float = ImageSpec::new(width, 7, 1, SampleFormat::F32).expect("sizes");
+    float.bounds = astroframe::SampleRange::new(0.0, 100.0);
+    let images: [(ImageSpec, SampleSlice<'_>, Vec<u8>, usize); 3] = [
+        (
+            u16_spec(width, 7, 1),
+            SampleSlice::U16(&ramp16),
+            le(&ramp16),
+            2,
+        ),
+        (
+            float,
+            SampleSlice::F32(&ramp32),
+            ramp32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            4,
+        ),
+        (
+            ImageSpec::new(width, 7, 1, SampleFormat::U64).expect("sizes"),
+            SampleSlice::U64(&ramp64),
+            ramp64.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            8,
+        ),
+    ];
+    for (codec, name, level) in [
+        (Codec::Zlib, "zlib", Some(1)),
+        (Codec::Zlib, "zlib", Some(9)),
+        (Codec::Lz4, "lz4", None),
+    ] {
+        for shuffled in [false, true] {
+            for (spec, samples, raw, item) in &images {
+                let what = format!("{name} {level:?}, shuffled {shuffled}, item {item}");
+                let mut compression = Compression::new(codec).with_shuffle(shuffled);
+                if let Some(level) = level {
+                    compression = compression.with_level(level);
+                }
+                let options = xisf().with_compression(compression);
+                let bytes = write(&options, &Document::from(spec.clone()), &[*samples]);
+                let unit = unit(&bytes);
+                unit.assert_laid_out(&what);
+                let tag = &unit.header[unit.header.find("<Image ").expect("an image")..];
+                let tag = &tag[..tag.find('>').expect("its end")];
+                let spelling = if shuffled {
+                    format!("{name}+sh:{}:{item}", raw.len())
+                } else {
+                    format!("{name}:{}", raw.len())
+                };
+                assert!(
+                    tag.contains(&format!(" compression=\"{spelling}\"")),
+                    "{what}: {tag}"
+                );
+                assert!(!tag.contains("subblocks"), "{what}: {tag}");
+                let stored = unit.block(0);
+                assert!(stored.len() < raw.len(), "{what}: the block shrank");
+                let decoded = match codec {
+                    Codec::Zlib => {
+                        let mut out = Vec::new();
+                        flate2::read::ZlibDecoder::new(stored)
+                            .read_to_end(&mut out)
+                            .expect("a zlib stream");
+                        out
+                    }
+                    _ => lz4_flex::block::decompress(stored, raw.len()).expect("a bare block"),
+                };
+                let want = if shuffled {
+                    shuffle(raw, *item)
+                } else {
+                    raw.clone()
+                };
+                assert_eq!(decoded, want, "{what}");
+                let codecs = if shuffled {
+                    format!("{name}+sh")
+                } else {
+                    name.to_owned()
+                };
+                assert!(
+                    unit.header.contains(&format!(
+                        "<Property id=\"XISF:CompressionCodecs\" type=\"String\">{codecs}</Property>"
+                    )),
+                    "{what}"
+                );
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ a failing sink
@@ -573,6 +816,26 @@ fn a_failing_sink_is_io_at_every_write_site() {
         .write(Failing::after(total), &small(), SampleSlice::U16(&samples))
         .expect("the whole write fits");
     assert_eq!(sink.bytes.len(), total);
+}
+
+/// A held unit meets a failing sink at `finish`, its one write site: for every `n` short of
+/// the whole unit, the samples are accepted and `finish` is `Io`.
+#[test]
+fn a_failing_sink_under_a_held_unit_is_io_at_finish() {
+    let options = xisf().with_compression(Compression::new(Codec::Zlib).with_shuffle(true));
+    let samples = ramp(15);
+    let total = write(&options, &small(), &[SampleSlice::U16(&samples)]).len();
+    for n in 0..total {
+        let mut writer = options
+            .plan(&small())
+            .sequential(Failing::after(n))
+            .expect("the opener writes nothing");
+        writer
+            .write_image(SampleSlice::U16(&samples))
+            .expect("the samples write nothing");
+        let error = writer.finish().expect_err("the sink fails");
+        assert_eq!(kind(&error), "Io", "n = {n}: {error}");
+    }
 }
 
 /// A sink whose `write` accepts nothing is `Io` at the opener.

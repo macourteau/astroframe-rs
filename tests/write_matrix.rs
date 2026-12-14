@@ -8,6 +8,13 @@
 //! the expectation, computed for unsigned input by the integer flip. That half calls no reader
 //! of this crate, so it runs in a build with `write` and `fits` alone; this crate's reread is
 //! added where `read` is on. Every record of every header parses under Appendix A.
+//!
+//! The XISF sets are the codecs': every codec with and without shuffling over every sample
+//! format, compressible and random samples, each supply; the zlib level sweep; and the two
+//! criteria a sweep assumes, *Every level decodes to the input, and the level property states
+//! it* and *A swept option changes only what it owns*. A compressed unit is written on a
+//! sequential sink, the one kind this version compresses on. They reread every unit, so they
+//! need `read`.
 
 #![cfg(feature = "write")]
 
@@ -664,6 +671,503 @@ mod fits {
             let first = rest.next();
             assert!(rest.next().is_none(), "more than one keyword reread");
             first
+        }
+    }
+}
+
+#[cfg(all(feature = "xisf", feature = "read"))]
+mod xisf {
+    use std::io::Cursor;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use astroframe::{
+        Codec, Compression, Document, Effect, Finding, Format, ImageSpec, SampleFormat,
+        SampleRange, SinkKind, Subject, WriteOptions, WritePlan,
+    };
+
+    use super::common::agree::assert_query_and_write_agree_on;
+    use super::common::roundtrip::{Native, assert_same_samples};
+    use super::common::xml::assert_xisf_header_parses;
+
+    // ------------------------------------------------------------------ the axes
+
+    /// No compression, then each codec this build writes, with and without shuffling.
+    const CODINGS: [Option<(Codec, bool)>; 5] = [
+        None,
+        Some((Codec::Zlib, false)),
+        Some((Codec::Zlib, true)),
+        Some((Codec::Lz4, false)),
+        Some((Codec::Lz4, true)),
+    ];
+
+    const FORMATS: [SampleFormat; 9] = [
+        SampleFormat::U8,
+        SampleFormat::U16,
+        SampleFormat::U32,
+        SampleFormat::U64,
+        SampleFormat::I16,
+        SampleFormat::I32,
+        SampleFormat::I64,
+        SampleFormat::F32,
+        SampleFormat::F64,
+    ];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Samples {
+        /// A slow ramp, which every codec shrinks.
+        Ramp,
+        /// Seeded random bits, which no codec shrinks: the raw fallback's fixture.
+        Random,
+    }
+
+    const SAMPLES: [Samples; 2] = [Samples::Ramp, Samples::Random];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Supply {
+        Whole,
+        /// `write_at` in runs of seven samples.
+        Runs,
+    }
+
+    const SUPPLIES: [Supply; 2] = [Supply::Whole, Supply::Runs];
+
+    /// The `XISF:CompressionLevel` of zlib levels 1 to 9, as §11.4.2's 1 to 100 scale puts
+    /// them: a table, not the writer's formula.
+    const ZLIB_LEVELS: [(i32, &str); 9] = [
+        (1, "12"),
+        (2, "23"),
+        (3, "34"),
+        (4, "45"),
+        (5, "56"),
+        (6, "67"),
+        (7, "78"),
+        (8, "89"),
+        (9, "100"),
+    ];
+
+    // ------------------------------------------------------------------ one unit
+
+    fn options() -> WriteOptions {
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        WriteOptions::new(Format::Xisf).with_creation_time(time)
+    }
+
+    /// A `width × height × channels` image of `format` that writes under `Strict`: a signed
+    /// one states its Table 11 pair, which XISF stores unsigned, and a float one its range.
+    fn spec(format: SampleFormat, width: u32, height: u32, channels: u32) -> ImageSpec {
+        let spec = ImageSpec::new(width, height, channels, format).expect("sizes");
+        let bzero = match format {
+            SampleFormat::I16 => Some(32768.0),
+            SampleFormat::I32 => Some(2_147_483_648.0),
+            SampleFormat::I64 => Some(9_223_372_036_854_775_808.0),
+            _ => None,
+        };
+        let mut spec = match bzero {
+            Some(bzero) => spec
+                .with_fits_scaling(1.0, bzero)
+                .expect("the Table 11 pair"),
+            None => spec,
+        };
+        if matches!(format, SampleFormat::F32 | SampleFormat::F64) {
+            spec.bounds = SampleRange::new(0.0, 1.0);
+        }
+        spec
+    }
+
+    fn coded(coding: Option<(Codec, bool)>) -> WriteOptions {
+        match coding {
+            None => options(),
+            Some((codec, shuffle)) => {
+                options().with_compression(Compression::new(codec).with_shuffle(shuffle))
+            }
+        }
+    }
+
+    /// `count` samples of `format`: the ramp, or random bits from a seeded generator.
+    fn samples(format: SampleFormat, count: usize, kind: Samples, seed: u64) -> Native {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let values: Vec<u64> = (0..count as u64)
+            .map(|i| match kind {
+                Samples::Ramp => i / 4,
+                Samples::Random => {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state
+                }
+            })
+            .collect();
+        match format {
+            SampleFormat::U8 => Native::U8(values.iter().map(|&v| v as u8).collect()),
+            SampleFormat::U16 => Native::U16(values.iter().map(|&v| v as u16).collect()),
+            SampleFormat::U32 => Native::U32(values.iter().map(|&v| v as u32).collect()),
+            SampleFormat::U64 => Native::U64(values),
+            SampleFormat::I16 => Native::I16(values.iter().map(|&v| v as i16).collect()),
+            SampleFormat::I32 => Native::I32(values.iter().map(|&v| v as i32).collect()),
+            SampleFormat::I64 => Native::I64(values.iter().map(|&v| v as i64).collect()),
+            SampleFormat::F32 => Native::F32(match kind {
+                Samples::Ramp => values.iter().map(|&v| (v as f32).to_bits()).collect(),
+                Samples::Random => values.iter().map(|&v| v as u32).collect(),
+            }),
+            SampleFormat::F64 => Native::F64(match kind {
+                Samples::Ramp => values.iter().map(|&v| (v as f64).to_bits()).collect(),
+                Samples::Random => values,
+            }),
+            other => panic!("not a sample format of the crate: {other:?}"),
+        }
+    }
+
+    /// What the reader hands back for `supplied`: a signed image is stored under its Table 11
+    /// pair, unsigned, its sign bit flipped.
+    fn reread_as(supplied: &Native) -> Native {
+        match supplied {
+            Native::I16(_) | Native::I32(_) | Native::I64(_) => supplied.flipped(),
+            other => other.clone(),
+        }
+    }
+
+    /// The little-endian bytes of `stored` samples: a block as it is stored before any
+    /// shuffle.
+    fn le(stored: &Native) -> Vec<u8> {
+        match stored {
+            Native::U8(v) => v.clone(),
+            Native::U16(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Native::U32(v) | Native::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Native::U64(v) | Native::F64(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            other => panic!("{other:?} is not a stored XISF type"),
+        }
+    }
+
+    /// The bytes `plan` writes on a sequential sink, each image supplied by `supply`, and the
+    /// final report.
+    fn write(
+        plan: WritePlan,
+        supply: Supply,
+        images: &[Native],
+    ) -> (Vec<u8>, astroframe::WriteReport) {
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for image in images {
+            match supply {
+                Supply::Whole => writer
+                    .write_image(image.to_samples().as_slice())
+                    .expect("writes"),
+                Supply::Runs => {
+                    for from in (0..image.len()).step_by(7) {
+                        let to = image.len().min(from + 7);
+                        let run = image.range(from, to).to_samples();
+                        writer.write_at(from, run.as_slice()).expect("writes");
+                    }
+                }
+            }
+        }
+        writer.finish().expect("finishes")
+    }
+
+    /// This crate's reader rereads each image of `images` by its bits.
+    fn reread(bytes: &[u8], images: &[Native], what: &str) {
+        let mut reader = astroframe::Reader::sequential(Cursor::new(bytes)).expect("reads");
+        for (i, want) in images.iter().enumerate() {
+            assert!(reader.next_image().expect("walks"), "{what}: image {i}");
+            let back = reader.read_samples().expect("samples");
+            assert_same_samples(&back, reread_as(want), &format!("{what}: image {i}"));
+        }
+        assert!(
+            !reader.next_image().expect("walks"),
+            "{what}: an image more"
+        );
+    }
+
+    /// The header text of a unit.
+    fn header(bytes: &[u8]) -> &str {
+        let length = u32::from_le_bytes(bytes[8..12].try_into().expect("a length")) as usize;
+        std::str::from_utf8(&bytes[16..16 + length]).expect("UTF-8")
+    }
+
+    /// Each `Image` element's `compression` and attached `(position, size)`, in order.
+    fn blocks(header: &str) -> Vec<(Option<String>, u64, u64)> {
+        let options = roxmltree::ParsingOptions {
+            allow_dtd: false,
+            ..roxmltree::ParsingOptions::default()
+        };
+        let tree = roxmltree::Document::parse_with_options(header, options).expect("parses");
+        tree.root_element()
+            .children()
+            .filter(|n| n.has_tag_name("Image"))
+            .map(|image| {
+                let location = image.attribute("location").expect("a location");
+                let mut parts = location.split(':').skip(1);
+                let mut next = || parts.next().expect("a part").parse::<u64>().expect("u64");
+                let (position, size) = (next(), next());
+                assert!(image.attribute("subblocks").is_none(), "{header}");
+                let compression = image.attribute("compression").map(str::to_owned);
+                (compression, position, size)
+            })
+            .collect()
+    }
+
+    /// The value of the `Metadata` property `id`, if the header states it.
+    fn generated<'a>(header: &'a str, id: &str) -> Option<&'a str> {
+        let at = header.find(&format!("<Property id=\"{id}\""))?;
+        let rest = &header[at..];
+        let end = rest
+            .find("/>")
+            .into_iter()
+            .chain(rest.find("</Property>"))
+            .min()?;
+        let element = &rest[..end];
+        if let Some(v) = element.split("value=\"").nth(1) {
+            return Some(&v[..v.find('"').expect("a quote")]);
+        }
+        element.rsplit('>').next()
+    }
+
+    /// The header with every value a block's bytes decide blanked: each position and stored
+    /// size, and the `XISF:CompressionLevel` value.
+    fn blanked(header: &str) -> String {
+        let mut out = blank(header, "location=\"attachment:", '"');
+        out = blank(
+            &out,
+            "<Property id=\"XISF:CompressionLevel\" type=\"Int32\" value=\"",
+            '"',
+        );
+        out
+    }
+
+    /// `text` with what follows each `start`, up to `end`, replaced by `*`.
+    fn blank(text: &str, start: &str, end: char) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(start) {
+            out.push_str(&rest[..at + start.len()]);
+            rest = &rest[at + start.len()..];
+            out.push('*');
+            rest = &rest[rest.find(end).expect("an end")..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The header with everything compression owns removed: each `compression` attribute,
+    /// the two generated properties it decides, and the values `blanked` blanks.
+    fn without_compression(header: &str) -> String {
+        let mut out = blanked(header);
+        for (start, end) in [
+            (" compression=\"", "\""),
+            ("<Property id=\"XISF:CompressionCodecs\"", "</Property>"),
+            ("<Property id=\"XISF:CompressionLevel\"", "/>"),
+        ] {
+            while let Some(at) = out.find(start) {
+                let to = at + start.len() + out[at + start.len()..].find(end).expect("an end");
+                out.replace_range(at..to + end.len(), "");
+            }
+        }
+        out
+    }
+
+    /// Whether `f` is a finding compression owns: on the `compression` setting, or the
+    /// document `Note` on a property it generates.
+    fn owned_by_compression(f: &Finding) -> bool {
+        f.subject() == Subject::Setting("compression")
+            || (f.subject() == Subject::Document
+                && f.effect() == Effect::Note
+                && f.detail().contains("XISF:Compression"))
+    }
+
+    /// One unit of the codec set, asserted: it rereads equal; the report states each stored
+    /// size after `finish`, never above the samples; every block is laid out as the header
+    /// states; and a block stored exactly as long as its samples holds its raw stored form,
+    /// shuffled where its `compression` says so.
+    fn unit(
+        coding: Option<(Codec, bool)>,
+        document: &Document,
+        images: &[Native],
+        supply: Supply,
+        what: &str,
+    ) -> Vec<u8> {
+        let options = coded(coding);
+        let plan = options.plan(document);
+        assert!(!plan.is_refused(), "{what}: {}", plan.report());
+        let sinks: &[SinkKind] = match coding {
+            None => &[SinkKind::Sequential, SinkKind::Seekable],
+            Some(_) => &[SinkKind::Sequential],
+        };
+        if supply == Supply::Whole {
+            assert_query_and_write_agree_on(&options, document, images, sinks, what);
+        }
+        let planned = plan.document().clone();
+        let (bytes, report) = write(plan, supply, images);
+        assert_xisf_header_parses(&bytes, &planned, what);
+        reread(&bytes, images, what);
+        let text = header(&bytes);
+        let mut end = 16 + text.len() as u64;
+        for (i, ((compression, position, size), image)) in
+            blocks(text).into_iter().zip(images).enumerate()
+        {
+            let what = format!("{what}: image {i}");
+            let raw = le(&reread_as(image));
+            let samples = raw.len() as u64;
+            assert_eq!(report.images()[i].stored_bytes(), Some(size), "{what}");
+            assert!(size <= samples, "{what}: {size} stored bytes of {samples}");
+            assert!(position >= end, "{what}: overlaps");
+            end = position + size;
+            let stored = &bytes[position as usize..end as usize];
+            match &compression {
+                None => assert_eq!(stored, raw, "{what}: a plain block"),
+                Some(c) if size == samples => {
+                    let item = c.split(':').nth(2);
+                    let want = match item {
+                        Some(n) => super::common::xisf::shuffle(&raw, n.parse().expect("an item")),
+                        None => raw.clone(),
+                    };
+                    assert_eq!(stored, want, "{what}: {c} of its own length is not raw");
+                }
+                Some(_) => {}
+            }
+        }
+        assert_eq!(bytes.len() as u64, end, "{what}: the unit's end");
+        bytes
+    }
+
+    // ------------------------------------------------------------------ the sets
+
+    /// The codec set: 5 codings × 9 formats × 2 kinds of samples × 2 supplies, 180 units, each
+    /// a 5 × 3 image of three channels. Its named shapes are among them: a block in which
+    /// nothing shrank (random samples, unshuffled and shuffled), and shuffling asked of
+    /// one-byte samples. Every supply of one plan writes the same bytes.
+    #[test]
+    fn the_xisf_codecs() {
+        let mut units = 0;
+        let mut nothing_shrank = 0;
+        let mut one_byte_shuffled = 0;
+        for coding in CODINGS {
+            for format in FORMATS {
+                for kind in SAMPLES {
+                    let case = format!("{coding:?}, {format:?}, {kind:?}");
+                    let document = Document::from(spec(format, 5, 3, 3));
+                    let images = vec![samples(format, 45, kind, format.bytes().into())];
+                    let mut first: Option<Vec<u8>> = None;
+                    for supply in SUPPLIES {
+                        let what = format!("{case}, {supply:?} supply");
+                        let bytes = unit(coding, &document, &images, supply, &what);
+                        match &first {
+                            None => first = Some(bytes),
+                            Some(f) => assert!(bytes == *f, "{what}: the supplies differ"),
+                        }
+                        units += 1;
+                    }
+                    if coding.is_some() && kind == Samples::Random && format.bytes() > 1 {
+                        nothing_shrank += 1;
+                    }
+                    if coding.is_some_and(|(_, shuffle)| shuffle) && format == SampleFormat::U8 {
+                        one_byte_shuffled += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(units, 180);
+        assert!(nothing_shrank > 0 && one_byte_shuffled > 0);
+    }
+
+    /// The level sweep: zlib at each of its nine levels × 2 shapes, 18 units, a shuffled
+    /// `UInt16` image and an unshuffled `Float32` one. Each rereads equal and states its level
+    /// as the table says; `None` is level 1, written the same bytes. Across the levels of one
+    /// shape the plan's findings are the same, and the headers differ only in stored sizes,
+    /// positions and the level's value.
+    #[test]
+    fn the_zlib_levels() {
+        let shapes = [(SampleFormat::U16, true), (SampleFormat::F32, false)];
+        let mut units = 0;
+        for (format, shuffle) in shapes {
+            let document = Document::from(spec(format, 7, 5, 3));
+            let images = vec![samples(format, 105, Samples::Ramp, 0)];
+            let mut reference: Option<(Vec<Finding>, String)> = None;
+            for (level, stated) in ZLIB_LEVELS {
+                let what = format!("{format:?}, shuffle {shuffle}, zlib level {level}");
+                let compression = Compression::new(Codec::Zlib)
+                    .with_shuffle(shuffle)
+                    .with_level(level);
+                let stated_level = options().with_compression(compression);
+                let plan = stated_level.plan(&document);
+                assert!(!plan.is_refused(), "{what}: {}", plan.report());
+                let findings = plan.report().findings().to_vec();
+                assert_query_and_write_agree_on(
+                    &stated_level,
+                    &document,
+                    &images,
+                    &[SinkKind::Sequential],
+                    &what,
+                );
+                let (bytes, _) = write(plan, Supply::Whole, &images);
+                reread(&bytes, &images, &what);
+                let text = header(&bytes);
+                assert_eq!(
+                    generated(text, "XISF:CompressionLevel"),
+                    Some(stated),
+                    "{what}"
+                );
+                match &reference {
+                    None => reference = Some((findings, blanked(text))),
+                    Some((first, header)) => {
+                        assert!(findings == *first, "{what}: the findings moved");
+                        assert_eq!(blanked(text), *header, "{what}: the header moved");
+                    }
+                }
+                if level == 1 {
+                    let unstated = options()
+                        .with_compression(Compression::new(Codec::Zlib).with_shuffle(shuffle))
+                        .plan(&document);
+                    let (default, _) = write(unstated, Supply::Whole, &images);
+                    assert!(
+                        default == bytes,
+                        "{what}: the default level writes otherwise"
+                    );
+                }
+                units += 1;
+            }
+        }
+        assert_eq!(units, 18);
+    }
+
+    /// A swept option changes only what it owns: against the same document uncompressed, each
+    /// coding moves only the findings on its setting and its generated properties, and in the
+    /// header only the `compression` attributes, the two properties it generates, and the
+    /// sizes and positions; the samples reread the same.
+    #[test]
+    fn a_coding_changes_only_what_it_owns() {
+        let mut document = Document::from(spec(SampleFormat::U8, 5, 3, 1));
+        document.push(spec(SampleFormat::F64, 4, 2, 3));
+        let images = vec![
+            samples(SampleFormat::U8, 15, Samples::Ramp, 1),
+            samples(SampleFormat::F64, 24, Samples::Random, 2),
+        ];
+        let plain_plan = options().plan(&document);
+        let plain_findings: Vec<Finding> = plain_plan.report().findings().to_vec();
+        let (plain, _) = write(plain_plan, Supply::Whole, &images);
+        let plain_header = without_compression(header(&plain));
+        for coding in CODINGS.into_iter().flatten() {
+            let what = format!("{coding:?}");
+            let plan = coded(Some(coding)).plan(&document);
+            let kept: Vec<Finding> = plan
+                .report()
+                .findings()
+                .iter()
+                .filter(|f| !owned_by_compression(f))
+                .cloned()
+                .collect();
+            assert!(kept == plain_findings, "{what}: {}", plan.report());
+            let (bytes, report) = write(plan, Supply::Whole, &images);
+            let kept: Vec<&Finding> = report
+                .findings()
+                .iter()
+                .filter(|f| !owned_by_compression(f))
+                .collect();
+            assert_eq!(
+                kept.len(),
+                plain_findings.len(),
+                "{what}: finish moved a finding"
+            );
+            assert_eq!(without_compression(header(&bytes)), plain_header, "{what}");
+            reread(&bytes, &images, &what);
         }
     }
 }

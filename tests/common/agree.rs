@@ -34,6 +34,26 @@ pub fn assert_query_and_write_agree(
     samples: &[Native],
     what: &str,
 ) -> Vec<u8> {
+    assert_query_and_write_agree_on(
+        options,
+        document,
+        samples,
+        &[SinkKind::Sequential, SinkKind::Seekable],
+        what,
+    )
+}
+
+/// [`assert_query_and_write_agree`] on the sink kinds `sinks` alone, for a configuration this
+/// version writes on one kind and declines on the other: a compressed XISF unit, written on a
+/// sequential sink.
+#[track_caller]
+pub fn assert_query_and_write_agree_on(
+    options: &WriteOptions,
+    document: &Document,
+    samples: &[Native],
+    sinks: &[SinkKind],
+    what: &str,
+) -> Vec<u8> {
     // Two writes are compared byte for byte, and the default reads the clock.
     assert!(
         options.creation_time.is_some(),
@@ -66,14 +86,22 @@ pub fn assert_query_and_write_agree(
     assert_predicates(&plan, what);
     assert_converted(&plan, document, what);
 
-    // The verdict is the outcome, on both sink kinds, and the report afterwards is the plan's.
+    // The verdict is the outcome, on each sink kind, and the report afterwards is the plan's.
     let report = plan.report().clone();
-    let (bytes, after) = write(options.plan(document), false, samples, what);
-    let (seekable, _) = write(again, true, samples, what);
-    assert!(
-        bytes == seekable,
-        "{what}: the sink kinds write different bytes"
-    );
+    let mut written: Vec<(Vec<u8>, WriteReport)> = sinks
+        .iter()
+        .map(|&sink| {
+            let seekable = sink == SinkKind::Seekable;
+            write(options.plan(document), seekable, samples, what)
+        })
+        .collect();
+    let (bytes, after) = written.remove(0);
+    for (other, _) in &written {
+        assert!(
+            *other == bytes,
+            "{what}: the sink kinds write different bytes"
+        );
+    }
     assert_same_list_afterwards(&report, &after, bytes.len(), what);
 
     let diff = match options.format {

@@ -12,6 +12,8 @@ pub(crate) mod block;
 pub(crate) mod cache;
 #[cfg(feature = "read")]
 pub(crate) mod codec;
+#[cfg(feature = "write")]
+pub(crate) mod compress;
 #[cfg(feature = "read")]
 pub(crate) mod decoder;
 #[cfg(feature = "write")]

@@ -247,6 +247,19 @@ pub(crate) struct Stored {
     pub(crate) checksum: Option<(&'static str, u64)>,
 }
 
+/// What a held pixel block's bytes decided once it was stored: its stored size, and whether it
+/// is stored with its `compression` attribute. An unshuffled block that did not shrink is
+/// stored plain, without one; a shuffled block keeps it whatever its subblocks became.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Decided {
+    pub(crate) size: u64,
+    pub(crate) coded: bool,
+}
+
+/// The generated properties a unit's stored blocks decide.
+pub(crate) const COMPRESSION_CODECS: &str = "XISF:CompressionCodecs";
+pub(crate) const COMPRESSION_LEVEL: &str = "XISF:CompressionLevel";
+
 // ------------------------------------------------------------------ the resolved header
 
 /// The header as the plan resolved it: what each element states, every item judged.
@@ -392,11 +405,18 @@ impl Header {
             })
     }
 
-    /// The header written at open, appended to `out`: `XISF:CreationTime` as `time`, and the
-    /// attached blocks at `positions`, in the file order of [`attachments`](Self::attachments).
-    /// Every block is attached, uncompressed and without a checksum: a header written at open
-    /// states nothing a block's bytes decide, and the openers admit no other.
-    pub(crate) fn render(&self, time: SystemTime, positions: &[u64], out: &mut Vec<u8>) {
+    /// The header, appended to `out`: `XISF:CreationTime` as `time`, and the attached blocks at
+    /// `positions`, in the file order of [`attachments`](Self::attachments). `decided` is
+    /// empty for a header written at open, whose blocks are uncompressed, and otherwise holds
+    /// what each pixel block's bytes decided, in order: its stored size and its `compression`.
+    /// No block carries a checksum, and the openers admit no other.
+    pub(crate) fn render(
+        &self,
+        time: SystemTime,
+        positions: &[u64],
+        decided: &[Decided],
+        out: &mut Vec<u8>,
+    ) {
         let properties = self
             .property_blocks()
             .filter(|(stored, _)| matches!(stored.location, Location::Attachment))
@@ -406,8 +426,37 @@ impl Header {
             positions,
             property: 0,
             pixel: properties,
+            first_pixel: properties,
+            decided,
+            block: None,
         };
         walk(self, &time_point(time), &mut render);
+    }
+
+    /// `XISF:CompressionCodecs` and `XISF:CompressionLevel` as the stored blocks `decided`
+    /// state them: the distinct spellings of the blocks stored with a `compression` attribute,
+    /// in order of first use, and neither property when no block is.
+    pub(crate) fn settle_codecs(&mut self, decided: &[Decided]) {
+        let mut spellings: Vec<String> = Vec::new();
+        for (image, d) in self.images.iter().zip(decided) {
+            if let (Some((name, shuffled, _)), true) = (image.block.codec, d.coded) {
+                let suffix = if shuffled { wire::codec::SHUFFLED } else { "" };
+                let spelling = format!("{name}{suffix}");
+                if !spellings.contains(&spelling) {
+                    spellings.push(spelling);
+                }
+            }
+        }
+        if spellings.is_empty() {
+            self.generated
+                .retain(|g| g.id != COMPRESSION_CODECS && g.id != COMPRESSION_LEVEL);
+            return;
+        }
+        for g in &mut self.generated {
+            if g.id == COMPRESSION_CODECS {
+                g.value = GeneratedValue::Text(Cow::Owned(spellings.join(",")));
+            }
+        }
     }
 }
 
@@ -866,7 +915,7 @@ impl Emit for Length {
 
 // ------------------------------------------------------------------ the byte pass
 
-/// The bytes of a header written at open.
+/// The bytes of a header.
 struct Render<'a> {
     out: &'a mut Vec<u8>,
     /// The attached blocks' positions, in file order.
@@ -875,6 +924,12 @@ struct Render<'a> {
     /// follow every property block.
     property: usize,
     pixel: usize,
+    /// The first pixel block's index into `positions`.
+    first_pixel: usize,
+    /// What each pixel block's bytes decided, in order; empty for a header written at open.
+    decided: &'a [Decided],
+    /// What the pixel block whose start tag is being written decided.
+    block: Option<Decided>,
 }
 
 impl Emit for Render<'_> {
@@ -914,15 +969,35 @@ impl Emit for Render<'_> {
         // The opener laid out every attachment this header holds, so each has its position; a
         // missing one renders as 0, a header of another length than the layout's, which the
         // opener's check finds before anything is written.
-        let position = self.positions.get(*next).copied().unwrap_or(0);
+        let at = *next;
+        let position = self.positions.get(at).copied().unwrap_or(0);
         *next += 1;
+        // A held pixel block is as long as it was stored.
+        self.block = match pixels {
+            true => self.decided.get(at - self.first_pixel).copied(),
+            false => None,
+        };
+        let size = self.block.map_or(size, |d| d.size);
         let text = format!("{}{position}:{size}", wire::location::ATTACHMENT);
         self.attribute("location", &text);
     }
 
-    // A header written at open carries attached blocks only, uncompressed and without a
-    // checksum (`Header::render`): no `compression`, no `checksum` and no block text.
-    fn coding(&mut self, _stored: &Stored) {}
+    /// `compression`, for a held block stored with one: the codec's spelling, the block's
+    /// uncompressed size and, shuffled, the item size (§10.6). A header written at open holds
+    /// uncompressed blocks only, and a block split into subblocks is not admitted beside it.
+    fn coding(&mut self, stored: &Stored) {
+        let (Some((name, shuffled, item)), Some(Decided { coded: true, .. })) =
+            (stored.codec, self.block)
+        else {
+            return;
+        };
+        let suffix = if shuffled { wire::codec::SHUFFLED } else { "" };
+        let text = match item {
+            Some(item) => format!("{name}{suffix}:{}:{item}", stored.bytes),
+            None => format!("{name}{suffix}:{}", stored.bytes),
+        };
+        self.attribute("compression", &text);
+    }
 
     fn checksum(&mut self, _stored: &Stored) {}
 
@@ -1299,7 +1374,7 @@ mod tests {
         assert_eq!((length.attachments, length.elements), (1, 3));
         assert_eq!(length.bound(), Some(text.len() as u64 + 20));
         let mut out = Vec::new();
-        header.render(SystemTime::UNIX_EPOCH, &[12345], &mut out);
+        header.render(SystemTime::UNIX_EPOCH, &[12345], &[], &mut out);
         assert_eq!(
             out,
             text.replace("attachment::", "attachment:12345:").as_bytes()
@@ -1375,7 +1450,7 @@ mod tests {
         let length = header.length();
         let positions = [100_000, 7, 1_000_000_000];
         let mut out = Vec::new();
-        header.render(SystemTime::UNIX_EPOCH, &positions, &mut out);
+        header.render(SystemTime::UNIX_EPOCH, &positions, &[], &mut out);
         let digits: u64 = positions.iter().map(|&p| digits(p)).sum();
         assert_eq!(out.len() as u64, length.bytes + digits);
         let image = "<Image geometry=\"10:50:1\" sampleFormat=\"UInt16\" bounds=\"-0:65535\" \

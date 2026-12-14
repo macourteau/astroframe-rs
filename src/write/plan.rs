@@ -507,6 +507,49 @@ impl ImageReport {
     }
 }
 
+/// The `Note` on an image whose unshuffled block did not shrink, stored as its plain bytes.
+const STORED_PLAIN: &str = "no subblock of the block shrank under its codec, so the block is \
+                            stored as its plain bytes, with no `compression` attribute";
+
+/// The `Note` on an image whose shuffled block did not shrink: its subblocks are stored raw,
+/// in shuffled order, under the `compression` attribute.
+const STORED_RAW: &str = "no subblock of the shuffled block shrank under its codec, so every \
+                          subblock is stored raw, in shuffled order, under its `compression` \
+                          attribute";
+
+impl WriteReport {
+    /// What `finish` learns of image `i`'s compressed block once it is stored: its size, and
+    /// whether any subblock shrank. An unshuffled block that did not is stored plain, and its
+    /// compression is `None`; either kind that did not gets a `Note`, `WriterOwned`, on the
+    /// image's `compression` setting.
+    pub(super) fn stored(&mut self, i: usize, bytes: u64, shrank: bool) {
+        let Some(report) = self.images.get_mut(i) else {
+            return;
+        };
+        let Some(compression) = report.compression else {
+            return;
+        };
+        report.stored_bytes = Some(bytes);
+        if shrank {
+            return;
+        }
+        let detail = match compression.shuffle {
+            true => STORED_RAW,
+            false => {
+                report.compression = None;
+                STORED_PLAIN
+            }
+        };
+        self.findings.push(Finding::new(
+            Some(i),
+            Item::Setting("compression"),
+            Effect::Note,
+            Cause::WriterOwned,
+            detail,
+        ));
+    }
+}
+
 // ------------------------------------------------------------------ findings
 
 /// One thing the write does differently from what the description states, or refuses, or
@@ -2347,7 +2390,7 @@ impl Held {
 
 /// The size of the subblocks a resolved setting cuts a block of `bytes` bytes into: the largest
 /// one, `n`.
-fn subblock(subblocks: Subblocks, bytes: u64) -> u64 {
+pub(super) fn subblock(subblocks: Subblocks, bytes: u64) -> u64 {
     match subblocks {
         Subblocks::Bytes(n) => u64::from(n).min(bytes),
         Subblocks::Whole | Subblocks::Auto => bytes.min(u64::from(MAX_SUBBLOCK)),
@@ -2364,7 +2407,7 @@ fn split_buffers(compression: Compression, bytes: u64) -> u64 {
 /// `B(n)`: the output buffer the writer hands an encoder for `n` bytes of input, sized by the
 /// codec's own bound. zlib needs no more than `n`, since an output that fills it has not
 /// shrunk the subblock.
-fn output_buffer(codec: Codec, n: u64) -> u64 {
+pub(super) fn output_buffer(codec: Codec, n: u64) -> u64 {
     match codec {
         Codec::Zlib => n,
         // `ZSTD_COMPRESSBOUND`.
@@ -3241,9 +3284,9 @@ mod xisf_items {
     };
     use crate::metadata::{BlockBytes, BlockDimensions, PropertyType, ResolutionUnit};
     use crate::xisf::encode::{
-        self, Dimensions, DisplayParameters, Encoding, Generated, GeneratedValue, Header,
-        ImageItem, ImageText, ItemValue, KeywordItem, Location, PropertyItem, Stored,
-        keyword_value,
+        self, COMPRESSION_CODECS, COMPRESSION_LEVEL, Dimensions, DisplayParameters, Encoding,
+        Generated, GeneratedValue, Header, ImageItem, ImageText, ItemValue, KeywordItem, Location,
+        PropertyItem, Stored, keyword_value,
     };
     use crate::xisf::scalars;
     use crate::xisf::wire;
@@ -4553,7 +4596,7 @@ mod xisf_items {
                 true => format!("{name},{name}{}", wire::codec::SHUFFLED),
                 false => name.to_owned(),
             };
-            out.push(text("XISF:CompressionCodecs", "String", Cow::Owned(codecs)));
+            out.push(text(COMPRESSION_CODECS, "String", Cow::Owned(codecs)));
             let level = c.level.unwrap_or(1);
             let scaled = match c.codec {
                 Codec::Zlib => Some(1 + 11 * level),
@@ -4562,7 +4605,7 @@ mod xisf_items {
             };
             if let Some(scaled) = scaled {
                 out.push(text(
-                    "XISF:CompressionLevel",
+                    COMPRESSION_LEVEL,
                     "Int32",
                     Cow::Owned(scaled.to_string()),
                 ));

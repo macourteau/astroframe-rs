@@ -1,8 +1,12 @@
-//! Stored-order bytes: a run of native samples as the target stores them.
+//! Stored-order bytes: a run of native samples as the target stores them, and the XISF byte
+//! shuffle over them.
 //!
 //! The byte order and the sign-bit flip are one pass over the samples (§ Streaming and memory).
 //! The flip is the one of FITS 4.0 §4.4.2.5, footnote 9: the most significant bit of each
 //! sample is inverted, with no add or subtract, so it is exact for every value of every width.
+//! The shuffle is written from the prose of XISF §10.6.3, and is the one shuffle path: a block
+//! supplied whole is scattered piece by piece from the run buffer, and an accumulated one in a
+//! single call.
 
 use crate::metadata::ByteOrder;
 use crate::samples::SampleSlice;
@@ -65,9 +69,45 @@ pub(super) fn part(run: SampleSlice<'_>, from: usize, to: usize) -> SampleSlice<
     }
 }
 
+/// Scatters `stored`, the stored bytes of whole items of `width` bytes that begin at item
+/// `first` of a block, into `out`, the block's shuffled form, whose length is the block's.
+///
+/// §10.6.3 stores the `width` subsets of equally significant bytes as compact subsequences in
+/// ascending order: byte `k` of item `i` goes to `k · N + i`, `N` the items of the block. A
+/// block is whole samples, so it has no trailing partial item to copy through. The item size is
+/// the sample's width, the only one the writer offers.
+///
+/// `None`, with nothing written, when the items do not lie inside the block: a defect of the
+/// caller, which reports it as the internal check it is.
+pub(super) fn shuffle(stored: &[u8], first: usize, width: usize, out: &mut [u8]) -> Option<()> {
+    if width == 0 || !stored.len().is_multiple_of(width) || !out.len().is_multiple_of(width) {
+        return None;
+    }
+    let items = out.len() / width;
+    let count = stored.len() / width;
+    if first.checked_add(count).is_none_or(|end| end > items) {
+        return None;
+    }
+    for (i, item) in stored.chunks_exact(width).enumerate() {
+        for (k, &byte) in item.iter().enumerate() {
+            out[k * items + first + i] = byte;
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test's own reading of §10.6.3: subset `k` of the equally significant bytes, items in
+    /// ascending order.
+    fn subsets(input: &[u8], width: usize) -> Vec<u8> {
+        let items = input.len() / width;
+        (0..width)
+            .flat_map(|k| (0..items).map(move |i| input[i * width + k]))
+            .collect()
+    }
 
     fn stored(run: SampleSlice<'_>, flip: bool, order: ByteOrder) -> Vec<u8> {
         let mut out = vec![0; run.len() * run.format().bytes() as usize];
@@ -115,5 +155,43 @@ mod tests {
         let out = stored(SampleSlice::F64(&v), false, ByteOrder::Big);
         assert_eq!(&out[..8], &0x7ff0_0000_0000_0001u64.to_be_bytes());
         assert_eq!(&out[8..], &(-0.0f64).to_bits().to_be_bytes());
+    }
+
+    #[test]
+    fn the_shuffle_groups_equally_significant_bytes() {
+        let input: Vec<u8> = (0..24).collect();
+        for width in [2, 4, 8] {
+            let mut out = vec![0; input.len()];
+            shuffle(&input, 0, width, &mut out).expect("fits");
+            assert_eq!(out, subsets(&input, width), "width {width}");
+        }
+        assert_eq!(
+            subsets(&[1, 2, 3, 4, 5, 6], 2),
+            [1, 3, 5, 2, 4, 6],
+            "the test's own reading"
+        );
+    }
+
+    /// Pieces scattered at their item offsets make the block a whole scatter makes.
+    #[test]
+    fn the_shuffle_of_pieces_is_the_shuffle_of_the_block() {
+        let input: Vec<u8> = (0..4 * 37).map(|i: u32| (i * 89 % 251) as u8).collect();
+        let mut whole = vec![0; input.len()];
+        shuffle(&input, 0, 4, &mut whole).expect("fits");
+        let mut pieces = vec![0; input.len()];
+        for (j, piece) in input.chunks(4 * 5).enumerate() {
+            shuffle(piece, j * 5, 4, &mut pieces).expect("fits");
+        }
+        assert_eq!(pieces, whole);
+    }
+
+    #[test]
+    fn items_outside_the_block_are_refused_untouched() {
+        let mut out = vec![7; 8];
+        assert_eq!(shuffle(&[1; 4], 3, 2, &mut out), None);
+        assert_eq!(shuffle(&[1; 3], 0, 2, &mut out), None);
+        assert_eq!(shuffle(&[1; 2], 0, 0, &mut out), None);
+        assert_eq!(shuffle(&[1; 2], usize::MAX, 2, &mut out), None);
+        assert_eq!(out, [7; 8]);
     }
 }
