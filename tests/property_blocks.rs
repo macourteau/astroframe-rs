@@ -18,11 +18,14 @@ mod common;
 use std::io::Cursor;
 
 use astroframe::{
-    BlockDimensions, ByteOrder, Header, Property, PropertyBlock, PropertyType, PropertyUnavailable,
+    BlockDimensions, Header, Property, PropertyBlock, PropertyType, PropertyUnavailable,
     PropertyValue, Reader,
 };
 use common::RecordingRead;
-use common::xisf::{PREAMBLE, PropertyBlock as Fixture, Stored, Unit, decodes_to, le_u16, samples};
+use common::xisf::{
+    DESCRIPTIONS, PREAMBLE, PropertyBlock as Fixture, Stored, Unit, alternate_spellings,
+    decodes_to, le_u16, other_types, samples,
+};
 
 /// The pixel attributes every fixture's image carries; `samples()` is its data.
 const IMAGE: &str = r#"geometry="4:3:1" sampleFormat="UInt16""#;
@@ -64,43 +67,7 @@ fn block<'a>(header: &'a Header, id: &str) -> &'a PropertyBlock {
 /// single-byte type is reported as declared.
 #[test]
 fn a_block_valued_property_reports_its_description() {
-    let cases: [(&str, &[u8], BlockDimensions, ByteOrder); 5] = [
-        (
-            r#"id="Vector" type="UI16Vector" length="2" byteOrder="big""#,
-            &[0, 1, 0, 2],
-            BlockDimensions::Vector { length: 2 },
-            ByteOrder::Big,
-        ),
-        (
-            r#"id="Matrix" type="F32Matrix" rows="1" columns="2""#,
-            &[0, 0, 128, 63, 0, 0, 0, 64],
-            BlockDimensions::Matrix {
-                rows: 1,
-                columns: 2,
-            },
-            ByteOrder::Little,
-        ),
-        (
-            r#"id="String" type="String" byteOrder="little""#,
-            b"hello",
-            BlockDimensions::Unspecified,
-            ByteOrder::Little,
-        ),
-        // Non-conforming (§11.1.5 requires a `value`), and reported as written.
-        (
-            r#"id="Scalar" type="Float64""#,
-            &[0, 0, 0, 0, 0, 0, 240, 63],
-            BlockDimensions::Unspecified,
-            ByteOrder::Little,
-        ),
-        // §10.4 calls the order immaterial for a single-byte type; it is what the file says.
-        (
-            r#"id="Bytes" type="UI8Vector" length="3" byteOrder="big""#,
-            &[7, 8, 9],
-            BlockDimensions::Vector { length: 3 },
-            ByteOrder::Big,
-        ),
-    ];
+    let cases = DESCRIPTIONS;
     for stored in Stored::ALL {
         let fixtures: Vec<Fixture> = cases
             .iter()
@@ -136,19 +103,7 @@ fn a_block_valued_property_reports_its_description() {
 /// reports as its primary type, with that type's dimensions.
 #[test]
 fn an_alternate_type_spelling_reports_as_its_primary() {
-    let bytes = unit(&[
-        Fixture::new(
-            r#"id="A" type="ByteArray" length="3""#,
-            &[1, 2, 3],
-            Stored::Attachment,
-        ),
-        Fixture::new(
-            r#"id="M" type="Matrix" rows="1" columns="1""#,
-            &[0; 8],
-            Stored::InlineHex,
-        ),
-    ])
-    .build();
+    let bytes = unit(&alternate_spellings()).build();
     let header = decoded(bytes, "alternate spellings");
     assert_eq!(
         property(&header, "A").property_type(),
@@ -176,54 +131,19 @@ fn an_alternate_type_spelling_reports_as_its_primary() {
 /// matrix, and anything else, one of the two alone included, is `Unspecified`.
 #[test]
 fn a_type_this_crate_does_not_define_reads_the_dimensions_the_element_states() {
-    let bytes = unit(&[
-        Fixture::new(
-            r#"id="Length" type="Quaternion" length="4""#,
-            &[0; 4],
-            Stored::Attachment,
-        ),
-        Fixture::new(
-            r#"id="Both" type="Quaternion" rows="2" columns="3""#,
-            &[0; 6],
-            Stored::InlineBase64,
-        ),
-        Fixture::new(
-            r#"id="LengthWins" type="Quaternion" length="6" rows="2" columns="3""#,
-            &[0; 6],
-            Stored::EmbeddedHex,
-        ),
-        Fixture::new(
-            r#"id="RowsAlone" type="Quaternion" rows="2""#,
-            &[0; 2],
-            Stored::Attachment,
-        ),
-        Fixture::new(
-            r#"id="ColumnsAlone" type="Quaternion" columns="x""#,
-            &[0; 2],
-            Stored::Attachment,
-        ),
-        Fixture::new(r#"id="None" type="Quaternion""#, &[0; 2], Stored::InlineHex),
-    ])
-    .build();
-    let header = decoded(bytes, "Other types");
+    let others = other_types();
+    let fixtures: Vec<Fixture> = others.iter().map(|(f, _)| f.clone()).collect();
+    let header = decoded(unit(&fixtures).build(), "Other types");
     assert_eq!(
         property(&header, "Length").property_type(),
         &PropertyType::Other("Quaternion".into())
     );
-    for (id, want) in [
-        ("Length", BlockDimensions::Vector { length: 4 }),
-        (
-            "Both",
-            BlockDimensions::Matrix {
-                rows: 2,
-                columns: 3,
-            },
-        ),
-        ("LengthWins", BlockDimensions::Vector { length: 6 }),
-        ("RowsAlone", BlockDimensions::Unspecified),
-        ("ColumnsAlone", BlockDimensions::Unspecified),
-        ("None", BlockDimensions::Unspecified),
-    ] {
+    for (fixture, want) in others {
+        let id = fixture
+            .attrs
+            .split('"')
+            .nth(1)
+            .expect("each fixture names its id");
         assert_eq!(block(&header, id).dimensions(), want, "{id}");
     }
 }

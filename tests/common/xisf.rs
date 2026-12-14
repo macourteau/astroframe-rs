@@ -14,6 +14,8 @@
 
 #![allow(dead_code)] // each integration test binary uses a different subset
 
+use astroframe::{BlockDimensions, ByteOrder};
+
 // The digest check calls the hash crates directly and needs no reader, so it lives beside
 // the fixtures without a reader; a suite that does not use it has this import unused.
 #[allow(unused_imports)]
@@ -326,6 +328,141 @@ impl PropertyBlock {
             ),
         }
     }
+}
+
+// ------------------------------------------------------------------ block fixtures
+
+/// The fixtures of criterion *A block-valued property reports its description*, laid out in
+/// each location form by the reader's test and copied by the writer's: a vector, a matrix, a
+/// `String` and a scalar type, and a `byteOrder` on a single-byte type, each with its stored
+/// bytes and the dimensions and byte order it reports.
+pub const DESCRIPTIONS: [(&str, &[u8], BlockDimensions, ByteOrder); 5] = [
+    (
+        r#"id="Vector" type="UI16Vector" length="2" byteOrder="big""#,
+        &[0, 1, 0, 2],
+        BlockDimensions::Vector { length: 2 },
+        ByteOrder::Big,
+    ),
+    (
+        r#"id="Matrix" type="F32Matrix" rows="1" columns="2""#,
+        &[0, 0, 128, 63, 0, 0, 0, 64],
+        BlockDimensions::Matrix {
+            rows: 1,
+            columns: 2,
+        },
+        ByteOrder::Little,
+    ),
+    (
+        r#"id="String" type="String" byteOrder="little""#,
+        b"hello",
+        BlockDimensions::Unspecified,
+        ByteOrder::Little,
+    ),
+    // Non-conforming (§11.1.5 requires a `value`), and reported as written.
+    (
+        r#"id="Scalar" type="Float64""#,
+        &[0, 0, 0, 0, 0, 0, 240, 63],
+        BlockDimensions::Unspecified,
+        ByteOrder::Little,
+    ),
+    // §10.4 calls the order immaterial for a single-byte type; it is what the file says.
+    (
+        r#"id="Bytes" type="UI8Vector" length="3" byteOrder="big""#,
+        &[7, 8, 9],
+        BlockDimensions::Vector { length: 3 },
+        ByteOrder::Big,
+    ),
+];
+
+/// The criterion's alternate type spellings, `ByteArray` and `Matrix`, which report as their
+/// primaries `UI8Vector` and `F64Matrix`.
+pub fn alternate_spellings() -> Vec<PropertyBlock> {
+    vec![
+        PropertyBlock::new(
+            r#"id="A" type="ByteArray" length="3""#,
+            &[1, 2, 3],
+            Stored::Attachment,
+        ),
+        PropertyBlock::new(
+            r#"id="M" type="Matrix" rows="1" columns="1""#,
+            &[0; 8],
+            Stored::InlineHex,
+        ),
+    ]
+}
+
+/// The criterion's `Other` rows of the dimensions table, each with the dimensions it reports.
+/// A stated `length` makes a vector, otherwise both of `rows` and `columns` a matrix, and
+/// anything else, one of the two alone included, is `Unspecified`.
+pub fn other_types() -> Vec<(PropertyBlock, BlockDimensions)> {
+    let fixture = PropertyBlock::new;
+    vec![
+        (
+            fixture(
+                r#"id="Length" type="Quaternion" length="4""#,
+                &[0; 4],
+                Stored::Attachment,
+            ),
+            BlockDimensions::Vector { length: 4 },
+        ),
+        (
+            fixture(
+                r#"id="Both" type="Quaternion" rows="2" columns="3""#,
+                &[0; 6],
+                Stored::InlineBase64,
+            ),
+            BlockDimensions::Matrix {
+                rows: 2,
+                columns: 3,
+            },
+        ),
+        (
+            fixture(
+                r#"id="LengthWins" type="Quaternion" length="6" rows="2" columns="3""#,
+                &[0; 6],
+                Stored::EmbeddedHex,
+            ),
+            BlockDimensions::Vector { length: 6 },
+        ),
+        (
+            fixture(
+                r#"id="RowsAlone" type="Quaternion" rows="2""#,
+                &[0; 2],
+                Stored::Attachment,
+            ),
+            BlockDimensions::Unspecified,
+        ),
+        (
+            fixture(
+                r#"id="ColumnsAlone" type="Quaternion" columns="x""#,
+                &[0; 2],
+                Stored::Attachment,
+            ),
+            BlockDimensions::Unspecified,
+        ),
+        (
+            fixture(r#"id="None" type="Quaternion""#, &[0; 2], Stored::InlineHex),
+            BlockDimensions::Unspecified,
+        ),
+    ]
+}
+
+/// The payload of criterion *The bytes are the block, whatever the stored form*: six `f64`s,
+/// little-endian, 48 bytes that repeat enough for LZ4.
+pub fn payload() -> Vec<u8> {
+    [1.0f64, 2.0, 0.5, -0.0, 1.0, 2.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
+}
+
+/// That criterion's `byteOrder="big"` payload, two `f64`s big-endian, which a fetch returns
+/// unswapped.
+pub fn big_endian_payload() -> Vec<u8> {
+    [1.5f64, -2.0]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect()
 }
 
 /// The declared-header-length field, so a fixture that writes its own header region keeps the

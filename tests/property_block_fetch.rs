@@ -29,7 +29,8 @@ use astroframe::{
 };
 use common::kind;
 use common::xisf::{
-    Unit, base64, expected_u16, hex, le_u16, lz4, samples, shuffle, zlib, zstd_raw, zstd_rle,
+    Unit, base64, big_endian_payload, expected_u16, hex, le_u16, lz4, payload, samples, shuffle,
+    zlib, zstd_raw, zstd_rle,
 };
 
 /// The pixel attributes every fixture's image carries; `samples()` is its data.
@@ -196,14 +197,6 @@ fn fetch_fails(children: &str, limits: Limits, id: &str, want: &str, what: &str)
         ),
         Err(e) => assert_eq!(kind(&e), want, "{what}: {e}"),
     }
-}
-
-/// A 48-byte payload: six `f64`s, little-endian, with bytes that repeat enough for LZ4.
-fn payload() -> Vec<u8> {
-    [1.0f64, 2.0, 0.5, -0.0, 1.0, 2.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect()
 }
 
 /// `text` broken by every kind of XML white space, as a line-wrapped writer leaves it.
@@ -465,10 +458,7 @@ fn a_property_blocks_subblocks_are_read_under_the_readers_setting() {
 /// type alike.
 #[test]
 fn a_big_endian_block_returns_its_bytes_unswapped() {
-    let big: Vec<u8> = [1.5f64, -2.0]
-        .iter()
-        .flat_map(|v| v.to_be_bytes())
-        .collect();
+    let big = big_endian_payload();
     for form in Held::ALL {
         for (attrs, stored, block_attrs) in [
             (

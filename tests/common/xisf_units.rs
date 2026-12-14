@@ -8,7 +8,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use astroframe::{
     BlockLocation, ByteOrder, Checksum, Codec, Compression, Document, Format, ImageSpec,
-    PixelStorage, SampleFormat, SampleRange, SinkKind, WriteOptions, WritePlan,
+    PixelStorage, Property, PropertyType, Reader, SampleFormat, SampleRange, SinkKind,
+    WriteOptions, WritePlan,
 };
 
 use super::agree::assert_query_and_write_agree_on;
@@ -254,7 +255,7 @@ pub fn write_to(
 
 /// This crate's reader rereads each image of `images` by its bits.
 pub fn reread(bytes: &[u8], images: &[Native], what: &str) {
-    let mut reader = astroframe::Reader::sequential(Cursor::new(bytes)).expect("reads");
+    let mut reader = Reader::sequential(Cursor::new(bytes)).expect("reads");
     for (i, want) in images.iter().enumerate() {
         assert!(reader.next_image().expect("walks"), "{what}: image {i}");
         let back = reader.read_samples().expect("samples");
@@ -269,7 +270,7 @@ pub fn reread(bytes: &[u8], images: &[Native], what: &str) {
 /// This crate's reader reports, for each image of `bytes`, the storage `document` states:
 /// `Planar` for an image that states none, as an absent attribute reads.
 pub fn reread_storage(bytes: &[u8], document: &Document, what: &str) {
-    let mut reader = astroframe::Reader::sequential(Cursor::new(bytes)).expect("reads");
+    let mut reader = Reader::sequential(Cursor::new(bytes)).expect("reads");
     for (i, spec) in document.images().iter().enumerate() {
         assert!(reader.next_image().expect("walks"), "{what}: image {i}");
         let header = reader.current_header().expect("a header");
@@ -588,4 +589,45 @@ pub fn subblock_unit_on(
         "{what}"
     );
     (bytes, blocks)
+}
+
+/// Every property of every scope of `bytes`, its blocks fetched by the reader that
+/// described them: the document's, then each image's.
+pub fn reread_properties(bytes: &[u8]) -> (Vec<Property>, Vec<Vec<Property>>) {
+    let mut reader = Reader::seekable(Cursor::new(bytes)).expect("reads");
+    let mut document = Document::new();
+    while reader.next_image().expect("walks") {
+        let header = reader.current_header().expect("a header");
+        document.push_header(&header).expect("describes");
+    }
+    reader
+        .read_property_blocks(document.properties_mut())
+        .expect("fetches");
+    for image in document.images_mut() {
+        reader
+            .read_property_blocks(image.properties_mut())
+            .expect("fetches");
+    }
+    let images = document.images().iter().map(|s| s.properties().to_vec());
+    (document.properties().to_vec(), images.collect())
+}
+
+/// The property-blocks design's lossless copy (A-139, B-2848): `got` has `want`'s
+/// identifier, classified type, `format` and `comment`, and bytes of the same
+/// dimensions, byte order and contents.
+pub fn assert_lossless(got: &Property, want: &Property, what: &str) {
+    let classified = |p: &Property| PropertyType::classify(p.property_type().as_str());
+    assert_eq!(got.id(), want.id(), "{what}");
+    assert_eq!(classified(got), classified(want), "{what}");
+    assert_eq!(got.format(), want.format(), "{what}");
+    assert_eq!(got.comment(), want.comment(), "{what}");
+    let (Some(a), Some(b)) = (got.value().as_bytes(), want.value().as_bytes()) else {
+        panic!("{what}: {:?} rereads as {:?}", want.value(), got.value());
+    };
+    assert_eq!(a.dimensions(), b.dimensions(), "{what}");
+    assert_eq!(a.byte_order(), b.byte_order(), "{what}");
+    assert!(
+        a.as_slice() == b.as_slice(),
+        "{what}: the bytes reread otherwise"
+    );
 }
