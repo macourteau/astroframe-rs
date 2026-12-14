@@ -18,6 +18,8 @@
 //!   supplied whole is gathered from the caller's samples a subblock at a time, with no
 //!   image-sized buffer.
 //! - The peak is what `residency` states for the sequential sink.
+//! - A held block is a list of segments, each of its own length: three subblocks, not a power
+//!   of two, so that one buffer grown to hold them would end over their size.
 //! - On a seekable sink, which writes the header last into a reservation, no stored block is
 //!   held: each subblock is written from the output buffer as it is stored, and a block asked
 //!   only to be checksummed streams through the run buffer, hashed as it goes. The peak is what
@@ -107,6 +109,7 @@ fn the_writer_holds_what_a_compressed_block_needs() {
     an_unsplit_input_goes_before_its_stored_form_is_copied();
     an_unsplit_output_buffer_goes_with_its_image();
     a_split_block_holds_one_subblock_and_one_output_buffer(&noise);
+    a_held_block_is_a_list_of_segments(&noise);
     #[cfg(feature = "checksum")]
     a_digest_is_computed_as_the_block_is_stored(&noise);
     a_seekable_sink_holds_no_stored_block(&noise);
@@ -768,6 +771,50 @@ fn a_split_block_holds_one_subblock_and_one_output_buffer(noise: &[u16]) {
         assert!(
             peak <= stated + SLACK,
             "{what}: a peak of {peak} bytes, above the {stated} the sequential residency states"
+        );
+    }
+}
+
+/// A held block is a list of segments, each an allocation of its own length, never one buffer
+/// grown to hold it (§ What the writer holds). Three subblocks of noise, which LZ4 leaves raw,
+/// on a sequential sink, supplied whole and in runs: once the image is complete the writer holds
+/// the stored block and nothing beside it, and its peak is within the sequential residency.
+/// Three, not a power of two: a buffer grown by doubling to hold `2^k` equal subblocks ends at
+/// exactly their size, while one grown to hold three ends a subblock over it, and the copy made
+/// at each growth holds the old block beside the new.
+fn a_held_block_is_a_list_of_segments(noise: &[u16]) {
+    let n = S.div_ceil(3);
+    assert_eq!(S.div_ceil(n), 3);
+    let options = options(Compression::new(Codec::Lz4).with_subblocks(Subblocks::Bytes(n as u32)));
+    for runs in [false, true] {
+        let plan = options.plan(&document());
+        assert!(!plan.is_refused(), "runs {runs}: {}", plan.report());
+        let supply = if runs { Supply::Runs } else { Supply::Whole };
+        let stated = plan.residency(SinkKind::Sequential, supply).bytes();
+        let mut writer = plan.sequential(std::io::sink()).expect("opens");
+        alloc::reset();
+        if runs {
+            for (k, run) in noise.chunks(100_003).enumerate() {
+                writer
+                    .write_at(k * 100_003, SampleSlice::U16(run))
+                    .expect("writes");
+            }
+        } else {
+            writer.write_image(SampleSlice::U16(noise)).expect("writes");
+        }
+        let (peak, held) = (alloc::peak() as u64, alloc::live() as u64);
+        let (_, report) = writer.finish().expect("finishes");
+        let stored = report.images()[0].stored_bytes().expect("a stored size");
+        assert_eq!(stored, S, "runs {runs}: noise is stored raw");
+        assert!(
+            held <= stored + SLACK,
+            "runs {runs}: {held} bytes held once the image is complete, above its {stored} \
+             stored bytes: the block was grown in one buffer"
+        );
+        assert!(
+            peak <= stated + SLACK,
+            "runs {runs}: a peak of {peak} bytes, above the {stated} the sequential residency \
+             states"
         );
     }
 }
