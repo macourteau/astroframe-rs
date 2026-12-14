@@ -28,11 +28,11 @@ jobs:
     name: ${{ matrix.target }}
     runs-on: ubuntu-latest
     # Actions minutes are billed while the repository is private and free once it is public,
-    # and a full firing of this matrix is roughly an hour of runner time. It stays off until
-    # the variable is set.
+    # and a full firing of this matrix, fourteen targets at five minutes each with their builds,
+    # is roughly two hours of runner time. It stays off until the variable is set.
     if: vars.FUZZ_ENABLED == 'true'
     strategy:
-      # What keeps one target's crash from cancelling the other seven. `continue-on-error`
+      # What keeps one target's crash from cancelling the other thirteen. `continue-on-error`
       # is not the tool for that job and must not come back: at the job level it makes the
       # run conclude green whatever happens, so a crash — or a lane that fails to build at
       # all — reports as success and nobody hears about it.
@@ -46,6 +46,14 @@ jobs:
           - xisf_block
           - xisf_header
           - xisf_property_blocks
+          # The write side: each is a place a target is silently not run if it is left out
+          # here, and `tests/fuzz_replay.rs` fails on a corpus directory it does not dispatch.
+          - transcode
+          - write_structured
+          - write_fits_cards
+          - write_xisf_text
+          - write_xisf_block
+          - write_lenient
           - copy_lenient
     steps:
       - uses: actions/checkout@v7
