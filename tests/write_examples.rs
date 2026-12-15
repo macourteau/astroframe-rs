@@ -1444,6 +1444,17 @@ mod convert_tool {
         let first = dir.put("a.fits", &fits_u16());
         let second = dir.put("b.fits", &fits_u16());
         std::fs::set_permissions(&out.0, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+        // A process that may write into a read-only directory anyway (root, or a capability
+        // such as CAP_DAC_OVERRIDE) never sees the failure this test is about, so the premise
+        // is probed rather than assumed.
+        let probe = out.join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&out.0, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            eprintln!("skipping: this process can write into a read-only directory");
+            return;
+        }
         let ran = convert(&[&first, &second, &"--to", &"xisf", &"--out-dir", &out.0]);
         std::fs::set_permissions(&out.0, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert_eq!(ran.code, Some(3), "{ran}");
