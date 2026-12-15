@@ -46,8 +46,9 @@ each made under 0.4.1 and under this release:
 
 - **The test suite, per direction.** Every test file of 0.4.1 is in this release's suite.
   `tests/normalization.rs`, the exhaustive normalization tests, and `tests/deprecations.rs` are
-  byte for byte those of 0.4.1; the others gain a feature gate, imports and tests, and change
-  one assertion, the block-valued property of `tests/xisf_decisions.rs`, listed under Breaking.
+  byte for byte those of 0.4.1. The others gain a feature gate and tests, and some move a helper
+  to `tests/common/`; one assertion changes, the block-valued property of
+  `tests/xisf_decisions.rs`, listed under Breaking.
   The suite passes under the default set, under `read,write,fits,xisf` (no `checksum`), under
   `write,fits,xisf,checksum` (no `read`), under `read,write` (no format, by name, with
   `tests/normalization.rs` among the files), and under `--features libzstd`; 0.4.1's suite
