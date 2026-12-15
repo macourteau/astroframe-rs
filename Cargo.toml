@@ -1,13 +1,13 @@
 [package]
 name = "astroframe"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Pure-Rust decode-only reader for FITS and XISF astronomical image frames"
+description = "Pure-Rust reader and writer for FITS and XISF astronomical image frames"
 repository = "https://github.com/macourteau/astroframe-rs"
-keywords = ["fits", "xisf", "astronomy", "astrophotography", "decoder"]
-categories = ["encoding", "parser-implementations", "science"]
+keywords = ["fits", "xisf", "astronomy", "astrophotography", "codec"]
+categories = ["encoding", "parser-implementations", "science", "multimedia::images"]
 readme = "README.md"
 # Cargo discovers `examples/*.rs` and `examples/<name>/main.rs` only, and the examples live one
 # level down, by direction. Discovery is off so that a file with no `[[example]]` table below
