@@ -23,19 +23,23 @@
 //! The copy rereads under the fuzz `Limits` unless the plan carries a `ReaderLimits` finding,
 //! which says the output is past them, and then under limits that admit it.
 //!
-//! It names only the crate's public API and the `crate::input`, `crate::write` and
-//! `crate::alloc` modules each including crate provides, so `tests/fuzz_replay.rs` includes
-//! this file by path and replays the committed corpus through it on stable.
+//! It names only the crate's public API and the `crate::carried`, `crate::input`,
+//! `crate::write` and `crate::alloc` modules each including crate provides, so
+//! `tests/fuzz_replay.rs` includes this file by path and replays the committed corpus through
+//! it on stable. The list of what is still not carried is `crate::carried`'s, which the corpus
+//! write sweep grades with too.
 
 use std::io::Cursor;
 
 use astroframe::{
-    Cause, DecodeOptions, Document, Effect, Finding, FitsLayout, Format, Header, ImageSpec,
-    Keyword, Limits, Property, PropertyValue, Reader, Samples, Scaling, Seekable, Subject,
-    ValueKind,
+    Cause, DecodeOptions, Document, Effect, FitsLayout, Format, Header, ImageSpec, Keyword, Limits,
+    Property, PropertyValue, Reader, Samples, Scaling, Seekable, Subject, ValueKind,
 };
 
 use crate::alloc;
+use crate::carried::{
+    loss_listed, outside_char, outside_char_property, refusal_listed, structural,
+};
 use crate::input::{Input, accumulate_implied, copy_options, property_blocks_bound, write_bound};
 use crate::write::{measured_write, predicted_output};
 
@@ -56,153 +60,11 @@ pub enum Copied {
     },
 }
 
-/// Whether `text` holds a character outside the XML 1.0 `Char` production (§2.2): no XML
-/// document holds one, not even as a character reference.
-fn outside_char(text: &str) -> bool {
-    !text.chars().all(|c| {
-        matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}')
-            || c >= '\u{10000}'
-    })
-}
-
-/// The texts of the image attribute `name` that an XISF header spells as written.
-fn attribute_texts(spec: &ImageSpec, name: &str) -> Vec<String> {
-    match name {
-        "orientation" => spec
-            .orientation
-            .iter()
-            .map(|o| o.as_str().to_owned())
-            .collect(),
-        "image_type" => spec
-            .image_type
-            .iter()
-            .map(|t| t.as_str().to_owned())
-            .collect(),
-        "id" => spec.id.iter().map(|t| t.to_string()).collect(),
-        "uuid" => spec.uuid.iter().map(|t| t.to_string()).collect(),
-        "cfa" => spec
-            .cfa
-            .iter()
-            .flat_map(|c| [Some(c.pattern()), c.name()])
-            .flatten()
-            .map(str::to_owned)
-            .collect(),
-        "resolution" => spec
-            .resolution
-            .iter()
-            .map(|r| r.unit().as_str().to_owned())
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// The cards the writer renders from the image: a caller's copy states a fact, and the copy's
-/// card is the writer's.
-fn structural(name: &str) -> bool {
-    matches!(
-        name,
-        "SIMPLE"
-            | "XTENSION"
-            | "BITPIX"
-            | "NAXIS"
-            | "PCOUNT"
-            | "GCOUNT"
-            | "EXTEND"
-            | "BSCALE"
-            | "BZERO"
-    ) || axis(name)
-}
-
-/// `NAXISn` with a positive counter, no leading zero.
-fn axis(name: &str) -> bool {
-    name.strip_prefix("NAXIS").is_some_and(|n| {
-        (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0')
-    })
-}
-
-/// The mandatory cards, whose value the writer places in fixed format.
-fn mandatory(name: &str) -> bool {
-    matches!(
-        name,
-        "SIMPLE" | "XTENSION" | "BITPIX" | "NAXIS" | "PCOUNT" | "GCOUNT"
-    ) || axis(name)
-}
-
 /// The names whose card is the writer's: the structural cards, `INHERIT`, which it places, and
 /// the sums. A reread of one is compared as the fact, not as the caller's tuple.
 fn owned(keyword: &Keyword) -> bool {
     let name = keyword.name();
     structural(name) || matches!(name, "INHERIT" | "CHECKSUM" | "DATASUM")
-}
-
-/// Whether a `NotWritten` or `Altered` finding on `keyword` is a row of the "still not carried"
-/// list, with that row's effect and cause.
-fn listed(finding: &Finding, keyword: &Keyword) -> bool {
-    let name = keyword.name();
-    let text = |s: Option<&str>| s.is_some_and(|s| s.contains('\u{FFFD}'));
-    match (finding.effect(), finding.cause()) {
-        // The sums as the source stated them, a structural card that disagrees, and `INHERIT`
-        // where it gates nothing or a card of the first image would reach through it.
-        (Effect::NotWritten | Effect::Altered, Some(Cause::WriterOwned)) => {
-            structural(name) || matches!(name, "INHERIT" | "CHECKSUM" | "DATASUM")
-        }
-        // The comment of a mandatory card past fixed format; a comment holding U+FFFD that no
-        // record holds as UTF-8; an orphaned `CONTINUE` the record order would continue.
-        (Effect::NotWritten, Some(Cause::TargetFormat)) => {
-            mandatory(name)
-                || text(keyword.comment())
-                || (name == "CONTINUE" && keyword.value_kind() == ValueKind::Commentary)
-        }
-        // Commentary holding U+FFFD that is split; a string ending in a blank the source kept
-        // through a chain.
-        (Effect::Altered, Some(Cause::TargetFormat)) => {
-            (keyword.value_kind() == ValueKind::Commentary && text(keyword.comment()))
-                || (keyword.value_kind() == ValueKind::CharacterString
-                    && keyword.value().ends_with(' '))
-        }
-        _ => false,
-    }
-}
-
-/// Whether a `NotWritten` or `Altered` finding on an XISF copy is a row of the "still not
-/// carried" list: a string ending in a blank the source kept through a chain, a property value
-/// or a declared integer range the reader could not hand over, and an item holding a character
-/// outside `Char`.
-fn listed_xisf(finding: &Finding) -> bool {
-    if (finding.effect(), finding.cause()) == (Effect::NotWritten, Some(Cause::TargetFormat)) {
-        match finding.subject() {
-            Subject::Keyword(k) => {
-                return outside_char(k.name())
-                    || outside_char(k.value())
-                    || k.comment().is_some_and(outside_char);
-            }
-            Subject::Property(p) => return outside_char_property(p).is_some(),
-            _ => {}
-        }
-    }
-    match (finding.subject(), finding.effect(), finding.cause()) {
-        (Subject::Keyword(k), Effect::Altered, Some(Cause::TargetFormat)) => {
-            k.value_kind() == ValueKind::CharacterString && k.value().ends_with(' ')
-        }
-        (Subject::Property(_), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,
-        (Subject::Attribute("bounds"), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,
-        _ => false,
-    }
-}
-
-/// What of `p` holds a character outside `Char`: `Some(true)` for the comment alone, which is
-/// left out by itself, `Some(false)` for the identifier, type name, value or format, which leave
-/// out the property.
-fn outside_char_property(p: &Property) -> Option<bool> {
-    let whole = outside_char(p.id())
-        || outside_char(p.property_type().as_str())
-        || p.value().as_str().is_some_and(outside_char)
-        || p.format().is_some_and(outside_char);
-    if whole {
-        Some(false)
-    } else {
-        p.comment().is_some_and(outside_char).then_some(true)
-    }
 }
 
 /// Whether the comment of `k` alone is left out: a valued keyword whose comment holds a
@@ -459,15 +321,11 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             if f.effect() != Effect::Refused {
                 continue;
             }
-            let holds = match (f.subject(), f.image(), f.cause()) {
-                (Subject::Attribute(name), Some(i), Some(Cause::TargetFormat)) => {
-                    attribute_texts(&plan.document().images()[i], name)
-                        .iter()
-                        .any(|t| outside_char(t))
-                }
-                _ => false,
-            };
-            assert!(holds, "a Lenient copy is refused: {f:?}\n{}", plan.report());
+            assert!(
+                refusal_listed(&plan, f),
+                "a Lenient copy is refused: {f:?}\n{}",
+                plan.report()
+            );
             refused += 1;
         }
         return Copied::Refused(refused);
@@ -499,7 +357,7 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             let lost_here = matches!(finding.effect(), Effect::NotWritten | Effect::Altered);
             if lost_here {
                 assert!(
-                    listed_xisf(finding),
+                    loss_listed(format, finding),
                     "a Lenient XISF copy loses an item no listed case names: {finding:?}"
                 );
             }
@@ -527,12 +385,12 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         if !matches!(finding.effect(), Effect::NotWritten | Effect::Altered) {
             continue;
         }
-        let keyword = match finding.subject() {
-            Subject::Keyword(k) => k,
-            _ => panic!("a Lenient copy loses an item that is no keyword: {finding:?}"),
-        };
         assert!(
-            listed(finding, keyword),
+            matches!(finding.subject(), Subject::Keyword(_)),
+            "a Lenient copy loses an item that is no keyword: {finding:?}"
+        );
+        assert!(
+            loss_listed(format, finding),
             "a Lenient copy loses a keyword no listed case names: {finding:?}"
         );
         if let Some(position) = finding.position() {

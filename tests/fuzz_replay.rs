@@ -42,6 +42,9 @@ mod input;
 
 // The oracles of the seven write targets, from the same files the fuzz crate compiles.
 #[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[path = "../fuzz/src/carried.rs"]
+mod carried;
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
 #[path = "../fuzz/src/copy_lenient.rs"]
 mod copy_lenient;
 #[cfg(feature = "write")]

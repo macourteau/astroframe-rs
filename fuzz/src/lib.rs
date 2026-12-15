@@ -9,6 +9,7 @@
 //! It lives **here, in the fuzz crate, not in the library**, so the library's
 //! `#![forbid(unsafe_code)]` is unaffected.
 
+pub mod carried;
 pub mod copy_lenient;
 pub mod input;
 pub mod write;
