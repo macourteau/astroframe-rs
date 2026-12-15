@@ -22,7 +22,7 @@
 //! writer's plan and none to this file.
 
 use crate::header::{ColorSpace, PixelStorage};
-use crate::metadata::ByteOrder;
+use crate::metadata::{ByteOrder, PropertyType};
 use crate::samples::SampleFormat;
 
 /// The value `text` spells in `table`, `None` for a spelling the table does not hold. Exact:
@@ -145,6 +145,65 @@ pub(crate) mod checksum {
     pub(crate) const SHA512_ALIAS: &str = "sha512";
     pub(crate) const SHA3_256: &str = "sha3-256";
     pub(crate) const SHA3_512: &str = "sha3-512";
+}
+
+// The vector and matrix item widths are an XISF table, so the method lives with the module
+// both directions compile rather than in the always-built `metadata`.
+impl PropertyType {
+    /// The bytes one item of a vector or matrix type takes: the component width for a real type,
+    /// 1 to 16, and twice that for a complex type, 8 to 32 (§8.4.4.2), the same for a matrix as
+    /// for a vector. `None` for every other type, whose block has no length the type implies: a
+    /// `String`'s is the block's, and a type this crate does not define is read by no table.
+    pub(crate) fn item_size(&self) -> Option<u8> {
+        use PropertyType as P;
+        match self {
+            P::I8Vector | P::UI8Vector | P::I8Matrix | P::UI8Matrix => Some(1),
+            P::I16Vector | P::UI16Vector | P::I16Matrix | P::UI16Matrix => Some(2),
+            P::I32Vector
+            | P::UI32Vector
+            | P::F32Vector
+            | P::I32Matrix
+            | P::UI32Matrix
+            | P::F32Matrix => Some(4),
+            P::I64Vector
+            | P::UI64Vector
+            | P::F64Vector
+            | P::C32Vector
+            | P::I64Matrix
+            | P::UI64Matrix
+            | P::F64Matrix
+            | P::C32Matrix => Some(8),
+            P::I128Vector
+            | P::UI128Vector
+            | P::F128Vector
+            | P::C64Vector
+            | P::I128Matrix
+            | P::UI128Matrix
+            | P::F128Matrix
+            | P::C64Matrix => Some(16),
+            P::C128Vector | P::C128Matrix => Some(32),
+            P::Boolean
+            | P::Int8
+            | P::UInt8
+            | P::Int16
+            | P::UInt16
+            | P::Int32
+            | P::UInt32
+            | P::Int64
+            | P::UInt64
+            | P::Int128
+            | P::UInt128
+            | P::Float32
+            | P::Float64
+            | P::Float128
+            | P::Complex32
+            | P::Complex64
+            | P::Complex128
+            | P::String
+            | P::TimePoint
+            | P::Other(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]

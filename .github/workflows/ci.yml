@@ -406,6 +406,30 @@ jobs:
           hits="$(grep -nE '^\s*use\s+crate::(fits|xisf)' src/normalize.rs || true)"
           [ -z "$hits" ] || { echo "$hits"; fail "src/normalize.rs imports a format module"; }
 
+          # Below `src/lib.rs` every gate on a non-test item names one feature. `lib.rs` holds
+          # the only compound gates (the format modules and `keyword_text`), so a module
+          # compiled under a direction is gated once and what it holds is gated by nothing
+          # or by one feature. An item needing two is a placement error: move it into the
+          # module that already carries the second. A `#[cfg(test)]` or `#[cfg(all(test, ..))]`
+          # module is out of scope, from its attribute to the closing brace at the same
+          # indent, for a test may need a format and a direction together. A gate on an
+          # expression, statement or match arm is held to the same rule, which keeps the awk
+          # small. The one exemption is `not(any(..))`, which `src/reader.rs` uses for the
+          # `NoFormat` variant: it gates on the absence of every format, a state no single
+          # feature can name, and it makes nothing available that needs two features at once.
+          hits="$(git ls-files 'src/*.rs' ':!:src/lib.rs' | xargs awk '
+              FNR == 1 { skip = 0; pend = 0 }
+              skip { if ($0 == close_at) skip = 0; next }
+              pend { pend = 0; if ($0 ~ /^[ \t]*(pub(\([a-z]+\))? )?mod .*\{$/) skip = 1; if (skip) next }
+              /^[ \t]*#\[cfg\((test\)|all\(test,)/ {
+                ind = $0; sub(/#.*/, "", ind); close_at = ind "}"; pend = 1; next
+              }
+              /^[ \t]*#\[cfg\(/ {
+                if ($0 ~ /cfg\(not\(any\(/) next
+                if (gsub(/feature[ \t]*=/, "&") > 1) print FILENAME ":" FNR ":" $0
+              }' || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "a gate below src/lib.rs names more than one feature"; }
+
           # No committed frame carries observatory coordinates, in two parts.
           #
           # First: no frame is committed at all. Fixtures are built byte by byte in the test
