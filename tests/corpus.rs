@@ -1264,6 +1264,10 @@ mod write {
         format!("{lane}: property blocks reread equal")
     }
 
+    pub(super) fn blocks_generated(lane: &str) -> String {
+        format!("{lane}: property blocks the writer generates, restated")
+    }
+
     pub(super) fn flipped(lane: &str) -> String {
         format!("{lane}: images through the flip, BITPIX 16 under BZERO 32768")
     }
@@ -1643,13 +1647,19 @@ mod write {
                 if p.value().as_bytes().is_none() {
                     continue;
                 }
-                let differs = diff
+                let mut at_block = diff
                     .iter()
-                    .any(|d| d.address == Address::Property(scope, position));
-                if differs {
-                    tally.count(format!("{name}: property blocks not carried"));
-                } else {
+                    .filter(|d| d.address == Address::Property(scope, position))
+                    .peekable();
+                if at_block.peek().is_none() {
                     tally.count(blocks_equal(name));
+                } else if at_block.all(|d| d.loss == Loss::Restated) {
+                    // A copy of a `Metadata` property the XISF writer generates states a fact
+                    // about the source's encoding, and the writer states its own: restated, a
+                    // listed exception, and no copy to grade.
+                    tally.count(blocks_generated(name));
+                } else {
+                    tally.count(format!("{name}: property blocks not carried"));
                 }
             }
         }
@@ -1819,10 +1829,13 @@ mod write {
         if cfg!(feature = "xisf") {
             let census = the_documented_census().properties;
             assert_eq!(tally.get(FETCHED), census, "property blocks fetched");
+            // Each block a same-format Lenient copy rereads equal, or one of the `Metadata`
+            // properties the writer generates in place of the source's.
+            let lane = "xisf->xisf lenient";
             assert_eq!(
-                tally.get(&blocks_equal("xisf->xisf lenient")),
+                tally.get(&blocks_equal(lane)) + tally.get(&blocks_generated(lane)),
                 census,
-                "property blocks a same-format Lenient copy rereads equal"
+                "property blocks a same-format Lenient copy rereads equal or generates"
             );
             assert!(
                 tally.get(SPREAD_FRAMES) > 0,
@@ -1906,8 +1919,13 @@ fn the_write_sweep_counts_and_quotes_nothing() {
             )],
         )
         .build();
-    // A unit `Strict` writes whole: its blocks reread from a copy under either value.
+    // A unit `Strict` writes whole: its blocks reread from a copy under either value, but for
+    // a `Metadata` property the writer generates, held as a block.
     let blocks = common::xisf::Unit::new()
+        .xml(concat!(
+            r#"<Metadata><Property id="XISF:CreatorApplication" type="String" "#,
+            r#"location="inline:base64">U0VOVElORUw=</Property></Metadata>"#
+        ))
         .image_with_properties(
             r#"geometry="2:1:1" sampleFormat="UInt16""#,
             [1u16, 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -1978,7 +1996,7 @@ fn the_write_sweep_counts_and_quotes_nothing() {
     assert_eq!(xisf.get(&write::blocks_equal("xisf->fits strict")), 0);
     assert_eq!(xisf.get(write::SPREAD_FRAMES), 0);
     assert_eq!(xisf.get(&write::flipped("xisf->fits strict")), 1);
-    assert_eq!(blocks.get(write::FETCHED), 2, "{:?}", blocks.counts);
+    assert_eq!(blocks.get(write::FETCHED), 3, "{:?}", blocks.counts);
     assert_eq!(
         blocks.get(&write::blocks_equal("xisf->xisf strict")),
         2,
@@ -1986,6 +2004,9 @@ fn the_write_sweep_counts_and_quotes_nothing() {
         blocks.counts
     );
     assert_eq!(blocks.get(&write::blocks_equal("xisf->xisf lenient")), 2);
+    for lane in ["xisf->xisf strict", "xisf->xisf lenient"] {
+        assert_eq!(blocks.get(&write::blocks_generated(lane)), 1, "{lane}");
+    }
     // The tile-compressed frame: its position refused by `push_header`, counted, not written.
     assert_eq!(tiled.get(write::TILE_FILES), 1, "{:#?}", tiled.counts);
     assert_eq!(tiled.get(write::DESCRIBED), 0);
