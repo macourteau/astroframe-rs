@@ -35,6 +35,14 @@ So before bumping: if the change can alter a decoded sample for any input that d
 it is a minor bump at `0.x` and a major after `1.0`. The exhaustive tests in
 `tests/normalization.rs` are what tell you.
 
+Written output has the same rule with a different subject. Its contract is what a file decodes
+to and what the plan says, never the bytes: a change to what a reread reports for some document
+and options (a sample bit, a keyword or property tuple, an attribute, a built-in converter's
+output) or to a plan's verdict (what is refused, a finding's `Effect` or `Cause`, a finding
+added or removed, `Note`s included, their order, a refusal's class, a `Subject` name) is
+breaking. A change to the bytes alone, to `Finding::detail` or any text, or to a
+`Residency::bytes` figure is not.
+
 Conventional-commit prefixes (`feat:`, `fix:`, `chore:`, `docs:`) are still house style for
 readability. They carry no release semantics here.
 
@@ -44,7 +52,9 @@ yet reached its removal line. Bumping past that line fails the suite with the it
 failure there is the mechanism working — delete the item, then delete its test.
 
 Every entry in `CHANGELOG.md` states whether decoded output moved and what was compared to
-establish it. A release that cannot answer that question is not ready to be tagged.
+establish it. It also states whether a reread of written output moved and whether a plan's
+verdict moved; `tests/write_matrix.rs` and `tests/write_validation.rs` are what answer those
+two. A release that cannot answer all three questions is not ready to be tagged.
 
 ## Local verification — run this before pushing
 
@@ -81,6 +91,19 @@ cargo test --locked --no-default-features --features read,write \
 # has ungated fits fixtures.
 cargo build --locked --examples --no-default-features --features read,write,xisf
 cargo test --locked --no-default-features --features read,write,xisf --test write_examples
+
+# Every declared example builds, then the examples that need no frame and the converter tool
+# over what they wrote, with no corpus variable set. The script builds the default set itself.
+cargo build --locked --examples
+tools/run-examples.sh --synthetic
+
+# The criteria `build-test` runs by name. Each is a subset of `cargo test` above, named so that a
+# failure says which criterion broke: the allocation halves of the two peak-memory criteria,
+# the independent XML parser over every written header, and the fuzz corpus replay.
+cargo test --locked --test peak_memory
+cargo test --locked --test peak_memory_write --test peak_memory_compress
+cargo test --locked --test write_xml_independent
+cargo test --locked --test fuzz_replay
 
 # `missing_docs` and broken intra-doc links are both errors in CI, and neither clippy nor the
 # doctests reach them — only rustdoc does. Specification citations are what break this: a
@@ -130,6 +153,20 @@ cargo tree --locked -e features,no-dev -i lz4_flex --no-default-features --featu
 rustup toolchain install 1.88 --profile minimal
 RT=~/.rustup/toolchains/1.88-$(rustc -vV | sed -n 's/^host: //p')/bin
 RUSTC=$RT/rustc $RT/cargo check --locked --all-targets
+
+# The `targets` lane: the exhaustive numeric tests and the in-memory round trips on the
+# architectures nothing else runs. `wasm32-unknown-unknown` has no clock and no runner, so it is
+# checked without `--all-targets` and runs nothing; `wasm32-wasip1` runs under `wasmtime`. The
+# `i686` half needs a 32-bit C runtime (`gcc-multilib`), so it runs on Linux; there the `usize`
+# narrowing is not a no-op.
+rustup target add wasm32-unknown-unknown wasm32-wasip1 i686-unknown-linux-gnu
+cargo check --locked --target wasm32-unknown-unknown
+cargo check --locked --all-targets --target wasm32-wasip1
+CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --locked --target wasm32-wasip1 \
+  --test normalization --test write_roundtrip_memory
+cargo check --locked --all-targets --target i686-unknown-linux-gnu
+cargo test --locked --target i686-unknown-linux-gnu \
+  --test normalization --test fits_caps --test write_sizes --test write_roundtrip_memory
 
 # `cargo fuzz` loses the same fight, and needs nightly for `-Zsanitizer`. Neither
 # `rustup run nightly cargo fuzz` nor `RUSTUP_TOOLCHAIN=nightly cargo fuzz` survives a
