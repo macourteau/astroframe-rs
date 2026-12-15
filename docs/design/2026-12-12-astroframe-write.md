@@ -121,7 +121,8 @@ property whose block was never fetched is not written empty. Each is a finding.
 **This section is the single normative home of what the writer does with a sample.** The **supplied
 format** is the type the caller hands over. The **written format** is the type the description has
 after any conversion, and a reread reports it. The **stored format** is the type on disk after the
-flip. The supplied and written formats differ exactly when a conversion applies; the written and
+flip. The supplied and written formats differ only when a conversion applies (`normalize` on an
+`F32` image converts and keeps `F32`, so the `Converted` finding is what says one applied); the written and
 stored formats differ exactly under the flip. The table judges the written format and its
 `scaling()`, and no pixel.
 
@@ -1024,7 +1025,8 @@ write does where the target or a converter forces a choice.
 | `compression()` | What the plan resolved for this image: shuffling dropped for one-byte samples, `level` the level in force (`None` for LZ4), `subblocks` as `Whole` or `Bytes(n)` and never `Auto` | `None` when the block was stored plain because nothing shrank |
 | `stored_bytes()` | The data unit's or block's size; `None` for a compressed block | Always `Some` |
 
-The written format differs from the supplied format exactly when a conversion applies, and differs
+The written format differs from the supplied format only when a conversion applies, which the
+`Converted`, `Subject::Samples` finding states whatever the formats, and differs
 from the stored format exactly when `unsigned_offset()` holds. At a refused image the report states
 what was described.
 
@@ -1587,7 +1589,7 @@ counted. A run holds less by whatever its data shrank.
 | `Normal` storage fed `RowInterleaved` | one row of every channel | unchanged |
 | A sample converter applies to any image | `K`, once per writer. `S` is that of the converted image. A converted image under a transform that spans its block is accumulated under either supply, so `Supply::Whole` costs what `Supply::Runs` costs | as the `Runs` column |
 
-**The rows for an unsplit block are derived, not measured.** Every encoder is called slice to slice.
+**The rows for an unsplit block follow from how the encoders are called.** Every encoder is called slice to slice.
 A block compressed in one call therefore exists whole beside an output buffer sized for the worst
 case, whatever the data shrinks to. The first shuffled row is the commonest XISF configuration.
 Under it, a 49 MB frame makes the writer hold about twice that. *An unsplit shuffled block's
@@ -1600,8 +1602,8 @@ peak of one bare encoder call into a supplied output buffer, under the counting 
 input and that buffer excluded. The call runs on a subblock no smaller than the level's window, so
 that the entry is the encoder's ceiling. *Peak write memory meets the stated target* asserts the
 table against that call for each admitted level, so an extra buffer in the writer cannot hide
-inside `E`. No release is tagged with an entry that criterion has not graded. Until it has, the
-values `residency` uses are provisional. A release that changes a `bytes` figure breaks nothing,
+inside `E`. No release is tagged with an entry that criterion has not graded; § Local corpus
+validation records the graded table. A release that changes a `bytes` figure breaks nothing,
 because the figure is no part of § Operations → Versioning of written output.
 
 **A held block is a list of segments, never one growing buffer.** Its final size is unknown when its
@@ -1893,7 +1895,7 @@ Otherwise the name has no card. Each copy then takes the first row that matches 
 | Agrees, may appear in this HDU, first agreeing copy of its name | The copy, value text and comment as given. A mandatory keyword goes to its mandated position and `INHERIT` directly after the last of them; `EXTEND`, `BSCALE` and `BZERO` stay where the list has the copy. `XTENSION` is always rendered `'IMAGE   '` (§7.1.1) | none |
 | The same, with value text longer than 20 characters under a mandatory keyword, or not a §4.2 value as spelled (a lower-case exponent the lexer accepts) | The writer's rendering of the value, with the copy's comment | `Note`, `WriterOwned`: the fact is the same and the spelling is the writer's |
 | Agrees, and may not appear in this HDU, or an earlier copy of the name agrees | nothing | `Note`, `WriterOwned`: the output states the fact once, in the card of that name or in none where an absent card means it |
-| Disagrees, and the name has a card in this HDU | Nothing of this copy. The card stands: the first agreeing copy with its comment, or the writer's own with none | `Altered`, `WriterOwned`, naming both values |
+| Disagrees, and the name has a card in this HDU | Nothing of this copy. The card stands: the first agreeing copy with its comment, or the writer's own with none | `Altered`, `WriterOwned`, with a static detail saying the card states the HDU's value: the copy's value is the subject's, and a per-item finding is formatted from nothing |
 | Disagrees, and the name has no card in this HDU | nothing | `NotWritten`, `WriterOwned`. For an `INHERIT = T` that `Lenient` would carry, under `Strict`: `NotWritten`, `Conformance` (§ HDU layout) |
 | `CHECKSUM`, `DATASUM`, under either value of `fits_checksum` and either conformance setting | Nothing of the copy | `Note`, `WriterOwned`: the value described the source's bytes, and the cards are the writer's as a block digest is |
 | `END`; a `CONTINUE` that is not commentary | nothing | `NotWritten`, `WriterOwned`: `END` ends the header, and the `CONTINUE` would append to a string ending in `&` |
@@ -2074,7 +2076,7 @@ crate's own fold and of nothing else. Without it, a file the reader accepts coul
 | Condition | The reader must fold the record back to the same name: every character in 0x21 to 0x7E or a single space between words, no leading or trailing space, no `=` |
 | Fit | The value is not right-justified. Three shapes are tried: ` = ` with ` / `, ` = ` with `/`, then `=` with `/`, the tightest record the reader folds. A source can have used that spelling, and every spelling of the convention is equally outside the standard. A comment no shape holds is `NotWritten` alone, `TargetFormat` |
 | A string too long for the record | `Strict` writes one record and never a chain: `NotWritten`, `Conformance`. §4.2.1.2 writes the first substring as the value of the keyword. Under the standard a `HIERARCH` record has no value, so the `CONTINUE` records after it are orphans, which that section calls a likely error. The reader folds such a chain, so `Lenient` writes it |
-| A name the record does not hold: it has `=` or a run of blanks, or leaves the value no room | `Strict`: `NotWritten`, `Conformance`. `Lenient` writes the name-field form: the name in bytes 1 to 8, when it is at most eight characters, begins and ends with a non-blank, and is not `END` or `CONTINUE`. The reader reports a name field verbatim. A name that meets neither form is `NotWritten`, `TargetFormat` |
+| A name the record does not hold: it has `=` or a run of blanks, or leaves the value no room; under `Lenient` also a name whose `HIERARCH` record cannot hold a value or comment the name-field form holds | `Strict`: `NotWritten`, `Conformance`, and for the last case the `HIERARCH` form with its fit as above. `Lenient` writes the name-field form: the name in bytes 1 to 8, when it is at most eight characters, begins and ends with a non-blank, and is not `END` or `CONTINUE`. The reader reports a name field verbatim. A name that meets neither form is `NotWritten`, `TargetFormat` |
 
 **What the reader trims.** The constructors validate nothing, and the reader reports a trailing
 blank a source kept through a chain, so a document can hold `Keyword::string("A", "x ")`. Three
@@ -2307,7 +2309,7 @@ describes this header or its encoder, so no caller datum can stand in for it.
 | Decision | Basis |
 | --- | --- |
 | **The creation time covers years 0000 to 9999.** A stated time outside them is `Refused`, `Invalid`, `Subject::Setting("creation_time")`; a clock reading outside them is clamped to the nearer end | The formatter is a civil-from-days computation in integer arithmetic with no dependency. An opener must not fail on a plan that was not refused, and a machine with an unset clock has no true time to state |
-| **A target without a clock must be told the time**: an XISF plan with no `creation_time` there is `Refused`, `Invalid`, `Subject::Setting("creation_time")` | The check is one constant, `cfg!(all(target_family = "wasm", target_os = "unknown"))`, which selects the targets where `SystemTime::now` panics, so `plan` reads no clock. A unit test plans with the constant forced, and the `targets` lane checks one such target. A fixed epoch would put a false value in a mandatory property unasked |
+| **A target without a clock must be told the time**: an XISF plan with no `creation_time` there is `Refused`, `Invalid`, `Subject::Setting("creation_time")` | The check is one constant, `cfg!(all(target_family = "wasm", any(target_os = "unknown", target_os = "none")))`, which selects the targets where `SystemTime::now` panics, so `plan` reads no clock. A unit test plans with the constant forced, and the `targets` lane checks one such target. A fixed epoch would put a false value in a mandatory property unasked |
 | **`creator_application` and `creator_os` are validated as text**: empty, or holding a character outside `Char`, is `Refused`, `Invalid`, `Subject::Setting("creator_application")` or `Subject::Setting("creator_os")` | Whether `creator_application` "contains the name and version" (§11.4.1), and whether `creator_os` is the Table 10 spelling for the machine, are the caller's statements |
 | **`XISF:CompressionCodecs` reports what was stored, not what was asked** | Whether a block ends up compressed depends on its bytes (§10.6.1), and every configuration that compresses renders its header at `finish`. An 8-bit image or a property block in a shuffled unit contributes the plain codec name, so the list can hold two spellings |
 | **`XISF:CompressionLevel` states the level in force**, on the 1 to 100 scale of §11.4.2 by the linear mappings it gives: 12 at zlib level 1 and 100 at 9; 1 at zstd level 1 and 86 at 19 | § Options → The options has the decision and why §11.4.2's case of varying parameters cannot arise |
@@ -2753,7 +2755,7 @@ under the reading taken, the output conforms. Its `INHERIT` row is the card abov
 | Item | Outcome under both values | Why |
 | --- | --- | --- |
 | FITS: a character outside 0x20 to 0x7E in a name or a value | `NotWritten`, `TargetFormat` | The reader refuses the whole header as `Malformed` (`check_ascii`) |
-| FITS: `GROUPS` with the logical value `T`; a `BLANK` that is not a string and that `lex_integer` does not read | `NotWritten`, `TargetFormat` | The reader declines the image position (`first_fault`) |
+| FITS: `GROUPS` with the logical value `T`; the first `BLANK` of an image's keywords, when it is not a string and `lex_integer` does not read it | `NotWritten`, `TargetFormat` | The reader declines the image position (`first_fault`). It consults that `BLANK` alone, so a later one is an ordinary keyword |
 | FITS: a keyword named `END`; a keyword named `CONTINUE` that is not commentary | `NotWritten`, `WriterOwned` | The first ends the header. The second rereads as commentary or as part of the string before it |
 | FITS: a name longer than eight characters that does not fold back from a `HIERARCH` record; commentary under such a name; commentary named `HIERARCH` with `=` after any character other than the space | `NotWritten`, `TargetFormat` | No record gives the reader that name, or the reader refuses the header |
 | FITS: a non-string value the reader's split would cut or read as a string; commentary text opening with `= ` under a name that is not commentary by name | `NotWritten`, `TargetFormat` | The reread is another tuple |
@@ -2790,6 +2792,7 @@ settles, by existing, that the format can hold the item.
 | XISF: the generated `Metadata` properties | `Note`, `WriterOwned`. They describe this header, and the source's describe another |
 | XISF: a property whose value the reader could not hand over: a `url(...)` or `path(...)` location, a block declaration the reader cannot read, a block past its cap, a block already passed on a sequential source | `NotWritten`, `ValueUnavailable`: there are no bytes to write. A seekable source under limits that admit the blocks has only the first two cases |
 | XISF: a declared `bounds` the reader could not use, on an integer image | `NotWritten`, `ValueUnavailable`. The header does not carry the declared text |
+| XISF: text holding a character outside the XML 1.0 `Char` production, which the reader accepted from a header that is not well-formed XML | `NotWritten`, `TargetFormat`. No XML document holds the character, not even as a reference, so the source's existence settles nothing here. The reader reports what it accepted, and only the item holding the character is left out. In an attribute of the image the plan is `Refused`, `TargetFormat` instead, as § Rules the setting does not move has it, and the copy is not written |
 | Either: what the reader never surfaces | No finding. § Format support matrix lists the set. The writer is never handed it |
 
 ### Errors
@@ -3133,7 +3136,7 @@ own failure mode. Each draws every option, conformance included, and each built-
 | No file causes `InvalidRequest` | In `transcode` and `copy_lenient` the document comes from the header constructors alone, so that class from an opener is a failure of the target |
 | `Io` comes from the sink or the allocator | A target whose sink did not fail and whose allocations were granted fails on any `Io`, which is how a fuzzer finds a failed internal check |
 | FITS header bytes are asserted on the bytes | Every header is a whole number of 2880-byte blocks, every record passes the Appendix A classifier of § Independent validation, and under `Strict` every byte is 0x20 to 0x7E. A reread cannot see a stray byte in a comment the reader replaces |
-| Allocation is bounded for each half separately | The read half keeps `ALLOC_MULTIPLE × input_length + header_cap`, plus the property-block allowance the property-blocks design gives its own target, since `transcode` and `copy_lenient` fetch every block. The counter is reset. The write half is bounded by `WRITE_MULTIPLE × predicted_output + header_cap`, where the predicted output is the sample bytes at the written format plus the metadata as the plan's document places it. Input length is the wrong base: output is legitimately a product of image count and document keyword count, and a bound on input length would fail correct code or be loosened until it asserted nothing. `WRITE_MULTIPLE` is derived by measurement when the targets exist. It is recorded here with the buffers that make it up, and changed only under the three one-way conditions the library design attaches to `ALLOC_MULTIPLE` |
+| Allocation is bounded for each half separately | The read half keeps `ALLOC_MULTIPLE × input_length + header_cap`, plus the property-block allowance the property-blocks design gives its own target, since `transcode` and `copy_lenient` fetch every block. The counter is reset. The write half is bounded by `WRITE_MULTIPLE × predicted_output + header_cap`, where the predicted output is the sample bytes at the written format plus the metadata as the plan's document places it. Input length is the wrong base: output is legitimately a product of image count and document keyword count, and a bound on input length would fail correct code or be loosened until it asserted nothing. `WRITE_MULTIPLE` is 16, derived by measurement over the seven targets; § Local corpus validation records the measurement and the library design's § Fuzzing the buffers that make it up. It is changed only under the three one-way conditions the library design attaches to `ALLOC_MULTIPLE` |
 | The structured input is decoded by hand, in one file used twice | The stable replay lane (`tests/fuzz_replay.rs`) decodes the corpus the nightly targets do, under the same oracle, in the main crate's test build. An `arbitrary`-derived input would put that crate in the dev-dependencies and make a hand-written seed unreadable. So a small cursor (take a byte, take a length-prefixed string, stop quietly at the end of input) lives in one file with no dependency beyond the crate and `std`. The fuzz crate compiles that file and the replay test includes it by path. The same file holds the allocation bound and the fuzz `Limits` |
 | Plumbing, each a place a target is silently not run if forgotten | `fuzz/Cargo.toml` has a `[[bin]]` table for each of the seven and names `read` and `write` in its features, the `heavy.yml` matrix lists them, and `tests/fuzz_replay.rs` dispatches each corpus directory to its own oracle and fails on one it does not recognise. Seeds are synthetic. With the reader's six targets and the property-blocks design's `xisf_property_blocks`, the crate has fourteen |
 | What the fuzzer does not reach | The `Subblocks::Auto` split of an unshuffled block, which needs more than 4 MiB of input: a stated `Bytes(n)` reaches the splitter, and *Every stored form decodes to the input* carries the default boundary. The libzstd encoder, since the fuzz crate builds the default feature set. Large geometry, which the fuzz `Limits` keep to a quarter of a megapixel and which belongs to the memory criteria and the corpus |
@@ -3561,7 +3564,7 @@ everything about reading, the tables of the library design and of the property-b
 | **Recording nothing of a source `bounds` the reader could not use, or refusing such an integer image** | If nothing is recorded, an integer XISF image the reader refuses to normalize is copied to one it normalizes over the default range, and no finding says so. Refusing the image stops a copy that loses no sample, over a file that is already non-conforming. § The API → The input model has the record and its finding |
 | **`EncodeOptions` as the name; no `ImageSpec::with_sample_format`** | `EncodeOptions` matches `DecodeOptions`. But the objects are `Reader` and `Writer`, every write-side name follows the verb, and the options govern the description, the query and the converters as well as the `encode` modules. Without `ImageSpec::with_sample_format`, a caller that converts by hand builds a spec with `new` and copies eleven fields and two lists |
 | **`with_converter` as the name of the metadata hook** | Beside `with_sample_converter` the bare name reads as the general hook. The hook is `with_metadata_converter` |
-| **A parser and its formatter in one file per grammar** | The two are inverse functions, so a shared file would share a name and no code. Every writer change would also land in a file that the reader's "decoded output did not move" statement has to cover. What the directions share is tables, predicates and the value lexers (§ Detailed Implementation → Module layout) |
+| **A parser and its formatter in one file per grammar** | The two are inverse functions, so a shared file would share a name and no code. Every writer change would also land in a file that the reader's "decoded output did not move" statement has to cover. What the directions share is tables, predicates and the value lexers. The one formatter in a file the reader calls is the quoting routine in `keyword_text.rs`, which both writers call: it sits under a `write` gate, so the reader neither calls nor compiles it (§ Detailed Implementation → Module layout) |
 
 **The query, strictness, conformance and converters.**
 
@@ -3687,7 +3690,7 @@ everything about reading, the tables of the library design and of the property-b
 | **The reader's own parser and assertions on bytes as the only check of the XML** | The emitter and its escaper are hand-written. The escaper exists so that a conforming processor sees the stated text after attribute-value normalization, and `quick-xml` does not test that. `roxmltree` is a dev-dependency and stays out of the default graph |
 | **An independent LZ4 decoder in CI** (the C `lz4` crate in the `libzstd` lane) | A second C build, and a crate whose last release was 23 months before the encoder survey. liblz4 decodes the synthetic set once, maintainer-local (§ Independent validation) |
 | **An `arbitrary`-derived structured fuzz input** | It would put `arbitrary` in the crate's dev-dependencies, since the stable replay lane decodes the same corpus, and would make a hand-written seed unreadable |
-| **Run the examples from an integration test** | Cargo exposes built binaries to tests for `[[bin]]` targets and not for examples |
+| **Run the examples from an integration test in place of the script** | Cargo exposes built binaries to tests through `CARGO_BIN_EXE_*` for `[[bin]]` targets and not for examples. A test still reaches the example binaries a full `cargo test` builds in the same run, in the profile's `examples/` directory, and `tests/write_examples.rs` runs them for the behaviours a test states precisely. A test target run alone (`--test`) builds no example, so it grades whatever binary is there; the script builds before it runs, which is why it, and not a test, is what the `build` job and the corpus sweep run |
 | **The converter as a `[[bin]]` target or a workspace member; an argument-parsing dependency or a `--verify` flag for it** | A `[[bin]]` target or workspace member would be installed by `cargo install` and become a product with its own compatibility surface. An example is compiled under `-D warnings`, swept by the script, and promises nothing. The others are a dev-dependency of the whole crate for a dozen flags, and the cross-format comparison rule with two whole images in an example. The corpus round trip is that comparison |
 
 ## Acceptance Criteria
@@ -3851,9 +3854,11 @@ checks no padding. What a reader forgives is asserted on the bytes by tests that
 27. **The query and the write agree.** A property test over 10,000 documents and options from the
     seeded generator of § Testing mechanics, under both settings, fails unless every row a plan can
     raise in § Errors → Write validation order and § Conformance occurred. A row only another build
-    or host can raise (step 1b, a case of step 2b whose feature the build has, the no-clock refusal
-    of step 2c) is outside the table of the build under test, and its own test in
-    `tests/write_validation.rs` grades it in the lane that has it. The first row needs no reader.
+    can raise (step 1b, a case of step 2b whose feature the build has) is outside the table of the
+    build under test, and its own test in `tests/write_validation.rs` grades it in the lane that has
+    it. The no-clock refusal of step 2c is outside the table too, and no lane runs tests on a host
+    without a clock: the unit test that plans with the clock constant forced grades it. The first
+    row needs no reader.
 
     | Property | Assertion |
     | --- | --- |
@@ -3976,7 +3981,9 @@ checks no padding. What a reader forgives is asserted on the bytes by tests that
     those limits, and rereads under raised ones. An excess a setting causes is refused, not noted.
     Where the plan measures a bound (a compressed block's stored size, the positions after one, the
     XML header's length), the under-the-cap fixture is under the cap at the bound, and the just-over
-    fixture is uncompressed, so the bound is the size. Named fixtures: for `hdus_per_advance`, a
+    fixture is uncompressed, so the bound is the size. The header's length is the exception: its
+    closed bound `F + 20n` stays above the length an opener writes, so its just-over fixture puts
+    the cap one below the length the preamble states. Named fixtures: for `hdus_per_advance`, a
     data-less primary notes and is `LimitExceeded` at a cap of 0 and does neither at 1, and a
     primary image does neither at 0; for `skipped_block_bytes` on XISF, the reader is forward-only
     and reads only the last image.
@@ -4071,7 +4078,7 @@ checks no padding. What a reader forgives is asserted on the bytes by tests that
 66. **The writer stays in layer 1 and stays safe.** `#![forbid(unsafe_code)]` compiles with the
     writer in the crate, and the banned-construct grep covers the write modules and the examples.
 67. **One file names the normalizer.** The `greps` lane fails on `Normalizer`, or anything of
-    `src/normalize.rs` beyond `SampleRange` and `Sample`, in `src/write/`, `src/fits/encode.rs`,
+    `src/normalize.rs` beyond `SampleRange`, `Sample` and `Scaling`, in `src/write/`, `src/fits/encode.rs`,
     `src/xisf/encode.rs` or `src/xisf/compress.rs`, except in `src/write/sample_convert.rs`.
 68. **Write validation is ordered and every step has a test.** Each row of the three station tables
     of § Errors → Write validation order, step 3b too, has a test in `tests/write_validation.rs`,
@@ -4210,7 +4217,7 @@ The layout is the implementer's, with these exceptions:
 | Path | Why it is named here |
 | --- | --- |
 | `src/write/plan.rs` | **The only place that decides whether something can be written.** Every rule, every finding and the order of station 2 live here. `plan` destructures `WriteOptions` once into one parameter value per stage. No stage function takes the options whole, so a stage that read another stage's setting would show it in its signature (§ Options → The test matrix). The two `encode` modules render what the plan resolved and hold no rule that can refuse |
-| `src/write/sample_convert.rs` | **The only write file that names `Normalizer`.** No other file under `src/write/`, neither `encode` module and not `xisf/compress.rs` names anything of `normalize.rs` beyond `SampleRange` and `Sample`. A grep in CI holds the line with this one path excepted |
+| `src/write/sample_convert.rs` | **The only write file that names `Normalizer`.** No other file under `src/write/`, neither `encode` module and not `xisf/compress.rs` names anything of `normalize.rs` beyond `SampleRange`, `Sample` and `Scaling`, the last because `ImageReport::scaling` returns it. A grep in CI holds the line with this one path excepted |
 | `src/normalize.rs` | Step 1 of the library design's § Normalization is one crate-private function (`pub(crate)`, no public item), extracted with its body unchanged, called by `Normalizer::normalize` and by `physical_f32` and `physical_f64`. A second copy in the writer is the line `docs/intentional-patterns.md` exists to protect. For `Conversion::map`, the sealed half of `Sample` gains a `SampleFormat` constant and the projection back to a `SampleSlice`, and `Sample` a `'static` bound every implementor meets. No arithmetic and no public method changes |
 | `src/keyword_text.rs`, `src/xisf/wire.rs`, `src/xisf/scalars.rs` | **Both directions share tables, predicates and the value lexers. No formatter is shared.** The writer reads a caller's value text to decide whether an owned FITS keyword states the fact the image states and whether a scalar property is a serialization of its type. Both answers must match what the reader later reports, so they come from the reader's own lexers, moved with their bodies unchanged. `wire.rs` differs in timing and in kind: the reader holds its XISF spellings as match arms beside its decline reasons, so it has no table to move. Phase 3 writes the tables there and has the reader's arms read them, which changes reader bodies and is why that phase compares the corpus digests again (§ Build order). One check is not a reader lexer: the `Strict` test of integer property text is a predicate of its own beside `parse_integer` in `scalars.rs`, which accepts a subset of what that lexer reads (§ Writing XISF → Properties). A second parser in `plan.rs` would be a second opinion on what `32768.` means. `keyword_text.rs` also holds what only the writer uses: the quoting routine, the complex-pair predicate and the standard-keyword table with each keyword's declared type. That is why its gate, `any(write, all(read, any(fits, xisf)))`, names `write` with no format beside it (§ Features and packaging) |
 | `src/xisf/encode.rs` | **The XML emitter is hand-written** (§ Writing XISF → The XML header) |
@@ -4357,7 +4364,7 @@ counted.
 | Verdict equals outcome on every frame | The rules meet keyword and property text nobody invented |
 | Same-format and cross-format round trips, with `fitsrs` over written FITS | Identical native bits, identical metadata where the plan says lossless, and the flip on the frames it exists for: `BITPIX = 16` under `BZERO = 32768` |
 | Same-format copy under `Lenient` | The guarantee of § Conformance on real frames: no refused plan, and no loss outside its exceptions table, counted by subject and cause |
-| Every block-valued property copied and reread | *A copied block is lossless* over the corpus's 2,052 blocks, the astrometric solutions of the integrated masters among them |
+| Every block-valued property copied and reread | *A copied block is lossless* over the corpus's 2,052 blocks, the astrometric solutions of the integrated masters among them, except a block holding a property the writer generates, which a copy restates under the generated-properties row and the test counts apart |
 | The outcome counts | How many frames convert losslessly in each direction and what the rest lose, by effect and cause, under each conformance value. Every tile-compressed file fails `push_header` and is counted |
 | The cross-revision digest | *The release states that decoded output did not move*: a digest per decoded position, printed at 0.4.1 and at the release and compared outside the repository |
 
@@ -4366,10 +4373,146 @@ cover `UInt64`, `Normal` storage, big-endian or embedded pixel blocks, `RowInter
 or property blocks that are compressed, embedded or big-endian. Fixtures carry those alone.
 
 **Recorded here when run**, before the tag: the outcome counts; `E` per codec and level; the
-measurement behind `WRITE_MULTIPLE`, whose value and buffers § Hardening → Fuzzing records; the
+measurement behind `WRITE_MULTIPLE`, whose value § Hardening → Fuzzing states; the
 measured residency of an unsplit shuffled block; the header sizes of the two shapes of § Hardening →
 What a hostile source can make the writer hold; encode throughput; the powerset's time; the five
 maintainer-local checks.
+
+**Peak write memory, measured 2026-12-14** by `tests/peak_memory_write.rs` (allocation form,
+macOS arm64, release profile) and `tests/peak_memory_resident_write.rs` (resident form, the
+`rust:1` Linux container). `S` is the 25 MP frame, 50,331,648 bytes.
+
+`E` per codec and level. `E_bare` is one bare encoder call on an 8 MiB incompressible subblock
+into a supplied buffer; the constant is what `residency` adds, which the criterion holds between
+`E_bare` and twice it.
+
+| Codec, level | `E_bare`, bytes | Constant |
+| --- | --- | --- |
+| `zlib`, 1 to 9 | 319,326 at every level | 384 KiB |
+| `lz4` | 16,384 (the table of 32-bit entries) | 24 KiB, both tables |
+| `zstd` 1, 2, 3 | 582,704; 779,312; 1,303,600 | 704, 896, 1,472 KiB |
+| `zstd` 4, 5 and 6, 7 and 8 | 2,614,320; 3,138,608; 5,760,048 | 2,880, 3,456, 6,336 KiB |
+| `zstd` 9, 10 and 11, 12 | 11,002,928; 21,488,688; 42,460,208 | 12,096, 23,616, 46,656 KiB |
+| `zstd` 13, 14, 15 | 34,071,600; 50,848,816; 67,626,032 | 37,440, 55,872, 74,304 KiB |
+| `zstd` 16, 17, 18, 19 | 34,220,848; 50,998,064; 51,642,542; 85,196,974 | 37,632, 56,064, 56,768, 93,632 KiB |
+
+The estimates these replace stated 512 KiB for `zlib`, 64 KiB for `lz4` and 16 to 256 MiB for
+`zstd`. The writer's own state beside its named buffers, its positions, generated text and digest
+state, peaked 1,705 bytes over `H + R` (an XISF digest on a seekable sink) and 9,321 bytes for
+256 XISF images, so `residency` adds 4 KiB for it and 64 bytes an XISF image.
+
+The two shapes of § Hardening → What a hostile source can make the writer hold, written to XISF
+on either sink: the FITS file of 256 `IMAGE` extensions under a primary of 4096 cards, 1,802,880
+bytes, makes a unit of 56,383,243 bytes and peaks at 56,657,268 against a residency of
+56,668,427; 256 distinct XISF images reaching one 1 MiB `CONTINUE` chain, a unit of 1,100,022
+bytes, make one of 268,484,875 bytes and peak at 268,758,900 against 268,769,803. **Their XML
+headers, measured 2026-12-14**, are 56,382,715 bytes, 31.3 times the FITS source, and
+268,484,347 bytes, 244 times the XISF one: the header length field of each unit, equal to the
+bytes before `</xisf>` ends, the same on a sequential and on a seekable sink. Each unit is its
+16-byte preamble, that header and 512 bytes of samples.
+
+The unsplit shuffled block, `Subblocks::Auto` on a seekable sink: under `zlib` the peak is
+100,982,846 bytes (2.006 `S`) under both supplies, against a residency of 101,061,414; under
+`zstd` level 1, 101,442,832 against 101,585,701. An unshuffled block under `Whole` peaks at
+100,982,782 under both. The resident form converts the frame to shuffled `zstd` at 2.015 `S`
+above the baseline streamed and 2.006 `S` by `read_samples` then `write_image`, against an
+allowance of 2.466 `S`; to FITS at 299,008 bytes and to plain XISF at 262,144.
+
+The measurement behind `WRITE_MULTIPLE`, 16: over the seven write targets' seeds and a 60-second
+run of each, no write allocated more than the header-cap term plus 2.8 times its predicted
+output. On documents past that term, plain samples cost 1 to 1.4 times, an XISF digest or a
+shuffle 2, FITS `CHECKSUM` 3, Base16 text with a digest 5, and 20,000 duplicate-named FITS
+keywords of quotes under `Lenient` 14.1. The 25 MP frame shuffled under `zlib` into a `Vec`
+allocates 3.01 times its prediction.
+
+**The outcome counts, measured 2026-12-14** by `tests/corpus.rs`,
+`write::every_frame_copies_as_its_plan_says` (release profile, `--all-features`), over the 1,566
+frames of the walk. 1,437 are described: 60 FITS and 1,377 XISF. Of the rest, 120 are the
+tile-compressed files, each of whose positions `push_header` refuses as `Unsupported`, and one
+more has no position the reader accepts; 8 hold a position above the decode sweep's 1 GiB budget,
+8 positions in all, counted and not written. No frame fails a check.
+
+| Direction | `Strict`: lossless, with a loss, refused | `Lenient`: lossless, with a loss, refused |
+| --- | --- | --- |
+| FITS to FITS | 60, 0, 0 | 60, 0, 0 |
+| FITS to XISF | 46, 0, 14 | 59, 0, 1 |
+| XISF to XISF | 988, 389, 0 | 1,377, 0, 0 |
+| XISF to FITS | 446, 931, 0 | 446, 931, 0 |
+
+What the rest lose, by frame and by finding. FITS to XISF under `Strict`: 13 frames refused for
+`Refused`, `Conformance` on an image attribute, which `Lenient` writes
+with 13 `NonConforming` findings, and one refused under both values for `Refused`,
+`TargetFormat` on the samples. XISF to XISF under `Strict`: 389 frames with `NotWritten`,
+`Conformance`, over 1,183 properties and 18 keywords, which `Lenient` writes as 1,201
+`NonConforming` findings. XISF to FITS under either value: 931 frames with `NotWritten`,
+`TargetFormat`, over 6,862 properties and 952 attributes, and under `Strict` 2 frames with
+`NotWritten`, `Conformance` over 18 keywords, which `Lenient` writes. The `Note` findings are
+10,320 `WriterOwned` on properties from an XISF source and 180 `WriterOwned` on the document
+and 77 on keywords from a FITS source to XISF.
+
+The same-format copies under `Lenient` meet § Conformance → Same-format copies under `Lenient`
+with no exception used: none is refused and none has a `NotWritten` or `Altered` finding. Of the
+2,052 property blocks, 2,022 reread equal from a same-format copy under either value. The other
+30 are copies of `Metadata` properties the writer generates, held as `String` blocks, which a
+copy restates with the writer's own (`Note`, `WriterOwned`, the generated-properties row). Every
+image written to FITS, 60 from FITS and 1,377 from XISF under each value, is read by `fitsrs` as
+the samples stored, and the flip runs on 282 unsigned XISF images written to FITS and 32 FITS
+images under `BITPIX = 16`, `BZERO = 32768` written to XISF. The codec sets ran over one frame in
+sixteen, 90 frames with one position of the spread above the budget, under each of `zlib`, `lz4`
+and `zstd` with and without shuffling and each of the five digests on a seekable sink, with the
+same outcome in every one of the eleven: 63 frames lossless, 26 with `NotWritten`,
+`Conformance`, one refused, and 151 property blocks reread equal beside 5 restated.
+
+**Encode throughput, measured 2026-12-14** through `Writer`, on the `Writer` path a caller
+takes: `plan`, `sequential` over a sink that keeps nothing, one `write_image` and `finish`,
+timed from the opener to the end of `finish` and the best of three. The frames are two of the
+corpus's `xisf_variants`, 9,576 by 6,388 by one channel (61,171,488 samples), read with
+`read_samples` before the clock starts: the `UInt16` frame, 122,342,976 bytes, and its `Float32`
+counterpart, 244,685,952 bytes. Release profile, `--features libzstd`, macOS on Apple M5 Max,
+one thread. Figures are input megabytes (10^6 bytes) a second, then stored bytes over input
+bytes. The `UInt16` rows were measured twice, and agree within 5 percent.
+
+| Configuration | `UInt16`: MB/s, stored/input | `Float32`: MB/s, stored/input |
+| --- | --- | --- |
+| FITS | 40,426; 1.000 | 47,835; 1.000 |
+| FITS, `fits_checksum` | 7,154; 1.000 | 7,158; 1.000 |
+| XISF, plain | 45,000; 1.000 | 46,901; 1.000 |
+| XISF, SHA-256 | 3,234; 1.000 | 3,096; 1.000 |
+| XISF, `lz4`; `lz4+sh` | 525, 0.578; 1,615, 0.570 | 879, 0.449; 686, 0.570 |
+| XISF, `zlib` 1; `zlib+sh` 1 | 332, 0.461; 453, 0.324 | 273, 0.380; 276, 0.326 |
+| XISF, `zlib` 6; `zlib+sh` 6 | 20, 0.361; 84, 0.325 | 22, 0.228; 23, 0.294 |
+| XISF, `zlib` 9; `zlib+sh` 9 | 7, 0.358; 47, 0.324 | 6, 0.214; 9, 0.290 |
+| XISF, `zstd` 1; `zstd+sh` 1 | 510, 0.377; 1,042, 0.301 | 627, 0.238; 653, 0.276 |
+| XISF, `zstd` 3; `zstd+sh` 3 | 336, 0.353; 493, 0.312 | 615, 0.235; 345, 0.308 |
+| XISF, `zstd` 9; `zstd+sh` 9 | 79, 0.349; 109, 0.317 | 89, 0.223; 72, 0.292 |
+| XISF, `zstd` 19; `zstd+sh` 19 | 4, 0.308; 2, 0.289 | 4, 0.169; 2, 0.256 |
+
+Uncompressed output runs at memory speed, the byte-order pass and the flip included, and a
+digest costs what the hash costs. Every compressed row is the encoder's own speed: the default
+level, 1, of each codec writes either frame in under a second, and the top level of each takes 3
+to 108 s and stores from 0 percent less than level 1 (shuffled `UInt16` under `zlib`) to 44
+percent less (unshuffled `Float32` under `zlib`).
+
+**The feature powerset's time, measured 2026-12-14** by `tools/feature-powerset.sh`, the 32
+combinations, on macOS on Apple M2 Ultra (24 cores): 57 s from an empty target directory, 33 s
+after an edit to `src/lib.rs` with the dependencies built, and 4 s with nothing changed. The
+estimate of § Operations → The powerset, 70 to 80 s from 0.4.1's 16 to 18 s for 8
+combinations, was for the second case; the `build` lane's runner is slower than this machine.
+
+**The five maintainer-local checks, run 2026-12-14** on macOS arm64, every unit written under
+`Strict` by the `#[ignore]`d tests of `local_validators` in `tests/conformance_write.rs` or by the
+two examples, synthetic, and removed after the run. No check found a defect.
+
+| Check | Tool | Result |
+| --- | --- | --- |
+| Schema validation | `tools/validate-xisf-schema.sh`: `xmllint` of libxml2 2.9.13 against `xisf-1.0.xsd` as published on 2026-12-14 (SHA-256 `0ca64e8ae33e75e58dad8e0abdb41900fe86752f7a058bed125f792545951ab2`) | 35 headers, all valid: the 22 keyword and property rows of the conformance tables and the 8 rows of the unmoved table that `Strict` writes (16 documents are refused and write nothing, the image-attribute rows among them), and five documents holding an embedded image block and an embedded property block each with a checksum, in Base64 and in Base16, an inline property block, an empty `F64Vector`, `offset="-0"`, compressed subblocks under big-endian, alignment, and several images in `Normal` and planar storage |
+| PixInsight | PixInsight Core 1.9.6 Lockhart, build 1723 (arm64), in automation mode | The 26 units of `13_xisf_codecs` built with `libzstd` and the unit of `12_multi_image`, 29 images, open with no read-side warning, as do the four FITS files of `12_multi_image`. The stronger form: each of the 29 images saved by PixInsight as FITS and read back by this crate's reader is the XISF image bit for bit, native samples compared, `UInt16` through the Table 11 flip |
+| `fitsverify` | `fitsverify` 4.22 (CFITSIO 4.7.0) | 138 units, 69 with `fits_checksum` off and the same 69 with it on: the FITS conformance rows `Strict` writes, the nine sample formats, the three layouts. 0 errors. 18 warnings, one on each of the 18 sample-format units, the units that hold a `CONTINUE` string: the long-string convention without the `LONGSTRN` keyword, which FITS 4.0 Appendix H says is no longer required or recommended, and which the writer, stating no keyword the caller did not, does not add. The checksum units verify their `CHECKSUM` and `DATASUM`. The five FITS files of `08_write_image` and `12_multi_image` verify with no warning |
+| Independent LZ4 decode | liblz4 1.11.1 (`LZ4_decompress_safe` through `ctypes`), `tools/independent-decode.py` | 8 units, `UInt16` and `Float32`, shuffled and not, whole and in 4 KiB subblocks: 20 subblocks decoded, every block equal to its input |
+| Independent zlib decode | the system's zlib 1.2.12 through Python's `zlib` module, the same tool | 24 units at levels 1, 6 and 9 over the same axes: 60 subblocks decoded, every block equal to its input |
+
+Written XISF is therefore validated against another implementation's reading, PixInsight's, as
+well as against this crate's reading of the specification.
 
 ### Testing mechanics
 
@@ -4501,7 +4644,7 @@ is; what changed is a line in `CHANGELOG.md`.
 | Entry | Amendment |
 | --- | --- |
 | *Header-derived text is `Arc<str>`, never `String`* | The invariant covers the write report: a finding holds its item by reference count, and a document-scope finding appears once |
-| *The normalization line* | No write module imports `normalize` except `src/write/sample_convert.rs`, and a grep holds it. The conversion loop is element-wise and holds no reduction |
+| *The normalization line* | No write module names `Normalizer` or anything of `normalize` beyond `SampleRange`, `Sample` and `Scaling` except `src/write/sample_convert.rs`, and a grep holds it. The conversion loop is element-wise and holds no reduction |
 | An entry recorded with the others | A failed internal check returns `Io` from the writer and panics in the reader. The entry records the difference in both directions, so that neither is corrected to match the other (§ Errors → A failed internal check) |
 
 **Files outside `docs/`**, listed so the implementation change is complete. None is edited by

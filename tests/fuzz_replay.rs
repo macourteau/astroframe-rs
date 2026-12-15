@@ -35,51 +35,34 @@
 mod alloc;
 mod common;
 
-use astroframe::{DecodeOptions, EqualLengthSubblocks, Limits, Reader, Samples, Source};
+// The fuzz crate's limits, bounds and structured-input decoder, compiled here from the same
+// file, so a corpus file replays as the target that grew it read it.
+#[path = "../fuzz/src/input.rs"]
+mod input;
+
+// The oracles of the seven write targets, from the same files the fuzz crate compiles.
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[path = "../fuzz/src/carried.rs"]
+mod carried;
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+#[path = "../fuzz/src/copy_lenient.rs"]
+mod copy_lenient;
+#[cfg(feature = "write")]
+#[path = "../fuzz/src/write.rs"]
+mod write;
+
+use astroframe::{DecodeOptions, EqualLengthSubblocks, Reader, Samples, Source};
 use common::Hdu;
 use common::xisf::{
     PropertyBlock, Stored, Unit, base64, le_u16, lz4, raw_unit, repeating_u16, shuffle, zlib,
     zstd_raw,
 };
+use input::{accumulate_implied, bound, options, property_blocks_bound};
 use std::io::Cursor;
 use std::ops::ControlFlow;
 
 #[global_allocator]
 static ALLOCATOR: alloc::Counting = alloc::Counting;
-
-/// `fuzz/src/lib.rs`'s `ALLOC_MULTIPLE`, kept in step by hand — the fuzz crate is not a
-/// dependency of the test crate, the same seam `tests/header_alloc.rs` documents.
-const ALLOC_MULTIPLE: usize = 32;
-
-/// `fuzz/src/lib.rs`'s `bound()`: `ALLOC_MULTIPLE x input_length + xml_header_bytes`. The
-/// header-cap term is there because a twenty-byte input may legitimately declare a header the
-/// reader grows toward.
-fn bound(input_len: usize) -> usize {
-    ALLOC_MULTIPLE
-        .saturating_mul(input_len)
-        .saturating_add(limits().xml_header_bytes as usize)
-}
-
-/// `fuzz/src/lib.rs`'s `property_blocks_bound()`: the general bound plus three times the
-/// `property_blocks_total_bytes` cap in force, which is what one reader's lifetime of fetches
-/// may allocate.
-fn property_blocks_bound(input_len: usize) -> usize {
-    let total = usize::try_from(limits().property_blocks_total_bytes).unwrap_or(usize::MAX);
-    bound(input_len).saturating_add(total.saturating_mul(3))
-}
-
-/// `fuzz/src/lib.rs`'s `accumulate_implied`, for the one lane that is allowed it:
-/// `read_image()` allocates its destination on every call, so its bound carries the
-/// geometry-implied size of every occurrence on top of the general one, each capped by the
-/// decoded-output cap that refuses a larger destination before allocating it.
-fn accumulate_implied(total: usize, width: u32, height: u32, channels: u32, bytes: u32) -> usize {
-    let samples = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(u64::from(channels));
-    let geometry_bytes = samples.saturating_mul(u64::from(bytes.max(4)));
-    let occurrence = geometry_bytes.min(limits().decoded_output_bytes);
-    total.saturating_add(usize::try_from(occurrence).unwrap_or(usize::MAX))
-}
 
 /// `fuzz/src/lib.rs`'s `assert_within`, with its message: a failure is a bug in the
 /// allocation until someone names the buffer and shows otherwise.
@@ -90,28 +73,6 @@ fn assert_within(total: usize, bound: usize, target: &str, input_len: usize) {
          byte bound. Presume this is a bug in the allocation, not a bad bound: name the \
          buffer that allocated and show why it is legitimate before touching ALLOC_MULTIPLE."
     );
-}
-
-/// The tightened caps every fuzz target constructs its `Reader` with. Kept identical to the
-/// fuzz crate's `limits()` so a seed behaves the same in both.
-fn limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.total_samples = 1 << 18;
-    limits.decoded_output_bytes = 1 << 20;
-    limits.zstd_window_bytes = 1 << 20;
-    limits.property_block_bytes = 1 << 18;
-    limits.property_blocks_total_bytes = 1 << 19;
-    limits
-}
-
-/// The fuzz crate's `options()`: [`limits`], and the reading of an equal-length XISF subblock
-/// the input's last byte picks.
-fn options(data: &[u8]) -> DecodeOptions {
-    let reading = match data.last() {
-        Some(byte) if byte & 1 == 1 => EqualLengthSubblocks::TryDecompress,
-        _ => EqualLengthSubblocks::Uncompressed,
-    };
-    DecodeOptions::from(limits()).with_equal_length_subblocks(reading)
 }
 
 /// A `Read` with no `Seek`, matching the `decode_sequential` target's source.
@@ -749,7 +710,267 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
         }
         seeds.push(("fits/inherited-roworder-chain".into(), common::file(&hdus)));
     }
+    // Three files a copy reaches, for `copy_lenient`, whose oracle needs positions the reader
+    // accepts: the decline-shaped seeds above give it nothing to copy. Every keyword form a
+    // conforming header holds; the records of the rules `Conformance` moves, beside a float
+    // extension; an image-holding primary whose scaled extension asks for `INHERIT`.
+    seeds.push((
+        "fits/copy-every-form".into(),
+        common::file(&[Hdu::primary()
+            .image_2d(16, 2, 2)
+            .unsigned_convention(16)
+            .card("OBJECT", "'M31     '")
+            .card_with_comment("EXPTIME", "300.0", "[s] exposure")
+            .raw(b"BARE    = 1/tight")
+            .card("OBJECT", "'M31'")
+            .raw(
+                b"LONG    = 'abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmno&'",
+            )
+            .raw(b"CONTINUE  'pqrstuvwxyz' / the long one")
+            .raw(b"HIERARCH ESO DET CHIP = 'CCD-1' / the chip")
+            .commentary("HISTORY", "calibrated")
+            .raw(b"        blank-name commentary")
+            .card("CHECKSUM", "'0000000000000000'")
+            .data_i16(&[-32768, -1, 0, 32767])]),
+    ));
+    seeds.push((
+        "fits/copy-lenient-rules".into(),
+        common::file(&[
+            Hdu::primary()
+                .image_2d(16, 2, 1)
+                .raw(b"NAXIS01 =                    1")
+                .raw(b"GROUPS  =                    F")
+                .raw(b"TFORM1  = 'J       '")
+                .raw(b"OBJECT  =                   42")
+                .raw(b"OBJECT  = M31")
+                .raw(b"a  b    =                    1")
+                .raw(b"PLAIN   =                    1")
+                .raw(b"CONTINUE  plain")
+                .data_i16(&[1, -2]),
+            Hdu::extension("IMAGE")
+                .image_2d(-32, 2, 1)
+                .card("PCOUNT", "0")
+                .card("GCOUNT", "1")
+                .card("BLANK", "5")
+                .data_f32(&[1.5, -0.0]),
+        ]),
+    ));
+    // The two shapes `copy_lenient` found, as `tests/fits_copy.rs` builds them: a name the
+    // name field holds beside a comment its `HIERARCH` record does not, and a later `BLANK` the
+    // reader does not consult.
+    seeds.push((
+        "fits/copy-name-field-comment".into(),
+        common::file(&[Hdu::primary()
+            .image_2d(8, 1, 1)
+            .raw(
+                format!(
+                    "ET CHIP = /CCD-1' / the chip{}HISTORY calibr",
+                    " ".repeat(38)
+                )
+                .as_bytes(),
+            )
+            .data_u8(&[7])]),
+    ));
+    // A data-less primary holding document keywords, then an image whose data fills its block,
+    // so that the copy's option bytes, read backwards from the byte before the last, are the
+    // sample bytes: the eleventh draws `FitsLayout::PrimaryImage`, under which the document
+    // keywords are written after the image's own and reread as its. Found by the fuzzer.
+    let mut pixels = vec![0u8; 2880];
+    pixels[2880 - 12] = 1;
+    seeds.push((
+        "fits/copy-primary-image-layout".into(),
+        common::file(&[
+            Hdu::primary()
+                .card("BITPIX", "8")
+                .card("NAXIS", "0")
+                .card("EXTEND", "T")
+                .commentary("HISTORY", "card 0")
+                .commentary("HISTORY", "card 1"),
+            Hdu::extension("IMAGE")
+                .image_2d(8, 2880, 1)
+                .card("PCOUNT", "0")
+                .card("GCOUNT", "1")
+                .card("OBJECT", "'M31'")
+                .data_u8(&pixels),
+        ]),
+    ));
+    seeds.push((
+        "fits/copy-later-blank".into(),
+        common::file(&[Hdu::primary()
+            .image_2d(16, 2, 1)
+            .card("BLANK", "5")
+            .raw(b"BLANK   =                    5                        *")
+            .data_i16(&[1, -2])]),
+    ));
+    seeds.push((
+        "fits/copy-inherit-behind-an-image".into(),
+        common::file(&[
+            Hdu::primary().image_2d(8, 2, 1).data_u8(&[1, 2]),
+            Hdu::extension("IMAGE")
+                .image_2d(16, 2, 1)
+                .card("PCOUNT", "0")
+                .card("GCOUNT", "1")
+                .card("INHERIT", "T")
+                .card("BSCALE", "2.0")
+                .card("BZERO", "10.0")
+                .data_i16(&[3, -4]),
+        ]),
+    ));
 
+    // Two XISF units a copy reaches, for `copy_lenient`: every keyword form, property scope
+    // and image attribute this version's XISF writer writes; and the rules `Conformance` moves,
+    // beside a string ending in a blank a `CONTINUE` chain kept and a property whose value sits
+    // at a URL.
+    seeds.push((
+        "xisf/copy-every-form".into(),
+        Unit::new()
+            .xml(concat!(
+                r#"<Metadata><Property id="XISF:CreationTime" type="TimePoint" value="2026-01-01T00:00:00Z"/>"#,
+                r#"<Property id="XISF:Title" type="String">T</Property></Metadata>"#
+            ))
+            .attached_blocks(
+                concat!(
+                    r#"<Image geometry="2:2:3" sampleFormat="UInt16" bounds="0:1000" colorSpace="RGB" imageType="Light" offset="-0" orientation="90;flip" id="frame" uuid="0f8fad5b-d9cb-469f-a165-70867728950e" {loc}>"#,
+                    r#"<FITSKeyword name="OBJECT" value="'O''Brien'" comment="the target"/>"#,
+                    r#"<FITSKeyword name="EXPTIME" value="300.0" comment=""/>"#,
+                    r#"<FITSKeyword name="HISTORY" value="" comment="calibrated"/>"#,
+                    r#"<Property id="Instrument:Camera:Name" type="String">cam&#9;1</Property>"#,
+                    r#"<Property id="Instrument:ExposureTime" type="Float32" value="300" format="%.1f" comment="s"/>"#,
+                    r#"<ColorFilterArray pattern="RGGB" width="2" height="2" name="Bayer"/>"#,
+                    r#"<Resolution horizontal="300" vertical="300" unit="cm"/>"#,
+                    r#"<DisplayFunction m="0.25:0.5:0.125:1" s="0:0:0:0" h="1:1:1:1" l="0:0:0:0" r="1:1:1:1"/>"#,
+                    r#"</Image>"#,
+                    r#"<Image geometry="2:1:1" sampleFormat="Float32" bounds="0:1" {loc1}/>"#
+                ),
+                vec![le_u16(&(0..12).collect::<Vec<u16>>()), vec![0, 0, 0, 0, 0, 0, 128, 63]],
+            )
+            .build(),
+    ));
+    // The second also holds the block-valued rows: a block in each location, big-endian ones of
+    // one and of two bytes, a matrix and a compressed one, and the block rows `Conformance`
+    // moves (a `String` block that is not UTF-8 or holds 0x00, a zero-length one, one under a
+    // scalar type, one under a type the specification does not define), beside a block in
+    // `Metadata`.
+    let packed = zlib(&shuffle(&(0u8..32).collect::<Vec<u8>>(), 2));
+    let blocks = [
+        PropertyBlock::new(
+            r#"id="Pipeline:Big" type="UI16Vector" length="3" byteOrder="big""#,
+            &[0, 1, 0, 2, 0, 3],
+            Stored::Attachment,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Bytes" type="UI8Vector" length="3" byteOrder="big""#,
+            &[9, 8, 7],
+            Stored::InlineBase64,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Matrix" type="UI8Matrix" rows="2" columns="2""#,
+            &[1, 2, 3, 4],
+            Stored::EmbeddedHex,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Packed" type="UI16Vector" length="16" compression="zlib+sh:32:2""#,
+            &packed,
+            Stored::Attachment,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Latin" type="String""#,
+            &[0x63, 0xe9],
+            Stored::InlineHex,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Nul" type="String""#,
+            &[0x61, 0, 0x62],
+            Stored::EmbeddedBase64,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Empty" type="String""#,
+            &[],
+            Stored::InlineBase64,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Scalar" type="Float64""#,
+            &1.5f64.to_le_bytes(),
+            Stored::Attachment,
+        ),
+        PropertyBlock::new(
+            r#"id="Pipeline:Custom" type="Custom" rows="1" columns="3""#,
+            &[5, 6, 7],
+            Stored::InlineBase64,
+        ),
+    ];
+    // Text the reader accepted from a header that is not well-formed XML: U+0001 in a property
+    // identifier and in a keyword value, each item left out whole, and in a keyword's and a
+    // property's comment, each comment left out alone, beside a clean keyword and property
+    // that reread as stated.
+    seeds.push((
+        "xisf/copy-non-char-identifier".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt8" {loc}>"#,
+                    "<Property id=\"Instrument:Camera\u{1}Name\" type=\"String\">cam</Property>",
+                    r#"<Property id="Instrument:Camera:Gain" type="Float32" value="1.5"/>"#,
+                    "<Property id=\"Instrument:Filter\" type=\"String\" comment=\"lum\u{1}\">L</Property>",
+                    "<FITSKeyword name=\"OBJECT\" value=\"'M\u{1}31'\" comment=\"target\"/>",
+                    r#"<FITSKeyword name="EXPTIME" value="300" comment="s"/>"#,
+                    "<FITSKeyword name=\"FILTER\" value=\"'L'\" comment=\"lum\u{1}\"/>",
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
+    // A copy whose option bytes, its last before the final one read backwards, draw a zstd
+    // block: creation time 0, no other-format settings, compression on, codec 2. The fuzz build
+    // has no zstd encoder, and the copy is written with no codec rather than refused at 2b.
+    seeds.push((
+        "xisf/copy-zstd-draw".into(),
+        Unit::new()
+            .attached(
+                r#"<Image geometry="5:1:1" sampleFormat="UInt8" {loc}></Image>"#,
+                vec![2, 1, 0, 0, 7],
+            )
+            .build(),
+    ));
+    // The same text in an image attribute, the image `id`: the plan is refused, `TargetFormat`,
+    // and nothing is written.
+    seeds.push((
+        "xisf/copy-non-char-attribute".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    "<Image geometry=\"2:1:1\" sampleFormat=\"UInt8\" id=\"fr\u{1}ame\" {loc}>",
+                    r#"<FITSKeyword name="EXPTIME" value="300" comment="s"/>"#,
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
+    seeds.push((
+        "xisf/copy-lenient-rules".into(),
+        Unit::new()
+            .xml(&format!(
+                r#"<Metadata><Property id="Pipeline:Thumbnail" type="UI8Vector" length="4" location="inline:base64">{}</Property></Metadata>"#,
+                base64(&[1, 2, 3, 4])
+            ))
+            .image_with_children(
+                r#"geometry="2:1:1" sampleFormat="UInt8" colorSpace="RGB" id="1 bad""#,
+                concat!(
+                    r#"<FITSKeyword name="low.er" value="1" comment="caf&#233;"/>"#,
+                    r#"<FITSKeyword name="" value="" comment="blank name"/>"#,
+                    r#"<FITSKeyword name="COMMENT" value="5" comment="c"/>"#,
+                    r#"<FITSKeyword name="LONG" value="'tail  &amp;'" comment=""/>"#,
+                    r#"<FITSKeyword name="CONTINUE" value="''" comment=""/>"#,
+                    r#"<Property id="P:X" type="Int8" value="300"/>"#,
+                    r#"<Property id="P:X" type="String" location="url(https://example.invalid/x)"/>"#,
+                ),
+                vec![1, 2],
+                &blocks,
+            )
+            .build(),
+    ));
     // **Property blocks**, for `xisf_property_blocks`. A mutator assembles none of these from
     // nothing: a `type` naming a block, a `location` whose form agrees with where the bytes
     // are, and for an attachment a position past the header that the fixed point solves.
@@ -897,22 +1118,632 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
     seeds
 }
 
+/// The structured seeds of the write targets, built here as the choices they make, so each
+/// reads as what it asks for. `transcode` and `copy_lenient` take files, which
+/// [`synthetic_seeds`] builds.
+#[cfg(feature = "write")]
+fn write_seeds() -> Vec<(&'static str, String, Vec<u8>)> {
+    use input::{DEFAULT_OPTIONS, Seed};
+    // Every option at its default and no converter, then the document.
+    let defaults = || Seed::new().bytes(&[0; DEFAULT_OPTIONS]);
+    // The options with byte `at` of the draw set to `value`.
+    let option = |at: usize, value: u8| {
+        let mut bytes = [0u8; DEFAULT_OPTIONS];
+        bytes[at] = value;
+        Seed::new().bytes(&bytes)
+    };
+    // A keyword tuple, as `input::keyword` takes it: its serialization (string, literal,
+    // commentary), name, value, and a comment on a bit.
+    let keyword = |seed: Seed, kind: u8, name: &str, value: &str, comment: Option<&str>| {
+        let seed = seed.byte(kind).text(name).text(value);
+        match comment {
+            Some(c) => seed.byte(1).text(c),
+            None => seed.byte(0),
+        }
+    };
+    // `write_lenient` and `write_xisf_text`: a one-sample `UInt8` image stating no attribute,
+    // then tuples.
+    let one_sample = |seed: Seed| seed.byte(0).bytes(&[0; 11]);
+    // A document keyword tuple of `write_lenient` or `write_xisf_text`: document scope, no
+    // property.
+    let lenient_keyword = |kind: u8, name: &str, value: &str| {
+        keyword(
+            one_sample(defaults()).byte(0).byte(0),
+            kind,
+            name,
+            value,
+            None,
+        )
+        .0
+    };
+    let mut seeds: Vec<(&'static str, String, Vec<u8>)> = vec![
+        // Criterion 57's four seeds.
+        (
+            "write_lenient",
+            "xisf-hierarch-string".into(),
+            lenient_keyword(0, "HIERARCH", "x=y"),
+        ),
+        (
+            "write_lenient",
+            "xisf-hierarch-literal".into(),
+            lenient_keyword(1, "HIERARCH", "=1"),
+        ),
+        (
+            "write_lenient",
+            "xisf-quoted-literal".into(),
+            lenient_keyword(1, "K", "'abc'xyz"),
+        ),
+        (
+            "write_lenient",
+            "fits-hierarch-commentary-tab".into(),
+            lenient_keyword(2, "HIERARCH", "A\t=1"),
+        ),
+    ];
+
+    // `write_fits_cards`: one image, then keyword tuples, each followed by its scope bit.
+    let cards = |seed: Seed| {
+        let seed = seed.byte(0).byte(0);
+        let seed = keyword(
+            seed,
+            0,
+            "OBJECT",
+            &"long string ".repeat(20),
+            Some("a comment"),
+        );
+        let seed = keyword(seed.byte(1), 1, "HIERARCH ESO DET DIT", "1.5", None);
+        let seed = keyword(
+            seed.byte(0),
+            0,
+            "QUOTE",
+            "it's '' here",
+            Some(&"c".repeat(90)),
+        );
+        let seed = keyword(seed.byte(1), 2, "HISTORY", &"h".repeat(150), None);
+        let seed = keyword(
+            seed.byte(0),
+            1,
+            "EXPTIME",
+            "1.5",
+            Some("seconds / and a slash"),
+        );
+        keyword(seed.byte(1), 2, "COMMENT", "", None).byte(0).0
+    };
+    seeds.push(("write_fits_cards", "every-form".into(), cards(defaults())));
+    seeds.push((
+        "write_fits_cards",
+        "every-form-lenient".into(),
+        cards(option(0, 1)),
+    ));
+    seeds.push((
+        "write_fits_cards",
+        "every-form-natural-padding".into(),
+        cards(option(12, 1)),
+    ));
+    seeds.push((
+        "write_fits_cards",
+        "every-form-checksum".into(),
+        cards(option(13, 1)),
+    ));
+
+    // `write_xisf_text`: attributes stating text of every awkward shape, then tuples: each a
+    // scope bit, a property bit, and the tuple.
+    let text = |seed: Seed| {
+        let awkward = "<&>\"' \t\n\r]]>";
+        // Bounds, colour space and pixel storage unstated; offset unstated; orientation,
+        // image type, id and uuid stated with awkward text; then the CFA, resolution and
+        // display function unstated.
+        let seed = seed
+            .byte(0)
+            .bytes(&[0, 0, 0, 0])
+            .byte(1)
+            .text(awkward)
+            .byte(1)
+            .text(awkward)
+            .byte(1)
+            .text(awkward)
+            .byte(1)
+            .text(awkward)
+            .bytes(&[0, 0, 0]);
+        let seed = keyword(seed.byte(1).byte(0), 0, "OBJECT", awkward, Some(awkward));
+        // A String property: its id, a canonical type by index, a text value, a format and a
+        // comment.
+        let seed = seed
+            .byte(1)
+            .byte(1)
+            .text("Fuzz:Text")
+            .byte(0)
+            .byte(0)
+            .byte(0)
+            .text(awkward)
+            .byte(1)
+            .text(awkward)
+            .byte(1)
+            .text(awkward);
+        keyword(seed.byte(0).byte(0), 2, "HISTORY", "x\u{1}y", None).0
+    };
+    seeds.push(("write_xisf_text", "awkward-text".into(), text(defaults())));
+    // A keyword whose name and value the reader trims to nothing, before one named nothing
+    // that rereads as commentary: the second is altered, and its tuple is the first one's
+    // reread. Found by the fuzzer, and what the oracle grades by order as well as by tuple.
+    let blank = |seed: Seed| keyword(seed.byte(0).byte(0), 1, "\n\n", "\n", None);
+    seeds.push((
+        "write_xisf_text",
+        "trimmed-names-before-an-empty-one".into(),
+        keyword(
+            blank(one_sample(option(0, 1))).byte(0).byte(0),
+            1,
+            "",
+            "",
+            None,
+        )
+        .0,
+    ));
+    // An empty-named `Other` keyword before an empty-named string and a trimmed name: the first
+    // rereads as commentary and the third as the first's tuple, so matched by content the third
+    // takes the first's record and the string none. Found by the fuzzer.
+    let document_keyword = |seed: Seed, kind: u8, name: &str, value: &str| {
+        keyword(seed.byte(0).byte(0), kind, name, value, None)
+    };
+    // Under `Strict`, a comment outside 0x20 to 0x7E is left out alone: the keyword is written
+    // with an empty one, a `NotWritten` finding names it, and the keyword after it rereads as
+    // stated. Found by the fuzzer through `transcode`.
+    seeds.push((
+        "write_xisf_text",
+        "a-comment-left-out-alone".into(),
+        document_keyword(
+            keyword(
+                one_sample(defaults()).byte(0).byte(0),
+                1,
+                "BARE",
+                "1",
+                Some("caf\u{e9}"),
+            ),
+            0,
+            "OBJECT",
+            "M31",
+        )
+        .0,
+    ));
+    seeds.push((
+        "write_xisf_text",
+        "empty-names-matched-by-order".into(),
+        document_keyword(
+            document_keyword(
+                document_keyword(one_sample(option(0, 1)), 1, "", ""),
+                0,
+                "",
+                "",
+            ),
+            1,
+            "\n\n",
+            "\n",
+        )
+        .0,
+    ));
+    seeds.push((
+        "write_xisf_text",
+        "awkward-text-lenient".into(),
+        text(option(0, 1)),
+    ));
+    seeds.push((
+        "write_xisf_text",
+        "awkward-text-embedded".into(),
+        text(option(6, 1)),
+    ));
+
+    // `write_xisf_block`: sample bytes, then the settings as the last bytes: the options with
+    // compression on (codec, shuffle, a level or none, a subblock setting), then the sample
+    // format, channels, width, feed order, pixel storage and the Table 11 bit.
+    let random: Vec<u8> = {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        (0..3000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    };
+    let smooth: Vec<u8> = (0..3000u32).map(|i| (i / 7) as u8).collect();
+    for (codec, name) in [(0u8, "zlib"), (1, "lz4"), (2, "zstd")] {
+        for shuffle in [0u8, 1] {
+            for (samples, kind) in [(&random, "random"), (&smooth, "smooth")] {
+                let settings = Seed::new()
+                    .bytes(&[0, 0, 0, 1, codec, shuffle, 0, 2])
+                    .u32(7)
+                    .bytes(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                    .byte(1)
+                    .byte(2)
+                    .u16(10)
+                    .bytes(&[1, 1, 1]);
+                let mut settings = settings.0;
+                settings.resize(write::BLOCK_SETTINGS, 0);
+                let mut seed = samples.clone();
+                seed.extend_from_slice(&settings);
+                seeds.push((
+                    "write_xisf_block",
+                    format!("{name}-shuffle{shuffle}-{kind}-bytes7"),
+                    seed,
+                ));
+            }
+        }
+    }
+
+    // One-byte subblocks of LZ4: an encoder that made a hash table per subblock allocated it
+    // four thousand times over, above the write bound.
+    let mut seed: Vec<u8> = (0..4096u32).map(|i| (i / 3) as u8).collect();
+    let mut settings = Seed::new()
+        .bytes(&[0, 0, 0, 1, 1, 0, 0, 2])
+        .u32(1)
+        .bytes(&[1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        .byte(1)
+        .byte(2)
+        .u16(10)
+        .bytes(&[1, 1, 1])
+        .0;
+    settings.resize(write::BLOCK_SETTINGS, 0);
+    seed.extend_from_slice(&settings);
+    seeds.push(("write_xisf_block", "lz4-one-byte-subblocks".into(), seed));
+
+    // `write_structured`: a target, the options, a bit for small limits, the document and
+    // the sample bytes, then the runs: the sink kind, a bit and a byte for the failing sink,
+    // and the run lengths and misuse.
+    let image = |seed: Seed, format: u8, w: u8, h: u8, c: u8| {
+        let seed = seed.bytes(&[format, w, h, c, 0, 0]).bytes(&[0; 11]).byte(1);
+        keyword(seed, 0, "OBJECT", "M31", Some("a comment")).byte(0)
+    };
+    // `limits`: the small-limits bit and, when it is set, the draw of each cap.
+    let structured = |target: u8, options: Seed, limits: &[u8], fail: Option<u16>| {
+        let seed = options.bytes(limits).byte(2);
+        let seed = image(
+            image(Seed(vec![target]).bytes(&seed.0), 1, 3, 2, 0),
+            7,
+            2,
+            2,
+            1,
+        );
+        let seed = keyword(seed.byte(1), 1, "EXPTIME", "1.5", None).byte(0);
+        let seed = seed.raw(&random[..200]).byte(0);
+        let seed = match fail {
+            Some(at) => seed.byte(1).u16(at),
+            None => seed.byte(0),
+        };
+        seed.bytes(&[3, 0, 2, 3, 1, 1, 3, 2, 5, 0, 0, 0]).0
+    };
+    seeds.push((
+        "write_structured",
+        "fits-two-images".into(),
+        structured(0, defaults(), &[0], None),
+    ));
+    seeds.push((
+        "write_structured",
+        "xisf-two-images".into(),
+        structured(1, defaults(), &[0], None),
+    ));
+    seeds.push((
+        "write_structured",
+        "fits-failing-sink".into(),
+        structured(0, defaults(), &[0], Some(3000)),
+    ));
+    seeds.push((
+        "write_structured",
+        "xisf-failing-sink".into(),
+        structured(1, defaults(), &[0], Some(500)),
+    ));
+    // A header cap of 100 bytes, which the header passes, under `Lenient`, which writes the
+    // float image with no bounds: the plan reports the cap, `ReaderLimits`, and the reread under
+    // the plan's limits is skipped. Without the finding the oracle rereads under that cap and
+    // the reader refuses the file.
+    let mut header_cap = vec![1, 1];
+    header_cap.extend_from_slice(&100u16.to_le_bytes());
+    header_cap.extend_from_slice(&[0; 19]);
+    seeds.push((
+        "write_structured",
+        "xisf-header-past-a-small-cap".into(),
+        structured(1, option(0, 1), &header_cap, None),
+    ));
+    // An attribute cap of 69 bytes, below the root's schema location, 70: the plan reports it,
+    // and the reread under the plan's limits is skipped. Found by the fuzzer.
+    let mut attribute_cap = vec![1, 0, 0, 1];
+    attribute_cap.extend_from_slice(&69u16.to_le_bytes());
+    attribute_cap.extend_from_slice(&[0; 17]);
+    seeds.push((
+        "write_structured",
+        "xisf-attribute-cap-below-the-schema-location".into(),
+        structured(1, option(0, 1), &attribute_cap, None),
+    ));
+    // A pair whose BZERO is negative zero: unscaled by `==`, and a reread that reports a
+    // positive zero has lost the sign the caller stated. The fuzzer's first finding.
+    seeds.push((
+        "write_structured",
+        "fits-bzero-negative-zero".into(),
+        Seed(vec![0])
+            .bytes(&defaults().0)
+            .byte(0)
+            .byte(1)
+            .bytes(&[0, 0, 0, 0, 1, 1, 2, 0])
+            .bytes(&[0; 11])
+            .bytes(&[0, 0, 0, 0, 0, 0, 0])
+            .0,
+    ));
+    // BZERO = 1e300, which the writer states in exponent form: the one owned card whose value
+    // field holds an exponent, which Appendix A reads with an upper-case `E` or `D` alone.
+    seeds.push((
+        "write_structured",
+        "fits-bzero-exponent".into(),
+        Seed(vec![0])
+            .bytes(&defaults().0)
+            .byte(0)
+            .byte(1)
+            .bytes(&[0, 0, 0, 0, 1, 1, 10, 0])
+            .bytes(&[0; 11])
+            .bytes(&[0, 0, 0, 0, 0, 0, 0])
+            .0,
+    ));
+    seeds.push((
+        "write_structured",
+        "xisf-lenient-big-endian".into(),
+        structured(1, option(0, 1).bytes(&[]), &[0], None),
+    ));
+    seeds
+}
+
+/// The `transcode` and `copy_lenient` seeds: files, the FITS ones and the XISF ones built for
+/// a copy, which every position of describes.
+fn copies(name: &str) -> bool {
+    name.starts_with("fits/") || name.starts_with("xisf/copy-")
+}
+
+/// The write lanes' tallies, for the assertions that a seed reached what it was built for.
+#[derive(Default)]
+struct Tally {
+    copied: usize,
+    copied_xisf: usize,
+    copy_seeds: usize,
+    with_blocks: usize,
+    non_char: usize,
+    zstd_draw: usize,
+    transcoded: usize,
+    past_limits: usize,
+    lenient: std::collections::BTreeSet<String>,
+    written: usize,
+}
+
+/// The oracle of write target `target` on `data`, from the file the fuzz crate compiles it
+/// from; and for a seed with an expected outcome, that outcome.
+#[cfg(feature = "write")]
+fn write_lane(target: &str, name: &str, data: &[u8], tally: &mut Tally) {
+    use astroframe::{Effect, Subject, WriteReport};
+    // The finding effects on the document keyword at position 0 of `report`.
+    let effects = |report: &WriteReport| -> Vec<Effect> {
+        report
+            .findings()
+            .iter()
+            .filter(|f| {
+                matches!(f.subject(), Subject::Keyword(_))
+                    && f.image().is_none()
+                    && f.position() == Some(0)
+            })
+            .map(|f| f.effect())
+            .collect()
+    };
+    let written = |report: &WriteReport| -> bool { !report.is_refused() };
+    match target {
+        "transcode" => {
+            let written = write::transcode(data);
+            tally.transcoded += written;
+            tally.written += written;
+        }
+        "write_structured" => {
+            let report = write::write_structured(data);
+            if cfg!(feature = "xisf")
+                && (name.ends_with("xisf-header-past-a-small-cap")
+                    || name.ends_with("xisf-attribute-cap-below-the-schema-location"))
+            {
+                assert!(
+                    report
+                        .findings()
+                        .iter()
+                        .any(|f| f.cause() == Some(astroframe::Cause::ReaderLimits)),
+                    "{name}: no ReaderLimits finding\n{report}"
+                );
+                tally.past_limits += 1;
+            }
+            tally.written += usize::from(written(&report));
+        }
+        "write_fits_cards" => tally.written += usize::from(written(&write::write_fits_cards(data))),
+        "write_xisf_text" => tally.written += usize::from(written(&write::write_xisf_text(data))),
+        "write_xisf_block" => tally.written += usize::from(written(&write::write_xisf_block(data))),
+        "write_lenient" => {
+            let reports = write::write_lenient(data);
+            let (fits, xisf) = (&reports[0], &reports[1]);
+            tally.written += reports.iter().filter(|r| written(r)).count();
+            // Criterion 57's seeds: written and equal on reread, the oracle's Complete row,
+            // when no finding says otherwise; `NotWritten` where the design says so.
+            let lost = |e: &[Effect]| {
+                e.iter()
+                    .any(|e| matches!(e, Effect::NotWritten | Effect::Altered))
+            };
+            let seed = name.rsplit('/').next().unwrap_or(name);
+            // Each outcome names both targets' reports, and a build without one refuses it.
+            let both = cfg!(all(feature = "fits", feature = "xisf"));
+            let expected = match seed {
+                _ if !both => None,
+                "xisf-hierarch-string" | "xisf-hierarch-literal" => {
+                    Some(written(xisf) && !lost(&effects(xisf)))
+                }
+                "xisf-quoted-literal" => {
+                    Some(written(xisf) && effects(xisf).contains(&Effect::NotWritten))
+                }
+                "fits-hierarch-commentary-tab" => {
+                    Some(written(fits) && effects(fits).contains(&Effect::NotWritten))
+                }
+                _ => None,
+            };
+            if let Some(holds) = expected {
+                assert!(
+                    holds,
+                    "{name}: the expected outcome does not hold\nthe FITS report:\n{fits}\nthe XISF report:\n{xisf}"
+                );
+                tally.lenient.insert(seed.to_owned());
+            }
+        }
+        #[cfg(any(feature = "fits", feature = "xisf"))]
+        "copy_lenient" => copy_lenient_lane(name, data, tally),
+        _ => {}
+    }
+}
+
+/// `copy_lenient`'s oracle on one file, and the outcomes its named seeds were built for.
+#[cfg(all(feature = "write", any(feature = "fits", feature = "xisf")))]
+fn copy_lenient_lane(name: &str, data: &[u8], tally: &mut Tally) {
+    use copy_lenient::{Copied, check};
+    let outcome = check(data, &options(data));
+    tally.copy_seeds += 1;
+    if cfg!(feature = "fits") && name.ends_with("fits-copy-primary-image-layout") {
+        let tail: Vec<u8> = data[..data.len() - 1].iter().rev().copied().collect();
+        let drawn = input::copy_options(&mut input::Input::new(&tail), astroframe::Format::Fits);
+        assert_eq!(
+            drawn.fits_layout,
+            astroframe::FitsLayout::PrimaryImage,
+            "{name}: the seed no longer draws PrimaryImage"
+        );
+        assert!(
+            matches!(outcome, Copied::Positions { .. }),
+            "{name}: {outcome:?}"
+        );
+    }
+    if cfg!(feature = "xisf") && name.ends_with("xisf-copy-zstd-draw") {
+        let tail: Vec<u8> = data[..data.len() - 1].iter().rev().copied().collect();
+        let mut drawn = input::Input::new(&tail);
+        let (_, _, compressed, codec) = (drawn.byte(), drawn.byte(), drawn.flag(), drawn.byte());
+        assert!(
+            compressed && codec == 2,
+            "{name}: the seed no longer draws zstd"
+        );
+        assert!(
+            matches!(outcome, Copied::Positions { .. }),
+            "{name}: {outcome:?}"
+        );
+        tally.zstd_draw += 1;
+    }
+    // An image attribute holding U+0001 refuses the copy, and that is its one refusal.
+    if cfg!(feature = "xisf") && name.ends_with("xisf-copy-non-char-attribute") {
+        assert_eq!(outcome, Copied::Refused(1), "{name}");
+        tally.non_char += 1;
+    }
+    if let Copied::Positions {
+        blocks, left_out, ..
+    } = outcome
+    {
+        tally.copied += 1;
+        tally.copied_xisf += usize::from(data.starts_with(b"XISF0100"));
+        // The fixture of criterion 58 holding the block rows: every block fetched.
+        if name.ends_with("xisf-copy-lenient-rules") {
+            assert_eq!(blocks, 10, "{name}");
+            tally.with_blocks += 1;
+        }
+        // Only the identifier and the keyword value holding U+0001 are left out: the two
+        // comments holding it are dropped alone, which the oracle grades.
+        if name.ends_with("xisf-copy-non-char-identifier") {
+            assert_eq!(left_out, 2, "{name}");
+            tally.non_char += 1;
+        }
+    }
+}
+
+/// The write targets, each with its own oracle, in the order `heavy.yml` lists them.
+const WRITE_TARGETS: [&str; 7] = [
+    "transcode",
+    "write_structured",
+    "write_fits_cards",
+    "write_xisf_text",
+    "write_xisf_block",
+    "write_lenient",
+    "copy_lenient",
+];
+
+/// The read targets, whose corpora the read lanes of [`replay`] take.
+const READ_TARGETS: [&str; 7] = [
+    "fits_header",
+    "xisf_header",
+    "xisf_block",
+    "decode_any",
+    "decode_sequential",
+    "decode_alloc",
+    "xisf_property_blocks",
+];
+
 /// Both seed sources, replayed in **one** `#[test]` — see the module header: the counting
 /// allocator is process-wide, so a second test allocating on another thread lands in this
 /// one's counter.
 #[test]
 fn every_seed_replays_within_the_fuzz_oracles_bound() {
+    plumbing();
+    let mut tally = Tally::default();
     for (name, bytes) in synthetic_seeds() {
         replay(&bytes);
         // A property seed that no fetch accepts seeds the fetch's refusals only, which a
         // mutator reaches from any XISF seed; the bytes these were built for must come back.
-        if name.starts_with("xisf/property-block") {
+        // Without the `xisf` feature every reader refuses them, so nothing can come back.
+        if cfg!(feature = "xisf") && name.starts_with("xisf/property-block") {
             let fetched = property_blocks_lane(&bytes, &options(&bytes));
             assert!(fetched > 0, "{name}: no property block fetched");
         }
+        #[cfg(feature = "write")]
+        if copies(&name) {
+            write_lane("transcode", &name, &bytes, &mut tally);
+        }
         println!("replayed {name} ({} bytes)", bytes.len());
     }
-    committed_corpus_and_crash_artifacts();
+    #[cfg(feature = "write")]
+    for (target, name, bytes) in write_seeds() {
+        write_lane(target, &name, &bytes, &mut tally);
+        println!("replayed {target}/{name} ({} bytes)", bytes.len());
+    }
+    committed_corpus_and_crash_artifacts(&mut tally);
+    if cfg!(feature = "write") {
+        assert!(tally.written > 0, "no write seed was written");
+    }
+    if cfg!(all(feature = "write", feature = "fits", feature = "xisf")) {
+        assert_eq!(
+            tally.lenient.len(),
+            4,
+            "criterion 57's four seeds were not all graded: {:?}",
+            tally.lenient
+        );
+        // Each copy seed is a whole file from its first byte, written to both targets.
+        assert!(
+            tally.transcoded >= tally.copy_seeds,
+            "transcode wrote {} plans from {} copy seeds",
+            tally.transcoded,
+            tally.copy_seeds
+        );
+    }
+    if cfg!(all(
+        feature = "write",
+        any(feature = "fits", feature = "xisf")
+    )) {
+        assert!(
+            tally.copy_seeds > 0,
+            "no seed under fuzz/corpus/copy_lenient"
+        );
+        assert!(tally.copied > 0, "no seed reached a copy");
+    }
+    if cfg!(all(feature = "write", feature = "xisf")) {
+        assert!(tally.copied_xisf > 0, "no XISF seed reached a copy");
+        assert_eq!(
+            tally.with_blocks, 1,
+            "the block rows' fixture did not reach a copy"
+        );
+        assert_eq!(
+            tally.non_char, 2,
+            "the fixtures of text outside Char were not both graded"
+        );
+        assert_eq!(tally.zstd_draw, 1, "the zstd-draw copy seed was not graded");
+        assert!(tally.past_limits > 0, "the small-cap seed was not graded");
+    }
 }
 
 /// Write the synthetic seeds into `fuzz/corpus/<target>/`, which is what the committed corpus
@@ -934,7 +1765,7 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
 /// `#[ignore]`d because it writes to the repository; run it deliberately:
 ///
 /// ```text
-/// cargo test --all-features --test fuzz_replay -- --ignored seed_the_fuzz_corpus
+/// cargo test --test fuzz_replay -- --ignored seed_the_fuzz_corpus
 /// ```
 ///
 /// libFuzzer also writes its own discoveries into these directories during a run. Those are
@@ -943,22 +1774,32 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
 #[test]
 #[ignore = "writes fuzz/corpus; run deliberately"]
 fn seed_the_fuzz_corpus() {
-    const TARGETS: [&str; 7] = [
-        "fits_header",
-        "xisf_header",
-        "xisf_block",
-        "decode_any",
-        "decode_sequential",
-        "decode_alloc",
-        "xisf_property_blocks",
-    ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
-    let seeds = synthetic_seeds();
-    for target in TARGETS {
+    let seeds = committed_seeds();
+    for (target, file, bytes) in &seeds {
         let dir = root.join(target);
         std::fs::create_dir_all(&dir).expect("create the corpus directory");
+        std::fs::write(dir.join(file), bytes).expect("write a seed");
+    }
+    println!(
+        "seeded {} files across {} targets",
+        seeds.len(),
+        READ_TARGETS.len() + WRITE_TARGETS.len()
+    );
+}
+
+/// Every seed [`seed_the_fuzz_corpus`] writes, as (target, file name, bytes).
+fn committed_seeds() -> Vec<(String, String, Vec<u8>)> {
+    let seeds = synthetic_seeds();
+    let mut out = Vec::new();
+    for target in READ_TARGETS.iter().chain(&["transcode", "copy_lenient"]) {
         for (name, bytes) in &seeds {
-            let seed: &[u8] = match target {
+            // `transcode` and `copy_lenient` take the FITS seeds, whose decline-shaped ones
+            // they describe in part, and the XISF ones built for a copy.
+            if matches!(*target, "transcode" | "copy_lenient") && !copies(name) {
+                continue;
+            }
+            let seed: &[u8] = match *target {
                 // `fits_header` and `xisf_header` prepend the format's signature themselves,
                 // so their corpora hold the seed with that prefix taken off — written whole,
                 // every seed here would be parsed doubled. See `wrap_as_fits_header`.
@@ -969,15 +1810,150 @@ fn seed_the_fuzz_corpus() {
                 // libFuzzer derives from these bytes well enough to start from.
                 _ => bytes,
             };
-            let file = dir.join(name.replace('/', "-"));
-            std::fs::write(&file, seed).expect("write a seed");
+            out.push(((*target).to_owned(), name.replace('/', "-"), seed.to_vec()));
         }
     }
-    println!(
-        "seeded {} files per target across {} targets",
-        seeds.len(),
-        TARGETS.len()
+    #[cfg(feature = "write")]
+    for (target, name, bytes) in write_seeds() {
+        out.push((target.to_owned(), name, bytes));
+    }
+    out
+}
+
+/// The plumbing, each piece a place a target is silently not run if it is forgotten: a target
+/// file and a `[[bin]]` table for each of the fourteen, the fuzz crate naming `read` and
+/// `write`, and the `heavy.yml` matrix listing each. The structured input is decoded by the
+/// one hand-written file this test includes, which names nothing beyond the crate and `std`,
+/// and `arbitrary` is no dev-dependency. And the seeds are synthetic: every committed corpus
+/// file a person named, rather than libFuzzer by its content's hash, is a seed this file builds.
+fn plumbing() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("reads the file");
+    let targets: Vec<&str> = READ_TARGETS.iter().chain(&WRITE_TARGETS).copied().collect();
+    assert_eq!(targets.len(), 14, "the fuzz crate has fourteen targets");
+    let manifest = read("fuzz/Cargo.toml");
+    let bins: Vec<&str> = manifest
+        .split("[[bin]]")
+        .skip(1)
+        .filter_map(|table| table.lines().find_map(|l| l.strip_prefix("name = ")))
+        .map(|name| name.trim_matches('"'))
+        .collect();
+    let heavy = read(".github/workflows/heavy.yml");
+    let matrix: Vec<&str> = heavy
+        .split("target:\n")
+        .nth(1)
+        .expect("heavy.yml has a target matrix")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .map_while(|l| l.strip_prefix("- "))
+        .collect();
+    for target in &targets {
+        assert!(
+            bins.contains(target),
+            "fuzz/Cargo.toml has no [[bin]] for {target}"
+        );
+        assert!(
+            matrix.contains(target),
+            "heavy.yml's matrix does not list {target}"
+        );
+        assert!(
+            root.join(format!("fuzz/fuzz_targets/{target}.rs"))
+                .is_file(),
+            "fuzz/fuzz_targets/{target}.rs is missing"
+        );
+    }
+    assert_eq!(bins.len(), targets.len(), "fuzz/Cargo.toml: {bins:?}");
+    assert_eq!(matrix.len(), targets.len(), "heavy.yml: {matrix:?}");
+    let files = std::fs::read_dir(root.join("fuzz/fuzz_targets"))
+        .expect("reads fuzz/fuzz_targets")
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+        .count();
+    assert_eq!(
+        files,
+        targets.len(),
+        "fuzz/fuzz_targets holds {files} targets"
     );
+    let features = manifest
+        .split("[dependencies.astroframe]")
+        .nth(1)
+        .and_then(|t| t.lines().find(|l| l.starts_with("features = ")))
+        .expect("the fuzz crate states astroframe's features");
+    for feature in ["\"read\"", "\"write\""] {
+        assert!(
+            features.contains(feature),
+            "the fuzz crate does not name {feature}"
+        );
+    }
+    let decoder = read("fuzz/src/input.rs");
+    for line in decoder.lines().filter(|l| l.starts_with("use ")) {
+        assert!(
+            line.starts_with("use astroframe") || line.starts_with("use std"),
+            "the input decoder names more than the crate and std: {line}"
+        );
+    }
+    // One file, compiled by both crates: the fuzz crate as its `input` module, this file by
+    // path; and it holds the allocation bounds and the fuzz `Limits`.
+    assert!(
+        read("fuzz/src/lib.rs")
+            .lines()
+            .any(|l| l == "pub mod input;"),
+        "the fuzz crate does not compile fuzz/src/input.rs"
+    );
+    assert!(
+        read("tests/fuzz_replay.rs").contains("#[path = \"../fuzz/src/input.rs\"]"),
+        "the replay does not include fuzz/src/input.rs"
+    );
+    for item in [
+        "pub const ALLOC_MULTIPLE",
+        "pub const WRITE_MULTIPLE",
+        "pub fn limits()",
+    ] {
+        assert!(
+            decoder.contains(item),
+            "fuzz/src/input.rs does not hold `{item}`"
+        );
+    }
+    let cargo = read("Cargo.toml");
+    let dev = cargo
+        .split("[dev-dependencies]")
+        .nth(1)
+        .and_then(|t| t.split("\n[").next())
+        .expect("a dev-dependencies table");
+    assert!(
+        !dev.lines().any(|l| l.starts_with("arbitrary")),
+        "arbitrary is a dev-dependency"
+    );
+    let seeds: std::collections::HashMap<(String, String), Vec<u8>> = committed_seeds()
+        .into_iter()
+        .map(|(t, f, b)| ((t, f), b))
+        .collect();
+    let corpus = root.join("fuzz/corpus");
+    for target in &targets {
+        // A build without `write` builds no writer seed to compare a write target's corpus to.
+        let builds = !(cfg!(not(feature = "write"))
+            && WRITE_TARGETS.contains(target)
+            && !matches!(*target, "transcode" | "copy_lenient"));
+        let Ok(entries) = std::fs::read_dir(corpus.join(target)) else {
+            continue;
+        };
+        if !builds {
+            continue;
+        }
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let hashed = file.len() == 40 && file.bytes().all(|b| b.is_ascii_hexdigit());
+            if hashed {
+                continue;
+            }
+            let built = seeds.get(&((*target).to_owned(), file.clone()));
+            assert!(
+                built.is_some_and(|b| *b == std::fs::read(entry.path()).expect("reads a seed")),
+                "fuzz/corpus/{target}/{file} is not a seed this file builds"
+            );
+        }
+    }
 }
 
 /// Every file under `fuzz/corpus/` and `fuzz/artifacts/`, which is the committed seeds plus
@@ -985,22 +1961,25 @@ fn seed_the_fuzz_corpus() {
 ///
 /// Each file is replayed as **its own target** would see it: a file under a directory named
 /// for a target that wraps its input is wrapped the same way, so the shape the fuzzer
-/// actually parses is the shape this lane asserts on.
+/// actually parses is the shape this lane asserts on. A write target's file goes to that
+/// target's oracle, and a file of `transcode` or `copy_lenient`, which are files, to the read
+/// lanes as well. **A directory named for no target fails the lane**: a corpus nobody
+/// dispatches is a target silently not run.
 ///
-/// **Deduplicated by content**, because the six corpora largely hold the same seeds and
-/// replaying each of them once per target is six passes over one input. The alternative —
-/// one shared directory the raw-bytes targets are pointed at with an extra command-line
-/// argument — saves the duplicated bytes on disk as well, and is rejected for it: a corpus
-/// reached only by remembering an argument is a corpus that silently stops feeding the
+/// **Deduplicated by content within each oracle**, because the read corpora largely hold the
+/// same seeds and replaying each of them once per target is six passes over one input. The
+/// alternative — one shared directory the raw-bytes targets are pointed at with an extra
+/// command-line argument — saves the duplicated bytes on disk as well, and is rejected for it:
+/// a corpus reached only by remembering an argument is a corpus that silently stops feeding the
 /// fuzzer, which is the same class of defect the wrapping above exists to rule out. The set
-/// holds what is handed to [`replay`], after wrapping, so a `fits_header` seed collapses
-/// onto the `decode_any` copy it is stripped from while a wrapped XISF header region stays
-/// distinct from the full unit it comes from.
-fn committed_corpus_and_crash_artifacts() {
+/// holds what is handed to [`replay`], after wrapping, so a `fits_header` seed collapses onto
+/// the `decode_any` copy it is stripped from while a wrapped XISF header region stays distinct
+/// from the full unit it comes from.
+fn committed_corpus_and_crash_artifacts(tally: &mut Tally) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz");
     let mut replayed = 0usize;
     let mut duplicates = 0usize;
-    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<(String, Vec<u8>)> = std::collections::HashSet::new();
     for dir in ["corpus", "artifacts"] {
         let base = root.join(dir);
         if !base.is_dir() {
@@ -1020,21 +1999,38 @@ fn committed_corpus_and_crash_artifacts() {
                 let Ok(bytes) = std::fs::read(&p) else {
                     continue;
                 };
-                let input = match target_directory(&base, &p) {
-                    "fits_header" => wrap_as_fits_header(&bytes),
-                    "xisf_header" => wrap_as_xisf_header(&bytes),
-                    _ => bytes,
+                let target = target_directory(&base, &p);
+                let name = p.display().to_string();
+                let (read, write) = match target {
+                    "fits_header" => (Some(wrap_as_fits_header(&bytes)), None),
+                    "xisf_header" => (Some(wrap_as_xisf_header(&bytes)), None),
+                    "transcode" | "copy_lenient" => (Some(bytes.clone()), Some(target)),
+                    t if READ_TARGETS.contains(&t) || t.is_empty() => (Some(bytes.clone()), None),
+                    t if WRITE_TARGETS.contains(&t) => (None, Some(target)),
+                    t => panic!(
+                        "{name}: fuzz/{dir}/{t} is named for no target; a corpus nobody \
+                         dispatches is a target silently not run"
+                    ),
                 };
-                if seen.contains(&input) {
-                    duplicates += 1;
-                    continue;
+                if let Some(input) = read {
+                    if seen.insert(("read".to_owned(), input.clone())) {
+                        replay(&input);
+                        replayed += 1;
+                    } else {
+                        duplicates += 1;
+                    }
                 }
-                replay(&input);
-                seen.insert(input);
-                replayed += 1;
+                if let Some(target) = write
+                    && seen.insert((target.to_owned(), bytes.clone()))
+                {
+                    #[cfg(feature = "write")]
+                    write_lane(target, &name, &bytes, tally);
+                    replayed += 1;
+                }
             }
         }
     }
+    let _ = &tally;
     println!(
         "replayed {replayed} distinct corpus and artifact files, {duplicates} duplicates skipped"
     );

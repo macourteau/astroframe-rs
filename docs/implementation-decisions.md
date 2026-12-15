@@ -226,6 +226,13 @@ logical through §4.2.6's complex floating are a parse of the reported text and 
 state rather than an empty value — a `COMMENT` card and a card carrying an empty value field
 are different cards. The next entry says which keywords those are.
 
+The kind is also what chooses a keyword's serialization on write
+([the write design](design/2026-12-12-astroframe-write.md), § Writing FITS → Card rendering):
+`CharacterString` is quoted, each embedded quote doubled; `Other` is written as its text, as
+given and never reformatted, the verbatim rule read backwards; and `Commentary` takes the
+commentary layout, the name in bytes 1 to 8 and the text after it with no value indicator. So a
+keyword rereads as the tuple it was written from, kind included.
+
 ### Commentary is the same keyword in both containers
 
 Three reporting rules, and each reports `ValueKind::Commentary` with an empty value and the
@@ -323,6 +330,11 @@ subblock; `TryDecompress` is what the option does, in the order it does it. A fi
 and this decides which bytes a block decodes to (§ The API). FITS has no subblocks and ignores
 it, and the type exists in every feature configuration so that `DecodeOptions` is one type
 whichever formats are built.
+
+The writer keeps to the default reading from its side: it never emits a compressed subblock of
+exactly its uncompressed length. An encoder output that is not shorter than its input is the raw
+fallback, so a subblock stored at its own length is always its raw bytes, and a reader under
+either value of `EqualLengthSubblocks` decodes it to the same pixels.
 
 ### What counts as the codec refusing an attempt
 
@@ -505,6 +517,29 @@ asserted against the property-blocks design's § Problem figures. Its sizes, "6.
 or in mebibytes. A failure prints a frame's path, a property's index and an error's class, and
 never an identifier, a value or an error message, which can quote the header.
 
+### The zero bytes of an XISF gap are written from no buffer of their size, except the reservation
+
+`residency` names no term for the zero bytes the alignment puts after the header and between
+blocks, up to 65,534 each. The writer therefore allocates none: a fill or gap goes through the
+run buffer when the writer has one, and is otherwise handed to the sink from a static block of
+zeros. The one allocation that holds a gap is the zero-filled header reservation of a unit whose
+header is written last on a seekable sink, which the hardening rules require to be one fallible
+allocation and which reaches the first block. `residency` counts it there, at its longest, one
+byte fewer than the alignment. The 16-byte preamble is allocated with every XISF header, so it
+is counted with `H` on every XISF unit.
+
+### An embedded unit keeps its stored blocks until its header is rendered
+
+§ Streaming and memory gives an embedded unit the `Sequential` column "with every block also in
+`H` as text", and its peak-memory row grades a 1 MP Base64 image at 2.6 `S`: the block once, as
+stored, beside its text, with the usual margin. The writer holds exactly that. Every embedded
+block, plain ones included, is stored through the held unit's subblock path and kept as segments
+to `finish`, where the header is rendered once into one fallibly reserved buffer, each block's
+text encoded straight from its segments, and handed to the sink in one write. `residency`
+therefore counts `ΣS` for every embedded unit, as it does for a held compressed or digested one.
+Rendering a plain block's text as its samples arrive would save `S`, but would fix the header
+before the stored bytes exist and give the plain case a path of its own.
+
 ## Dependency policy: one reviewed exception
 
 § Dependencies of the design assumes the runtime graph is clean of the banned numeric helpers.
@@ -523,6 +558,12 @@ This is the design's own rule working as written: a hit anywhere is a release bl
 review of whether that code sits on a decode path. That review is recorded here rather than in a
 commit message, and the lint lane fails if `typenum` ever leaves the graph, so the exception
 cannot rot into a silent hole.
+
+The writer's encoders come from the crates the reader already decodes with: `lz4_flex` under
+its `safe-encode` feature, and `flate2` on the same `miniz_oxide` backend. The scan reads each
+vendored crate whole, encoder halves included, and finds nothing in either. A hit there, in
+`safe-encode` or in the encoder half of any codec crate, is reviewed and recorded in this same
+form, an entry here and a name in the allow list; none is expected.
 
 ## What real frames found that no fixture did
 

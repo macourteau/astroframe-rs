@@ -22,7 +22,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # The default set and `libzstd`, which is every feature: the one lint run that also reaches
+      # the zstd call site.
+      - run: cargo clippy --locked --all-targets --features libzstd -- -D warnings
 
   advisories:
     name: Advisories

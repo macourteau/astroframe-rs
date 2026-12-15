@@ -13,6 +13,7 @@ use crate::samples::SampleFormat;
 use crate::xisf::block::{Checksum, parse_checksum};
 use crate::xisf::cache::{decline_from, malformed, unsupported};
 use crate::xisf::scalars::{parse_float, parse_u32, split_fields};
+use crate::xisf::wire;
 
 /// Read `geometry`, reporting on **representability** and declining on validity.
 ///
@@ -85,19 +86,21 @@ pub(super) fn read_geometry(attr: Option<&str>) -> (Option<Geometry>, Option<Dec
 /// channel count is never validated against it: channels beyond a colour space's nominal count
 /// are alpha channels and decode as ordinary channels.
 pub(super) fn read_color_space(attr: Option<&str>) -> (Option<ColorSpace>, Option<DeclineReason>) {
-    match attr {
-        None | Some("Gray") => (Some(ColorSpace::Gray), None),
-        Some("RGB") => (Some(ColorSpace::Rgb), None),
-        Some("CIELab") => (
+    let Some(text) = attr else {
+        return (Some(ColorSpace::Gray), None);
+    };
+    match wire::parse(wire::COLOR_SPACES, text) {
+        Some(ColorSpace::CieLab) => (
             Some(ColorSpace::CieLab),
             Some(unsupported(
                 "colorSpace CIELab: recognized, and declined by this version",
             )),
         ),
-        Some(other) => (
+        Some(space) => (Some(space), None),
+        None => (
             None,
             Some(malformed(format!(
-                "colorSpace {other:?}: §11.5.2 Table 14 defines Gray, RGB and CIELab, and \
+                "colorSpace {text:?}: §11.5.2 Table 14 defines Gray, RGB and CIELab, and \
                  decoding depends on the answer"
             ))),
         ),
@@ -109,34 +112,33 @@ pub(super) fn read_color_space(attr: Option<&str>) -> (Option<ColorSpace>, Optio
 pub(super) fn read_sample_format(
     attr: Option<&str>,
 ) -> (Option<SampleFormat>, Option<DeclineReason>) {
-    match attr {
-        None => (
+    let Some(text) = attr else {
+        return (
             None,
             Some(malformed(
                 "sampleFormat: §11.5.1 makes the attribute mandatory for every Image element",
             )),
-        ),
-        Some("UInt8") => (Some(SampleFormat::U8), None),
-        Some("UInt16") => (Some(SampleFormat::U16), None),
-        Some("UInt32") => (Some(SampleFormat::U32), None),
-        Some("UInt64") => (Some(SampleFormat::U64), None),
-        Some("Float32") => (Some(SampleFormat::F32), None),
-        Some("Float64") => (Some(SampleFormat::F64), None),
-        Some(complex @ ("Complex32" | "Complex64")) => (
+        );
+    };
+    if let Some(format) = wire::parse(wire::SAMPLE_FORMATS, text) {
+        return (Some(format), None);
+    }
+    if wire::COMPLEX_SAMPLE_FORMATS.contains(&text) {
+        return (
             None,
             Some(unsupported(format!(
-                "sampleFormat {complex}: a complex sample format has no representable form in \
+                "sampleFormat {text}: a complex sample format has no representable form in \
                  this crate's output"
             ))),
-        ),
-        Some(other) => (
-            None,
-            Some(malformed(format!(
-                "sampleFormat {other:?}: §11.5.1 Table 11 closes this enumeration, and decoding \
-                 depends on it"
-            ))),
-        ),
+        );
     }
+    (
+        None,
+        Some(malformed(format!(
+            "sampleFormat {text:?}: §11.5.1 Table 11 closes this enumeration, and decoding \
+             depends on it"
+        ))),
+    )
 }
 
 /// Read `byteOrder` (§10.4). Absent means little-endian — a wrong guess corrupts every sample
@@ -158,9 +160,8 @@ pub(super) fn read_byte_order(attr: Option<&str>) -> (bool, Option<DeclineReason
 /// little-endian, and `None` is a spelling the section does not define.
 pub(super) fn parse_byte_order(attr: Option<&str>) -> Option<ByteOrder> {
     match attr {
-        None | Some("little") => Some(ByteOrder::Little),
-        Some("big") => Some(ByteOrder::Big),
-        Some(_) => None,
+        None => Some(ByteOrder::Little),
+        Some(text) => wire::parse(wire::BYTE_ORDERS, text),
     }
 }
 
@@ -168,13 +169,15 @@ pub(super) fn parse_byte_order(attr: Option<&str>) -> Option<ByteOrder> {
 pub(super) fn read_pixel_storage(
     attr: Option<&str>,
 ) -> (Option<PixelStorage>, Option<DeclineReason>) {
-    match attr {
-        None | Some("Planar") => (Some(PixelStorage::Planar), None),
-        Some("Normal") => (Some(PixelStorage::Normal), None),
-        Some(other) => (
+    let Some(text) = attr else {
+        return (Some(PixelStorage::Planar), None);
+    };
+    match wire::parse(wire::PIXEL_STORAGES, text) {
+        Some(storage) => (Some(storage), None),
+        None => (
             None,
             Some(malformed(format!(
-                "pixelStorage {other:?}: §11.5.2 Table 13 defines Planar and Normal, and \
+                "pixelStorage {text:?}: §11.5.2 Table 13 defines Planar and Normal, and \
                  decoding depends on the answer"
             ))),
         ),
@@ -284,6 +287,54 @@ mod tests {
         );
         assert_eq!(class(&rgb_four), None);
         assert_eq!(rgb_four.header.color_space(), Some(ColorSpace::Rgb));
+    }
+
+    /// The reader's arms read the tables of `wire.rs`; the spellings here are literals, so a
+    /// table entry that drifts from the specification fails this test and not only itself.
+    #[test]
+    fn every_enumeration_spelling_reads_through_the_wire_tables() {
+        for (text, format) in [
+            ("UInt8", SampleFormat::U8),
+            ("UInt16", SampleFormat::U16),
+            ("UInt32", SampleFormat::U32),
+            ("UInt64", SampleFormat::U64),
+            ("Float32", SampleFormat::F32),
+            ("Float64", SampleFormat::F64),
+        ] {
+            assert_eq!(
+                read_sample_format(Some(text)),
+                (Some(format), None),
+                "{text}"
+            );
+        }
+        for text in ["Complex32", "Complex64"] {
+            let (format, reason) = read_sample_format(Some(text));
+            assert_eq!(format, None);
+            assert_eq!(
+                reason.map(|r| r.class()),
+                Some(DeclineClass::Unsupported),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            read_color_space(Some("Gray")),
+            (Some(ColorSpace::Gray), None)
+        );
+        assert_eq!(read_color_space(Some("RGB")), (Some(ColorSpace::Rgb), None));
+        let (space, reason) = read_color_space(Some("CIELab"));
+        assert_eq!(space, Some(ColorSpace::CieLab));
+        assert_eq!(reason.map(|r| r.class()), Some(DeclineClass::Unsupported));
+        assert_eq!(
+            read_pixel_storage(Some("Planar")),
+            (Some(PixelStorage::Planar), None)
+        );
+        assert_eq!(
+            read_pixel_storage(Some("Normal")),
+            (Some(PixelStorage::Normal), None)
+        );
+        assert_eq!(parse_byte_order(Some("little")), Some(ByteOrder::Little));
+        assert_eq!(parse_byte_order(Some("big")), Some(ByteOrder::Big));
+        assert_eq!(parse_byte_order(Some("Big")), None);
     }
 
     #[test]

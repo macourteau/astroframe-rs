@@ -1,13 +1,13 @@
 [package]
 name = "astroframe"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Pure-Rust decode-only reader for FITS and XISF astronomical image frames"
+description = "Pure-Rust reader and writer for FITS and XISF astronomical image frames"
 repository = "https://github.com/macourteau/astroframe-rs"
-keywords = ["fits", "xisf", "astronomy", "astrophotography", "decoder"]
-categories = ["encoding", "parser-implementations", "science"]
+keywords = ["fits", "xisf", "astronomy", "astrophotography", "codec"]
+categories = ["encoding", "parser-implementations", "science", "multimedia::images"]
 readme = "README.md"
 # Cargo discovers `examples/*.rs` and `examples/<name>/main.rs` only, and the examples live one
 # level down, by direction. Discovery is off so that a file with no `[[example]]` table below
@@ -34,11 +34,6 @@ exclude = [
     "/tools",
 ]
 
-# Without this docs.rs builds default features only, and the feature-gated half of the API
-# — every XISF type and the checksum surface — documents as though it does not exist.
-[package.metadata.docs.rs]
-all-features = true
-
 # `fits` and `xisf` say which formats, `read` and `write` which directions. A direction gates
 # its public items; a format gates none and is a run-time answer.
 [features]
@@ -51,6 +46,12 @@ write = ["lz4_flex?/safe-encode"]
 fits = []
 xisf = ["dep:quick-xml", "dep:lz4_flex", "dep:flate2", "dep:ruzstd", "dep:base64"]
 checksum = ["dep:sha1", "dep:sha2", "dep:sha3"]
+# The `Codec::Zstd` encoder, off by default and the one feature that compiles C: the single named
+# exception to the pure-Rust rule. It gates no public item, so it is not in the feature powerset
+# and has a CI lane of its own. Reading zstd needs nothing of it: every `xisf` build decodes
+# zstd through `ruzstd`. docs.rs builds the default set, which documents every public item, so
+# no `[package.metadata.docs.rs]` table asks it for every feature and for a C build with them.
+libzstd = ["write", "xisf", "dep:zstd"]
 
 [dependencies]
 thiserror = "2.0"
@@ -63,6 +64,12 @@ lz4_flex = { version = "0.14", optional = true, default-features = false, featur
 flate2 = { version = "1.1", optional = true, default-features = false, features = ["rust_backend"] }
 ruzstd = { version = "0.9", optional = true, default-features = false, features = ["std"] }
 base64 = { version = "0.23", optional = true, default-features = false, features = ["std"] }
+
+# libzstd through its established binding, behind `libzstd`, for the encoder alone. The default
+# set adds the legacy decoders and the dictionary builder, which no encoder call uses.
+# `with-rust-allocator` routes libzstd's context and workspace through the Rust global allocator,
+# so a refused request comes back from the compress call instead of from C `malloc` unseen.
+zstd = { version = "0.14", optional = true, default-features = false, features = ["with-rust-allocator"] }
 
 sha1 = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }
@@ -81,6 +88,9 @@ base64 = { version = "0.23", default-features = false, features = ["std"] }
 sha1 = "0.11"
 sha2 = "0.11"
 sha3 = "0.12"
+# An independent XML parser for *Every written header parses under an independent XML parser*:
+# the writer's own emitter and the reader's `quick-xml` cannot grade each other.
+roxmltree = "0.21"
 
 # One table per file under `examples/`. `required-features` names a direction and never a
 # format: a format that is compiled out is a run-time answer an example reports.
@@ -119,6 +129,47 @@ name = "07_channels_and_bounds"
 path = "examples/read/07_channels_and_bounds.rs"
 required-features = ["read"]
 
+[[example]]
+name = "08_write_image"
+path = "examples/write/08_write_image.rs"
+required-features = ["write"]
+
+[[example]]
+name = "09_lossless_query"
+path = "examples/write/09_lossless_query.rs"
+required-features = ["write"]
+
+[[example]]
+name = "10_streamed_copy"
+path = "examples/write/10_streamed_copy.rs"
+required-features = ["read", "write"]
+
+[[example]]
+name = "11_converters"
+path = "examples/write/11_converters.rs"
+required-features = ["read", "write"]
+
+[[example]]
+name = "12_multi_image"
+path = "examples/write/12_multi_image.rs"
+required-features = ["write"]
+
+[[example]]
+name = "13_xisf_codecs"
+path = "examples/write/13_xisf_codecs.rs"
+required-features = ["write"]
+
+[[example]]
+name = "14_sample_hooks"
+path = "examples/write/14_sample_hooks.rs"
+required-features = ["write"]
+
+# The converter tool: an example, so nothing installs it.
+[[example]]
+name = "convert"
+path = "examples/write/convert.rs"
+required-features = ["read", "write"]
+
 [profile.test]
 opt-level = 2
 
@@ -128,7 +179,7 @@ opt-level = 2
 # reads as `0x6afe4`. `debug = 1` is line tables only, which is what a sampling profiler needs
 # and costs no run-time speed.
 #
-#   cargo build --profile profiling --all-features --tests
+#   cargo build --profile profiling --tests
 #   ASTROFRAME_CORPUS=/path/to/corpus samply record \
 #     target/profiling/deps/decode_throughput-<hash> --ignored --nocapture
 [profile.profiling]

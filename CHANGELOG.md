@@ -16,12 +16,72 @@ A *decline* is not a decode: a position the crate refuses with a stated reason h
 output to move. Entries that change what is declined say so, because that is visible to a
 caller even though no sample changes.
 
-## [Unreleased]
+For written output the contract is what a file decodes to and what the plan says, never the
+bytes. A release that changes the bytes written for a document while every reread is unchanged
+is not breaking: an encoder upgrade, what a default level or `Subblocks::Auto` resolves to,
+element order, and the version in `XISF:CreatorModule`, which is why every release changes
+written bytes. A release that changes what a reread reports for some document and options (a
+sample bit, a keyword or property tuple, an attribute, the output of a built-in converter
+included) is breaking, and so is one that changes a plan's verdict: what is refused, a
+finding's `Effect` or `Cause`, a finding added or removed (a `Note` included), the order of the
+findings, the class of a refusal, or a name a `Subject` carries. `Finding::detail`, a `Display`
+form, an error's text, a variant added to a `#[non_exhaustive]` enum and a `Residency::bytes`
+figure are not part of it. `tests/write_matrix.rs` and `tests/write_validation.rs` are what
+settle it, so **every entry from 0.5.0 on also states whether a reread of written output moved
+and whether a plan's verdict moved.**
 
-**Decoded output does not move.** The reader's files are regrouped behind a feature and no
-arithmetic, cap, error class or validation order changed: step 1 of the normalization is one
-crate-private function with the body it had, and the FITS value lexers, the keyword packing and
-the text-level `HIERARCH` fold moved to `src/keyword_text.rs` with their bodies unchanged.
+## [0.5.0] — 2026-12-14
+
+The release that ships the writer: FITS image HDUs and monolithic XISF units from native
+samples and a description of each image, to any `std::io::Write` sink, with a plan that says
+before the first byte what a reread would lose. Reading and writing sit behind the `read` and
+`write` features, both on by default.
+
+**Decoded output does not move.** No sample, no normalized value, no error class and no
+granularity changed for any input 0.4.1 decoded. The write work moved code the reader calls (the
+value lexers and the keyword packing to `src/keyword_text.rs`, the XISF spellings to
+`src/xisf/wire.rs`, step 1 of the normalization to a crate-private function, the Base64 and
+Base16 decoders to in-place forms), so the claim rests on three comparisons against 0.4.1,
+each made under 0.4.1 and under this release:
+
+- **The test suite, per direction.** Every test file of 0.4.1 is in this release's suite.
+  `tests/normalization.rs`, the exhaustive normalization tests, and `tests/deprecations.rs` are
+  byte for byte those of 0.4.1. The others gain a feature gate and tests, and some move a helper
+  to `tests/common/`; one assertion changes, the block-valued property of
+  `tests/xisf_decisions.rs`, listed under Breaking.
+  The suite passes under the default set, under `read,write,fits,xisf` (no `checksum`), under
+  `write,fits,xisf,checksum` (no `read`), under `read,write` (no format, by name, with
+  `tests/normalization.rs` among the files), and under `--features libzstd`; 0.4.1's suite
+  passes under 0.4.1.
+- **The corpus digests.** `tests/corpus_digests.rs`, run over the corpus at 0.4.1 and at this
+  release, wrote 5,910 lines each: 1,566 files, 2,958 positions across the two
+  `EqualLengthSubblocks` readings of every XISF file, 2,822 of them decoded, 120 declined and 16
+  above the sweep's pixel budget. The diff of the two listings is empty: 0 sample digests, 0
+  normalized digests, 0 error classes and 0 granularities changed.
+- **The reported keyword and property tuples.** A listing of every keyword and property tuple
+  each corpus position reports, one digest per tuple, made the same way at both revisions:
+  76,462 tuples, 59,196 keywords and 17,266 properties. They differ in exactly the two rules the
+  corpus exercises and nowhere else: 2,396 XISF `COMMENT` and `HISTORY` keywords with an empty
+  value, in 1,108 files, and the 2,052 block-valued properties, in 419 files. The 676 FITS
+  records named `COMMENT`, `HISTORY` or blank report what they reported in 0.4.1, since none in
+  the corpus holds text 0.4.1 read as a value, and no XISF keyword in the corpus has an empty
+  name. The other 56,124 keywords and 15,214 text-valued properties are identical.
+
+**Reported metadata moves, in four ways, each listed under Breaking with what 0.4.1 reported:**
+the reading API behind `read`; a FITS record named `COMMENT`, `HISTORY` or blank is commentary
+whatever follows the name; an XISF `COMMENT` or `HISTORY` keyword with an empty value, and an
+XISF keyword with an empty name and an empty value, are commentary; and a block-valued XISF
+property is reported as its description, with `Reader::read_property_block` and
+`Reader::read_property_blocks` to fetch its bytes. That makes this a minor bump at `0.x`.
+Nothing is deprecated and no path moves.
+
+**Written output is new in this release,** so nothing written can move against an earlier one.
+Its contract is the one stated above: what a file decodes to and what the plan says.
+
+**The steps, each with its own comparison.** The reader's files are regrouped behind a feature
+and no arithmetic, cap, error class or validation order changed: step 1 of the normalization is
+one crate-private function with the body it had, and the FITS value lexers, the keyword packing
+and the text-level `HIERARCH` fold moved to `src/keyword_text.rs` with their bodies unchanged.
 Compared: the 0.4.1 suite, unchanged in what it asserts, under the default set, under
 `read,write,fits,xisf`, and under `read,fits,xisf,checksum`, the exhaustive
 `tests/normalization.rs` included, which also runs with no feature at all.
@@ -71,11 +131,6 @@ property-block step, wrote 5,910 lines each, and every diff against 0.4.1 is emp
 documented `--ignored` corpus sweep passed, its XISF-against-FITS and `fitsrs` differentials
 included.
 
-**What moves is breaking, and the 0.5.0 bump carries it,** listed under Breaking: the
-`read` gate, the three commentary rules and the report of a block-valued property, the shape of
-`PropertyValue::Unavailable` among it. None of this is released on its own: 0.5.0 is the
-release that ships the writer, and the version stays 0.4.1 until then.
-
 ### Breaking
 
 - **A block-valued XISF property reports its description.** `PropertyValue::Unavailable` was a
@@ -100,16 +155,23 @@ release that ships the writer, and the version stays 0.4.1 until then.
   only. `value="''"` is the null string and stays a valued keyword.
 - **The reading API sits behind a `read` feature, on by default.** `Reader`, `Chunk`, `Chunks`,
   `DecodeOptions`, `EqualLengthSubblocks`, `Source`, `Sequential`, `Seekable` and `Image` exist
-  under it. A build with `default-features = false, features = ["fits"]` has no `Reader` until
-  it adds `"read"`: a compile error naming `Reader`, fixed by one word. `fits` and `xisf` gate
-  no public item, as before, and a file in a format the build lacks is `Unsupported`.
+  under it; in 0.4.1 they existed in every build. A build with
+  `default-features = false, features = ["fits"]` has no `Reader` until it adds `"read"`: a
+  compile error naming `Reader`, fixed by one word. `fits` and `xisf` gate no public item, as
+  before, and a file in a format the build lacks is `Unsupported`.
 
 ### Changed
 
+- The crate metadata names a reader and a writer: the description is "Pure-Rust reader and
+  writer for FITS and XISF astronomical image frames", `codec` replaces `decoder` among the
+  keywords, and `multimedia::images` joins the categories.
 - **A `write` feature exists, on by default.** It enables `lz4_flex`'s `safe-encode` when `xisf`
-  has brought that crate in, and gates no item of this version.
+  has brought that crate in, and gates the description of an output listed under Added.
 - **The examples live in `examples/read/`** under the names they had, each declared in
   `Cargo.toml`. `cargo run --example 01_header` is unchanged.
+- CI and the local commands build the default set rather than every feature, so no lane but
+  the `libzstd` one compiles C; that lane checks the feature adds exactly the twelve packages
+  under `zstd`. docs.rs builds the default set, which documents every public item.
 
 ### Added
 
@@ -139,9 +201,245 @@ release that ships the writer, and the version stays 0.4.1 until then.
   block's stored and decoded sizes, each; the second bounds the sum of every fetch a reader
   admits, each charged the larger of its two sizes when it is admitted, whether or not it then
   succeeds. Neither image cap governs a property block.
+- `ImageSpec`, `Document` and `FeedOrder`, under `write`: the description of an output. An
+  `ImageSpec` states one image's geometry and sample format, fixed when it is built and checked
+  then (a zero axis, a sample count beyond `usize` and a byte count beyond `u64` are each
+  `InvalidRequest`), its FITS scaling, the order its samples arrive in, eleven optional
+  attributes and its own keywords and properties. A `Document` holds the images in order and the
+  keywords and properties that belong to the file. `ImageSpec::from_header`,
+  `Document::from_header` and `Document::push_header` build either from a header the reader
+  reported, the image at image scope only and the document's lists at document scope, without
+  copying a list. Building a description reads and decodes nothing, so no decoded output moves:
+  no function the reader calls changed, and the suite under `--all-features` and under
+  `read,fits,xisf,checksum` passes as it did.
+- `WriteOptions`, `WritePlan`, `WriteReport`, `ImageReport` and `Finding`, under `write`: the
+  options of a write and the plan made from them before anything is written. `WriteOptions`
+  has fifteen flat fields, one `with_` setter each, and the enums they take (`Conformance`,
+  `Compression` with `Codec` and `Subblocks`, `Checksum`, `BlockLocation`, `FitsLayout`,
+  `FitsStringPadding`). `WriteOptions::plan` never fails and reads no sample, no clock and no
+  sink: what cannot be written is a finding (`Effect`, `Cause`, `Subject`, `Change`), and the
+  plan answers `is_refused`, `samples_lossless`, `metadata_lossless`, `is_lossless` and
+  `is_verbatim` from its findings alone, `WriteReport::is_conforming` beside them.
+  `require_lossless` is the one strict form; a refused plan's error has the class of its first
+  refusal. `WritePlan::residency` bounds what the writer will hold on a `SinkKind` under a
+  `Supply`, as a `Residency` class and a byte count. The plan judges the settings (a setting of
+  the other format; a digest without `checksum`; `Codec::Zstd` without `libzstd`; levels,
+  subblock sizes and the creator statements out of range) and each image's sample format and
+  scaling against the target. No function the reader calls changed, so no decoded output
+  moves: the suite under `--all-features` and under `fits,xisf` passes as it did.
+- The FITS half of the write plan, under `write` and `fits`. The plan lays out every header
+  before it lists a finding: the HDU layout of each `FitsLayout`, with a `Note` where a reread
+  reports keywords where the document does not state them; the keywords the writer owns,
+  compared with the facts they state through the reader's own lexers, the first agreeing copy
+  being the card; `INHERIT = T`, carried under `Conformance::Lenient` only where nothing of the
+  primary reaches the extension through it that the document does not state; and every other
+  keyword through the rule tiers, the records it becomes computed by `fits/encode.rs`, the one
+  keyword layout function the plan and the writer share. Under `Strict` an item FITS 4.0 does
+  not allow is left out, `Conformance`; under `Lenient` it is written and reported
+  `NonConforming` when this crate's reader reads it back. The attributes and properties FITS
+  has no home for are `NotWritten` unless they state the default a reread reports. Every size
+  is computed in checked `u64`, and the output is measured against `WriteOptions::limits` as the
+  reader measures it, one `Note`, `ReaderLimits`, per cap it exceeds. The reader's split of a
+  card into value and comment (`split_value_comment` with `field`), and `comment_text` and
+  `trim_end_lossy`, moved to `src/keyword_text.rs` with their bodies unchanged, so the plan asks that split of the records it lays out. No
+  decoded output moves: no function the reader calls changed body, and the suite under
+  `--all-features` and under `fits,xisf` passes as it did.
+- The XISF half of the write plan, under `write` and `xisf`. The plan notes what an XISF
+  output reports differently from the document: document keywords, which XISF writes under
+  every image, keywords without a comment, which are written with an empty one, properties at
+  both scopes, which a reread merges, and the `XISF:` `Metadata` properties the writer
+  generates. Every keyword and property passes through the rule
+  tiers, the image attributes are judged against XISF §11.5, and the block settings are resolved
+  as they fall on each image. The header is counted by `xisf/encode.rs` without being rendered,
+  and its closed bound `F + 20n` is the `H` of an XISF residency. Every size is computed in
+  checked `u64`, and the output is measured against `WriteOptions::limits` as the reader
+  measures it. The strict scalar predicates the plan uses sit beside the reader's lexers in
+  `src/xisf/scalars.rs`, gated on `write`, and the XISF item size of a property type moved onto
+  `PropertyType` with its body unchanged, so the plan and the reader read one table. No decoded
+  output moves: no function the reader calls changed body, and the suite under
+  `--all-features` and under `fits,xisf` passes as it did.
+- The XISF writer, under `write` and `xisf`: a monolithic XISF unit on any sink, its header
+  final when the writer opens. The header is rendered by the hand-written emitter of
+  `xisf/encode.rs`, whose length pass and byte pass walk one structure, and its length and the
+  first block position are the least fixed point of the layout, checked before the header is
+  written: a step past `19n + 1` is the failed internal check `xisf-layout-convergence`, an
+  `Io` naming no caller text. The header holds `Metadata` first, with `XISF:CreationTime` (the
+  stated time or the clock read once by the opener, formatted in integer arithmetic),
+  `XISF:CreatorApplication`, `XISF:CreatorModule` and, when stated, `XISF:CreatorOS`, then one
+  `Image` per image in a fixed attribute and child order, each attribute only off its default
+  and a stated integer `bounds` always, the keywords as `FITSKeyword` elements in FITS form
+  with the document's after each image's own, and the properties at their scope. Pixel blocks
+  are attached, uncompressed and little-endian, in document order, with zero bytes in
+  every gap and positions measured from where the sink stood when the writer was built, so
+  `finish` writes nothing beyond the flush. The other block settings, property blocks and
+  `Normal` storage are not written by this version: an opener given one returns
+  `Unsupported`. No decoded output moves: no function the reader calls changed, and the suite
+  under `--all-features` and under `read,fits,xisf,checksum` passes as it did.
+- XISF compression, under `write` and `xisf`: `Codec::Zlib` and `Codec::Lz4`, shuffled or not,
+  each block written unsplit on a sequential sink. A compressed unit is held: each block is
+  stored when its image completes and the header goes out at `finish`, its `compression`
+  attribute and `XISF:CompressionCodecs` and `XISF:CompressionLevel` settled from what was
+  stored. A shuffled image supplied whole with no converter is gathered into its shuffled
+  block from the caller's samples; in runs or converted it is accumulated first. A block no
+  encoder shrinks is stored as its own bytes, plain when unshuffled and shuffled under its
+  `+sh` spelling when shuffled, with a `Note` on its image from `finish`. A
+  stored segment longer than its input is the failed internal check `subblock-growth`. No
+  decoded output moves: the reader's files are unchanged, and the suite under
+  `--all-features` and under `read,fits,xisf,checksum` passes as it did.
+- XISF subblocks, under `write` and `xisf`: `Subblocks::Auto`, `Whole` and `Bytes(n)` split a
+  compressed block as the plan records, each subblock one encoder call and one stream, its
+  `c,u` pairs stated in the `subblocks` attribute when there is more than one. No subblock
+  exceeds 2^30 bytes, and a subblock that does not shrink is stored raw beside its neighbours,
+  never merged with them. An unshuffled block's runs are converted straight into a subblock
+  buffer, with no run buffer; a shuffled block supplied whole is gathered from the caller's
+  samples a subblock at a time. No decoded output moves: the reader is unchanged, and the
+  suite under `--all-features` and under `read,fits,xisf,checksum` passes as it did.
+- XISF block checksums, under `write`, `xisf` and `checksum`: `Checksum::Sha1`, `Sha256`,
+  `Sha512`, `Sha3_256` and `Sha3_512` digest every pixel block over the bytes as stored, the
+  compressed and the raw subblocks concatenated in order, each subblock hashed as it is placed.
+  The `Image` element states `checksum` as `name:digest` under the primary names of Table 9
+  with the digest in lowercase Base16, and `XISF:ChecksumAlgorithms` states the name. A
+  digested unit is held to `finish` on a sequential sink, compressed or not, since the header
+  states each digest and a checksum without compression is not special-cased to stream after a
+  hashing pass. A digest on a property block is not written by this version, which writes no
+  property blocks. Without the `checksum` feature a plan that asks for a digest is `Refused`, `Build`.
+  No decoded output moves: the reader is unchanged, and the suite under `--all-features` and
+  under `read,fits,xisf,checksum` passes as it did.
+- The XISF header reservation, under `write` and `xisf`: a compressed or checksummed unit on
+  a seekable sink is not held. The opener writes a reservation of zero bytes, its length the
+  least fixed point of the layout over the header with every value the stored bytes decide at
+  its widest; each block streams as its image completes, at the end of the one before; and
+  `finish` renders the header with the stored sizes, positions and digests, compares it with
+  the reservation, and writes the signature and the header into it, at where the sink stood
+  when the writer was built, then seeks back to the unit's end and checks the sink stands
+  there. Until `finish` the unit's first sixteen bytes are zero, so an abandoned write is not
+  an XISF file. The space a header leaves unused is zero bytes, and no number is padded to
+  fill it. A rendered header longer than its reservation is the failed internal check
+  `xisf-header-reservation`, an `Io` raised before the seek; a sink that does not stand at the
+  unit's end after the write, as one opened for appending does not, is `Io`. A seekable sink
+  stores the same blocks a sequential one does. No decoded output moves: the reader is
+  unchanged, and the suite under `--all-features` and under `read,fits,xisf,checksum` passes
+  as it did.
+- XISF block alignment, under `write` and `xisf`: `WriteOptions::block_alignment` of 0 to 65,535
+  in every header layout mode (a header written at open, a header held to `finish`, and a header
+  patched into its reservation). A value of 0 or 1 attaches the blocks contiguously; from 2 up,
+  and need not be a power of two, every attached block starts on a multiple of it counted from
+  the start of the unit, the zero bytes between the header and the first block and between
+  blocks making up the difference, and `XISF:BlockAlignmentSize` states the value. The
+  alignment is part of the layout's fixed point: a reservation is sized at the widest
+  positions rounded to the alignment, its first block begins where the reservation ends, and
+  each later block at the end of the one before rounded up. The zero bytes of a gap are written
+  from no buffer of their size; the header reservation, the one allocation that holds a gap, is
+  counted by `WritePlan::residency` at its longest, as is the 16-byte preamble of every XISF
+  header. No decoded output moves: the reader
+  is unchanged, and the suite under `--all-features` and under `read,fits,xisf,checksum`
+  passes as it did.
+- XISF big-endian blocks and `Normal` pixel storage, under `write` and `xisf`:
+  `WriteOptions::byte_order` of `Big` stores every pixel block most significant byte first, and
+  an image whose `pixel_storage` is `Normal` stores its channels interleaved, pixel by pixel,
+  in every location, header layout mode, codec, shuffle, subblock split and digest. `byteOrder`
+  is stated as `big` for samples wider than a byte and for no other, and `pixelStorage` as
+  `Normal` for an image that states it; a reread reports the storage stated. Interleaving
+  reorders bytes and changes no sample. An image supplied whole with no sample converter is
+  interleaved from the caller's planes, a few thousand samples at a time, and a shuffled one
+  is gathered from them; one fed a row of every channel at a time holds one row of every
+  channel; any other arrival is accumulated in an image-sized buffer reserved fallibly and
+  released when the image completes, which `WritePlan::residency` counts, a converted image
+  supplied whole among them. The openers refuse only an XISF unit with a block-valued property.
+  No decoded output moves: the reader is unchanged, and the suite under `--all-features` and
+  under `read,fits,xisf,checksum` passes as it did.
+- Converters, under `write`: `WriteOptions::with_metadata_converter`, a named closure that
+  edits the plan's copy of the document before any rule runs, and
+  `WriteOptions::with_sample_converter` with `SampleConverter`, `Conversion` and
+  `ConvertContext`. The plan finds what each metadata converter changed by comparing the
+  document before and after it, and reports every change as `Converted` under its name; one
+  that changes an image's geometry, sample format, scaling or feed order, or the image count,
+  refuses the plan. Each image is offered to the sample converters in attachment order and the
+  first answer other than `unchanged` decides: a `map` replaces the image's sample format with
+  the function's output type, drops its scaling and its range unless the conversion states one,
+  and removes or rewrites the `BITPIX`, `BSCALE`, `BZERO` and `BLANK` copies of its keyword list
+  that no longer describe the samples; a `decline` refuses the image. `where_refused` narrows a
+  converter to the images the target cannot hold as described. The three built-in converters
+  are `SampleConverter::normalize`, the reader's own normalization through `Normalizer`, and
+  `physical_f32` and `physical_f64`, each sample's physical value through the function
+  `Normalizer` calls. A converted image is never lossless, and the residency adds the conversion
+  scratch once per writer. No decoded output moves: `src/normalize.rs` and every function the
+  reader calls are unchanged, and the suite under `--all-features` and under `fits,xisf` passes
+  as it did.
+- The conversion stage and the sample observer, under `write`. The writer applies the function
+  the plan resolved for an image to every run on its way in, through a 256 KiB scratch, and
+  stores what it returns. `SampleObserver` has two taps, `before_conversion` and
+  `after_conversion`, each shown a `SampleRun` (`image`, `channel`, `range`, `samples`) that
+  lies in one channel: every accepted sample once at each tap, in the order supplied, as
+  supplied and then in the written format. `Writer::with_observer` lends an observer to an
+  unobserved writer from the next accepted run on, and `finish` drops an owned one. A panic in
+  the conversion function or an observer poisons the writer. No decoded output moves:
+  `src/normalize.rs` and every function the reader calls are unchanged, and the suite under
+  `--all-features` passes as it did, `tests/normalization.rs` included.
+- Constructors on the shared metadata types, under `write`: `Keyword::string`,
+  `Keyword::literal`, `Keyword::commentary` and `Keyword::with_comment`; `Property::new`,
+  `Property::block`, `Property::with_bytes`, `Property::with_comment` and
+  `Property::with_format`; `BlockBytes::new`; `Cfa::new` and `Cfa::with_name`;
+  `Resolution::new`; and one setter per parameter of `DisplayFunction`. They validate nothing:
+  what a value may hold is the writer's to judge.
+- `Codec::Zstd` written under a `libzstd` feature, off by default and the one feature that
+  compiles C: the optional `zstd` crate, with its Rust allocator shim, binds the bundled
+  libzstd 1.6.0 and stores one frame per subblock at levels 1 to 19, `zstd` and `zstd+sh`.
+  The opener creates libzstd's context before it writes a byte, and a refused allocation libzstd
+  asks for is `Io` with `ErrorKind::OutOfMemory` from the call that asked, the writer poisoned,
+  never the raw fallback. No level sets a window above the reader's default `zstd_window_bytes`.
+  Without the feature a zstd plan is refused at step 2b as before, and every build with `xisf`
+  reads zstd through `ruzstd`. No decoded output moves: the reader is unchanged, and the suite
+  under the default set, under `--features libzstd` and under `read,fits,xisf,checksum` passes
+  as it did, with libzstd's frames reread through `ruzstd`.
+- The writing examples, in `examples/write/` and declared in `Cargo.toml`, each with directions
+  as its required features and never a format: `10_streamed_copy` and `11_converters` need
+  `read` and `write`; `08_write_image`, `09_lossless_query`, `12_multi_image`, `13_xisf_codecs`
+  and `14_sample_hooks` need `write` only. An example run on a build that lacks a format prints the `Cause::Build`
+  finding for it and carries on with the format that is built.
+- The converter tool, `examples/write/convert.rs`: `cargo run --example convert` copies frames
+  between FITS and XISF through one `WriteOptions`, with no dependency of its own.
+- `tools/run-examples.sh --synthetic`, which runs the examples that take no frame and then the
+  converter tool over what they wrote, with no corpus variable set. The `build-test` job runs
+  it. Without `--synthetic` the script's corpus sweep adds rows for `10_streamed_copy`,
+  `11_converters` and the converter tool, the writing examples that take a frame, and
+  `tests/write_examples.rs` runs every writing example over frames built in the test source.
+- The maintainer-local validators of written output: `tools/validate-xisf-schema.sh` fetches
+  the published XISF 1.0 schema into the gitignored `reference/` and runs `xmllint --schema`
+  over the headers of the conformance fixtures, and `tools/independent-decode.py` decodes the
+  zlib and lz4 subblocks of written units with the system's zlib and liblz4. The `#[ignore]`d
+  tests of `local_validators` in `tests/conformance_write.rs` write their units, and those for
+  `fitsverify`; `CLAUDE.md` and `CONTRIBUTING.md` give the commands, PixInsight among them.
+  Neither tool is a dependency of any lane.
 
 ### Documentation
 
+- The README and the crate documentation describe a reader and a writer. The crate
+  documentation is an overview and one chapter per direction, `src/reading.md` under `read` and
+  `src/writing.md` under `write`; the writing chapter states the write contract (the writer
+  writes what the caller states, the losslessness query, the conformance setting, the residency
+  table and the versioning of written output), and its example and the README's writing section
+  are doctests. The pure-Rust paragraph names the default feature set.
+- The library design states that `Limits` bounds no writer input, its versioning paragraph
+  gains the clause on written output, and its *Documentation* criterion covers the write
+  contract. `CLAUDE.md` and `CONTRIBUTING.md` give the release rule its question about written
+  output and carry the local-verification block of every lane, and `tests/COVERAGE.md` maps the
+  five write invariants, W1 to W5, to their criteria.
+- The library design records the XISF writer's amendments: the keyword-synthesis rule gains the
+  writer's stated exception (structure and the generated `Metadata` properties), writing leaves
+  the Declined column of the format support matrix, the ruling that tolerates a missing
+  `Metadata` keeps its ruling without its decode-only argument, § Testing mechanics says the
+  header-length fixed point is production code graded by its own criterion while reader
+  fixtures stay hand-built, and the preview entry of § Deferred and out of scope notes that a
+  `Thumbnail` does not survive a conversion.
+- The library design's Discipline 1 covers the writer's forward shuffle beside the reader's
+  unshuffle, and `docs/implementation-decisions.md` gives the equal-length reading its
+  writer's side and records that the dependency scan covers the encoders.
+- The library design's § Layering gives layer 1 its two directions and says when the writer
+  reaches layer 2, and its § Module layout gives the ban on format modules in
+  `src/normalize.rs` its converse: no write module names `Normalizer` except
+  `src/write/sample_convert.rs`. `docs/intentional-patterns.md` says the same under the
+  normalization line, with why the conversion loop holds no reduction.
 - The library design states the property-block amendments the property-blocks design records:
   the fetches in the API diagram, the forward-only rule for property blocks, block-stored values
   in the format support matrix, the two caps, the seventh fuzz target and its oracle term, I4
@@ -149,6 +447,10 @@ release that ships the writer, and the version stays 0.4.1 until then.
   values.
 - The README and the crate documentation describe block-valued properties, the two fetches and
   the two caps.
+- The library design names `libzstd` as the single exception to the pure-Rust rule, outside the
+  default graph: its three crates and their BSD licences, the optional `zstd` row and its MSRV,
+  `ruzstd` decode-only, the `libzstd` lane, and no C dependency in the default set. The README
+  and the crate documentation describe the feature.
 - The corpus tier fetches every property block in the corpus, reproducing the counts of the
   property-blocks design's § Problem: `corpus::every_property_block_fetches_and_the_counts_hold`.
 

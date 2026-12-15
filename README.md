@@ -2,23 +2,27 @@
 
 [![crates.io](https://img.shields.io/crates/v/astroframe.svg)](https://crates.io/crates/astroframe) [![docs.rs](https://img.shields.io/docsrs/astroframe?label=docs.rs)](https://docs.rs/astroframe) [![CI](https://img.shields.io/github/actions/workflow/status/macourteau/astroframe-rs/ci.yml?branch=main&label=CI)](https://github.com/macourteau/astroframe-rs/actions/workflows/ci.yml) ![MSRV](https://img.shields.io/crates/msrv/astroframe.svg)
 
-A decode-only Rust library for **FITS** and **XISF** astronomical image frames.
+A Rust library that reads and writes **FITS** and **XISF** astronomical image frames.
 
-It reads a frame and produces two things: the header metadata a tool needs — geometry,
-exposure, gain, pixel scale, pointing, timestamps — and the pixels themselves, either in the
-file's own sample type or normalized to `f32` in `[0,1]`, row-major and channel-planar.
-Nothing in it writes a frame.
+Reading a frame produces two things: the header metadata a tool needs — geometry, exposure,
+gain, pixel scale, pointing, timestamps — and the pixels themselves, either in the file's own
+sample type or normalized to `f32` in `[0,1]`, row-major and channel-planar. Writing produces
+FITS image HDUs or a monolithic XISF unit from native samples and a description of each image,
+to any `std::io::Write` sink, and answers before the first byte whether the file will reread as
+described. The writer writes what the caller states: it converts no sample unless the caller
+attaches a converter, and it writes keyword and property text as given.
 
-It is pure Rust end to end: no C library, no `-sys` crate, and no build-time toolchain
-beyond `cargo`. The compression and hashing dependencies are Rust implementations, and the
-crate itself sets `#![forbid(unsafe_code)]`.
+Its default feature set is pure Rust end to end: no C library, no `-sys` crate, and no
+build-time toolchain beyond `cargo`. The compression and hashing dependencies are Rust
+implementations, and the crate itself sets `#![forbid(unsafe_code)]`. The one exception is
+named and off by default: the `libzstd` feature, which compiles libzstd from C to write zstd.
 
 ```toml
 [dependencies]
-astroframe = "0.4"
+astroframe = "0.5"
 ```
 
-Release history, and what each release did to the decoded bits, is in
+Release history, and what each release did to the decoded bits and to written output, is in
 [CHANGELOG.md](https://github.com/macourteau/astroframe-rs/blob/main/CHANGELOG.md).
 
 ## Reading a header without decoding a pixel
@@ -63,8 +67,9 @@ fn survey(path: &str) -> astroframe::Result<()> {
 }
 ```
 
-[`examples/`](examples/) walks the rest as a ladder: header-only, whole-image decode, native
-samples, metadata, streaming, untrusted input, and multi-channel bounds.
+[`examples/`](examples/) walks the rest as two ladders. The reading one: header-only,
+whole-image decode, native samples, metadata, streaming, untrusted input, and multi-channel
+bounds. The writing one is in the section below.
 
 ## Block-valued XISF properties
 
@@ -111,6 +116,56 @@ the caller's step. Two caps in `Limits` govern the fetch and nothing else:
 `property_blocks_total_bytes` (256 MiB) bounds the sum of everything one reader fetches. A block
 this crate does not read, such as one in an external file, is reported as
 `PropertyValue::Unavailable` with the reason.
+
+## Writing a frame
+
+A write has three steps. A `Document` of `ImageSpec`s describes the output and commits nothing;
+`WriteOptions::plan` turns it into a `WritePlan`, which fixes the encoding and says what a reread
+would lose; and an opener turns the plan into a `Writer`, which puts bytes in the sink. The plan
+never fails and reads no sample, so a tool copying a night's frames asks it first and skips a
+frame with its report as the message.
+
+```rust
+use astroframe::{Document, Format, ImageSpec, Keyword, SampleFormat, SampleSlice, WriteOptions};
+
+fn write_pattern() -> astroframe::Result<()> {
+    let mut image = ImageSpec::new(4, 2, 1, SampleFormat::U16)?;
+    image.keywords_mut().push(Keyword::string("OBJECT", "a test pattern"));
+    let document = Document::from(image);
+    let samples: Vec<u16> = (0..8).map(|i| i * 8000).collect();
+
+    // FITS has no unsigned 16-bit type: the plan stores the image as `BITPIX = 16` under
+    // `BZERO = 32768` (FITS Table 11), which rereads as the samples supplied.
+    let plan = WriteOptions::new(Format::Fits).plan(&document);
+    if !plan.is_lossless() {
+        // Every loss is a finding, with its effect, its cause and what it applies to.
+        println!("{}", plan.report());
+        return Ok(());
+    }
+    let mut writer = plan.sequential(Vec::new())?;
+    writer.write_image(SampleSlice::U16(&samples))?;
+    let (file, report) = writer.finish()?;
+    println!("{} bytes, lossless {}", file.len(), report.is_lossless());
+    Ok(())
+}
+```
+
+`Conformance::Strict`, the default, writes conforming FITS Standard 4.0 or XISF 1.0 and leaves out,
+with a finding, an item the specification does not allow. `Conformance::Lenient` writes such an
+item as stated when this crate's reader reads it back, and reports it as non-conforming. XISF
+output takes `zlib`, `lz4` and, with the `libzstd` feature, `zstd`, each with or without byte
+shuffling and split into subblocks, the five block checksums, attached or embedded blocks,
+alignment and either byte order. `WritePlan::residency` says how much the writer will hold on a
+given sink before anything is allocated; the crate documentation has the table.
+
+For written output the contract is what a file decodes to and what the plan says, never the
+bytes. A release that changes what a reread reports for some document and options, or a plan's
+verdict, is breaking; one that changes only the bytes written (an encoder upgrade, a default
+level, element order, the version string the XISF header carries) is not.
+
+[`examples/`](examples/) has the writing ladder: one image to both formats, the losslessness
+query, a streamed copy, converters, several images, the XISF codecs and the sample hooks, and a
+converter tool, `cargo run --example convert`.
 
 ## What it reads, and what has been tested
 
@@ -354,13 +409,18 @@ before touching it.
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
-| `fits` | yes | The FITS decoder |
-| `xisf` | yes | The XISF decoder, and with it `quick-xml`, `lz4_flex`, `flate2`, `ruzstd` and `base64` |
-| `checksum` | yes | Verification of XISF block checksums (`sha1`, `sha2`, `sha3`) |
+| `read` | yes | The reading API: `Reader` and its options, sources and chunks |
+| `write` | yes | The writing API: `Document`, `WriteOptions`, `WritePlan`, `Writer` and the converters |
+| `fits` | yes | The FITS decoder and encoder, for whichever directions are on |
+| `xisf` | yes | The XISF decoder and encoder, and with them `quick-xml`, `lz4_flex`, `flate2`, `ruzstd` and `base64` |
+| `checksum` | yes | XISF block checksums, verified on read and computed on write (`sha1`, `sha2`, `sha3`) |
+| `libzstd` | no | The zstd encoder of the XISF writer: libzstd through `zstd`, `zstd-safe` and `zstd-sys`, compiled from C. Reading zstd needs none of it |
 
-The **empty** feature set is a supported configuration, not an accident: with both formats off
-the crate still compiles and still exposes the header types and the normalization primitive,
-and every constructor returns `Unsupported`. `checksum` without `xisf` is inert.
+A direction gates its public items; a format gates none, and is a run-time answer: with a format
+off, every reader constructor returns `Unsupported` for it and every plan to write it is refused
+for the build. The **empty** feature set is a supported configuration, not an accident: with no
+direction the crate still compiles and still exposes the header types and the normalization
+primitive. `checksum` without `xisf` is inert.
 
 ## Minimum supported Rust version
 
@@ -371,6 +431,9 @@ stays true. Raising it is a minor bump at `0.x`.
 
 - [The design document](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-08-18-astroframe-library.md)
   — the specification this crate is graded against, and a record of why each rule is what it is.
+- [The write design](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-12-12-astroframe-write.md)
+  — the same for writing: the plan, the conformance setting, the residency table and every rule
+  the writer follows.
 - [`docs/implementation-decisions.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/implementation-decisions.md)
   — choices the design left to the implementer.
 - [`docs/intentional-patterns.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/intentional-patterns.md)

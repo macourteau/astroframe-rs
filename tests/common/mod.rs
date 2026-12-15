@@ -13,7 +13,40 @@
 
 #![allow(dead_code)] // each integration test binary uses a different subset
 
+// Its builders hand their bytes to a reader; a suite without `read` grades with the rest.
+#[cfg(feature = "read")]
 pub mod xisf;
+
+// An independent digest of a stored block, for the writer's tests.
+pub mod digest;
+
+// Sinks that record, fail or misbehave, for the writer's tests.
+#[cfg(feature = "write")]
+pub mod sinks;
+
+// The comparison rules every criterion test grades with.
+pub mod roundtrip;
+
+// The FITS 4.0 Appendix A record classifier, and `fitsrs` as an independent reader of written
+// FITS; neither calls this crate's reader.
+pub mod appendix_a;
+pub mod independent;
+
+// `roxmltree` as an independent parser of a written XISF header; it calls no reader either.
+#[cfg(all(feature = "write", feature = "xisf"))]
+pub mod xml;
+
+// Documents and options for the property test of the write validation order.
+#[cfg(feature = "write")]
+pub mod generate;
+
+// Criteria 27 and 28: the plan, the file it writes and a reread of it agree.
+#[cfg(all(feature = "read", feature = "write"))]
+pub mod agree;
+
+// One XISF unit of the write-side sets, written, reread and checked against its header.
+#[cfg(all(feature = "read", feature = "write", feature = "xisf"))]
+pub mod xisf_units;
 
 use astroframe::{Error, Granularity};
 

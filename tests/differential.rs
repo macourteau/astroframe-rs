@@ -25,54 +25,9 @@ use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use astroframe::{DecodeOptions, Limits, Reader, SampleFormat, Samples, Source};
+use common::roundtrip::Native;
 use common::{Hdu, file};
 use fitsrs::{Fits, HDU, Pixels};
-
-// ------------------------------------------------------------------ the compared value
-
-/// One image's native samples, in the file's own storage type.
-///
-/// The float variants hold `to_bits()` patterns rather than `f32`/`f64`, so the derived
-/// comparison is a bit comparison: `==` on floats would call two NaNs unequal and a `+0.0`
-/// equal to a `-0.0`, and a differential check that cannot see a sign bit is not one.
-#[derive(Debug, PartialEq, Eq)]
-enum Native {
-    U8(Vec<u8>),
-    I16(Vec<i16>),
-    I32(Vec<i32>),
-    I64(Vec<i64>),
-    F32(Vec<u32>),
-    F64(Vec<u64>),
-}
-
-impl Native {
-    fn len(&self) -> usize {
-        match self {
-            Native::U8(v) => v.len(),
-            Native::I16(v) => v.len(),
-            Native::I32(v) => v.len(),
-            Native::I64(v) => v.len(),
-            Native::F32(v) => v.len(),
-            Native::F64(v) => v.len(),
-        }
-    }
-}
-
-impl From<Samples> for Native {
-    fn from(s: Samples) -> Native {
-        match s {
-            Samples::U8(v) => Native::U8(v),
-            Samples::I16(v) => Native::I16(v),
-            Samples::I32(v) => Native::I32(v),
-            Samples::I64(v) => Native::I64(v),
-            Samples::F32(v) => Native::F32(v.into_iter().map(f32::to_bits).collect()),
-            Samples::F64(v) => Native::F64(v.into_iter().map(f64::to_bits).collect()),
-            // FITS stores signed integers and unsigned bytes only; the unsigned convention
-            // lives in layer 2, above native samples, so no FITS position produces these.
-            other => panic!("no FITS position stores {:?} natively", other.format()),
-        }
-    }
-}
 
 // ------------------------------------------------------------------ the two readers
 
@@ -134,7 +89,7 @@ where
             Pixels::F32(it) => Native::F32(it.map(f32::to_bits).collect()),
             Pixels::F64(it) => Native::F64(it.map(f64::to_bits).collect()),
         };
-        if native.len() > 0 {
+        if !native.is_empty() {
             out.push(native);
         }
     }
@@ -363,7 +318,7 @@ fn native_samples_match_fitsrs_on_a_sequential_source() {
 /// errors a synthetic fixture cannot, because a fixture is built by the same understanding it
 /// tests.
 ///
-/// Run with `ASTROFRAME_CORPUS=/path/to/corpus cargo test --all-features -- --ignored
+/// Run with `ASTROFRAME_CORPUS=/path/to/corpus cargo test -- --ignored
 /// --nocapture`.
 #[test]
 #[ignore = "corpus tier: developer-invoked, needs ASTROFRAME_CORPUS"]

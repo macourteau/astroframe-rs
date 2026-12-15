@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::options::EqualLengthSubblocks;
 use crate::xisf::scalars::{parse_u64, split_fields, trim};
+use crate::xisf::wire;
 
 /// How an embedded or inline block's bytes are spelled as text (§10.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,18 +49,18 @@ pub(crate) enum Location {
 /// valid. The spellings cannot be confused with each other or with any other location form.
 pub(crate) fn parse_location(text: &str) -> Result<Location> {
     let text = trim(text);
-    if text == "embedded" {
+    if text == wire::location::EMBEDDED {
         return Ok(Location::Embedded);
     }
-    if let Some(encoding) = text.strip_prefix("inline:") {
+    if let Some(encoding) = text.strip_prefix(wire::location::INLINE) {
         return Ok(Location::Inline(parse_encoding(encoding)?));
     }
-    if text.starts_with("url(") || text.starts_with("path(") {
+    if text.starts_with(wire::location::URL) || text.starts_with(wire::location::PATH) {
         return Ok(Location::External(text.to_owned()));
     }
     let rest = text
-        .strip_prefix("attachment:")
-        .or_else(|| text.strip_prefix("attached:"));
+        .strip_prefix(wire::location::ATTACHMENT)
+        .or_else(|| text.strip_prefix(wire::location::ATTACHED));
     if let Some(rest) = rest {
         let fields = split_fields(rest);
         if fields.len() != 2 {
@@ -92,8 +93,8 @@ pub(crate) fn parse_location(text: &str) -> Result<Location> {
 /// uppercase Base16 spelling is rejected rather than accepted leniently.
 pub(crate) fn parse_encoding(text: &str) -> Result<Encoding> {
     match trim(text) {
-        "base64" => Ok(Encoding::Base64),
-        "hex" => Ok(Encoding::Hex),
+        wire::encoding::BASE64 => Ok(Encoding::Base64),
+        wire::encoding::BASE16 => Ok(Encoding::Hex),
         other => Err(Error::malformed(format!(
             "encoding {other:?}: §10.3 defines base64 and hex"
         ))),
@@ -141,15 +142,15 @@ pub(crate) fn parse_compression(text: &str) -> Result<Compression> {
     let text = trim(text);
     let fields = split_fields(text);
     let name = fields.first().copied().unwrap_or("");
-    let (codec_name, shuffled) = match name.strip_suffix("+sh") {
+    let (codec_name, shuffled) = match name.strip_suffix(wire::codec::SHUFFLED) {
         Some(base) => (base, true),
         None => (name, false),
     };
     let codec = match codec_name {
-        "zlib" => Codec::Zlib,
-        "lz4" => Codec::Lz4,
-        "lz4hc" => Codec::Lz4Hc,
-        "zstd" => Codec::Zstd,
+        wire::codec::ZLIB => Codec::Zlib,
+        wire::codec::LZ4 => Codec::Lz4,
+        wire::codec::LZ4_HC => Codec::Lz4Hc,
+        wire::codec::ZSTD => Codec::Zstd,
         other => {
             return Err(Error::unsupported(format!(
                 "compression codec {other:?}: this version reads zlib, lz4, lz4hc and zstd, \
@@ -379,11 +380,11 @@ pub(crate) fn parse_checksum(text: &str) -> Result<Checksum> {
         ))
     })?;
     let algorithm = match trim(name) {
-        "sha-1" | "sha1" => Algorithm::Sha1,
-        "sha-256" | "sha256" => Algorithm::Sha256,
-        "sha-512" | "sha512" => Algorithm::Sha512,
-        "sha3-256" => Algorithm::Sha3_256,
-        "sha3-512" => Algorithm::Sha3_512,
+        wire::checksum::SHA1 | wire::checksum::SHA1_ALIAS => Algorithm::Sha1,
+        wire::checksum::SHA256 | wire::checksum::SHA256_ALIAS => Algorithm::Sha256,
+        wire::checksum::SHA512 | wire::checksum::SHA512_ALIAS => Algorithm::Sha512,
+        wire::checksum::SHA3_256 => Algorithm::Sha3_256,
+        wire::checksum::SHA3_512 => Algorithm::Sha3_512,
         other => {
             return Err(Error::unsupported(format!(
                 "checksum algorithm {other:?}: §10.5 Table 9 defines sha-1, sha-256, sha-512, \

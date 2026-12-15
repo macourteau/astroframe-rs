@@ -34,8 +34,8 @@
 //! crate follows §11.5 — inline pixel data is `Malformed`, graded in `tests/xisf_decisions.rs` —
 //! and reads inline blocks where they are legal: a block-valued property's, in both encodings.
 //!
-//! §7.1's baseline **encoder** bullets are not graded anywhere: this crate is decode-only and
-//! claims no encoder conformance.
+//! §7.1's baseline **encoder** abilities are graded in `tests/conformance_write.rs`, one test for
+//! each of the eight, under `Strict`. This file grades the decoder alone.
 //!
 //! Two things this file deliberately does not do. It does not grade what the crate declines —
 //! `Complex32/64`, `CIELab`, geometry beyond `width:height:channels`, distributed units,

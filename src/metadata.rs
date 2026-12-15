@@ -138,6 +138,98 @@ impl Keyword {
     }
 }
 
+/// Building a keyword for the writer.
+///
+/// Three constructors for the three value kinds, because the kind chooses how a keyword is
+/// serialized in both formats and nothing guesses it from the text. Each takes the text as the
+/// reader reports it and validates nothing: whether a text can be written depends on the target
+/// format and the conformance setting, so the plan judges it, exactly as it judges a keyword a
+/// reader reported. A built keyword reports [`KeywordOrigin::Image`]. The writer never reads that
+/// tag: a keyword belongs to the image or the document whose list holds it.
+#[cfg(feature = "write")]
+impl Keyword {
+    /// A keyword whose value is a character string (FITS 4.0 §4.2.1), [`ValueKind::CharacterString`].
+    ///
+    /// `value` is the content, unquoted, as [`Keyword::value`] reports it: a FITS writer adds the
+    /// quotes and doubles an embedded one. Nothing is trimmed, so a trailing blank stays and is
+    /// the plan's to judge.
+    ///
+    /// ```
+    /// use astroframe::{Keyword, KeywordOrigin, ValueKind};
+    ///
+    /// let observer = Keyword::string("OBSERVER", "O'Brien");
+    /// assert_eq!(observer.value(), "O'Brien");
+    /// assert_eq!(observer.value_kind(), ValueKind::CharacterString);
+    /// assert_eq!(observer.comment(), None);
+    /// assert_eq!(observer.origin(), KeywordOrigin::Image);
+    /// ```
+    pub fn string(name: &str, value: &str) -> Keyword {
+        Keyword::new(
+            name,
+            value,
+            None,
+            KeywordOrigin::Image,
+            ValueKind::CharacterString,
+        )
+    }
+
+    /// A keyword whose value is not a character string, [`ValueKind::Other`]: a logical, an
+    /// integer, a real, a complex pair, or the empty text of an undefined value.
+    ///
+    /// `text` is stored as given and [`Keyword::value`] reports it unchanged. A writer never
+    /// reformats it, so `Keyword::literal("OBJECT", "M31")` is a bare token and is judged as one,
+    /// never quoted on the caller's behalf.
+    ///
+    /// ```
+    /// use astroframe::{Keyword, ValueKind};
+    ///
+    /// let exposure = Keyword::literal("EXPTIME", "300.0").with_comment("[s] exposure");
+    /// assert_eq!(exposure.value(), "300.0");
+    /// assert_eq!(exposure.value_kind(), ValueKind::Other);
+    /// assert_eq!(exposure.comment(), Some("[s] exposure"));
+    /// ```
+    pub fn literal(name: &str, text: &str) -> Keyword {
+        Keyword::new(name, text, None, KeywordOrigin::Image, ValueKind::Other)
+    }
+
+    /// A keyword with no value field, [`ValueKind::Commentary`], such as `COMMENT` or `HISTORY`.
+    ///
+    /// The text is the keyword's [comment](Keyword::comment), which is where the reader reports
+    /// commentary text, and the value is empty.
+    ///
+    /// ```
+    /// use astroframe::{Keyword, ValueKind};
+    ///
+    /// let history = Keyword::commentary("HISTORY", "calibrated");
+    /// assert_eq!(history.value(), "");
+    /// assert_eq!(history.comment(), Some("calibrated"));
+    /// assert_eq!(history.value_kind(), ValueKind::Commentary);
+    /// ```
+    pub fn commentary(name: &str, text: &str) -> Keyword {
+        Keyword::new(
+            name,
+            "",
+            Some(text),
+            KeywordOrigin::Image,
+            ValueKind::Commentary,
+        )
+    }
+
+    /// The same keyword with `comment` as its comment, replacing any it had.
+    ///
+    /// On a commentary keyword the comment is the text, so this replaces the text. The name, the
+    /// value, the kind and the origin are kept.
+    pub fn with_comment(self, comment: &str) -> Keyword {
+        Keyword::new(
+            self.name(),
+            self.value(),
+            Some(comment),
+            self.origin,
+            self.value_kind,
+        )
+    }
+}
+
 #[cfg(test)]
 mod keyword_layout {
     use super::Keyword;
@@ -433,6 +525,62 @@ pub enum PropertyType {
 }
 
 impl PropertyType {
+    /// The bytes one item of a vector or matrix type takes: the component width for a real type,
+    /// 1 to 16, and twice that for a complex type, 8 to 32 (§8.4.4.2), the same for a matrix as
+    /// for a vector. `None` for every other type, whose block has no length the type implies: a
+    /// `String`'s is the block's, and a type this crate does not define is read by no table.
+    #[cfg(all(feature = "xisf", any(feature = "read", feature = "write")))]
+    pub(crate) fn item_size(&self) -> Option<u8> {
+        use PropertyType as P;
+        match self {
+            P::I8Vector | P::UI8Vector | P::I8Matrix | P::UI8Matrix => Some(1),
+            P::I16Vector | P::UI16Vector | P::I16Matrix | P::UI16Matrix => Some(2),
+            P::I32Vector
+            | P::UI32Vector
+            | P::F32Vector
+            | P::I32Matrix
+            | P::UI32Matrix
+            | P::F32Matrix => Some(4),
+            P::I64Vector
+            | P::UI64Vector
+            | P::F64Vector
+            | P::C32Vector
+            | P::I64Matrix
+            | P::UI64Matrix
+            | P::F64Matrix
+            | P::C32Matrix => Some(8),
+            P::I128Vector
+            | P::UI128Vector
+            | P::F128Vector
+            | P::C64Vector
+            | P::I128Matrix
+            | P::UI128Matrix
+            | P::F128Matrix
+            | P::C64Matrix => Some(16),
+            P::C128Vector | P::C128Matrix => Some(32),
+            P::Boolean
+            | P::Int8
+            | P::UInt8
+            | P::Int16
+            | P::UInt16
+            | P::Int32
+            | P::UInt32
+            | P::Int64
+            | P::UInt64
+            | P::Int128
+            | P::UInt128
+            | P::Float32
+            | P::Float64
+            | P::Float128
+            | P::Complex32
+            | P::Complex64
+            | P::Complex128
+            | P::String
+            | P::TimePoint
+            | P::Other(_) => None,
+        }
+    }
+
     /// Classify a `type` attribute's text.
     ///
     /// Both a primary specification name and its alternate spelling resolve to the same
@@ -901,6 +1049,33 @@ impl BlockBytes {
     }
 }
 
+#[cfg(feature = "write")]
+impl BlockBytes {
+    /// Bytes for the writer to store as a block, beside the dimensions and byte order a reader
+    /// reports for them.
+    ///
+    /// The buffer is wrapped, not copied. Nothing is checked here: whether the length agrees with
+    /// the dimensions and the property's type is the plan's question, and the writer never swaps a
+    /// property block's bytes, so `byte_order` states the order they are already in.
+    ///
+    /// ```
+    /// use astroframe::{BlockBytes, BlockDimensions, ByteOrder};
+    ///
+    /// let solution = BlockBytes::new(
+    ///     vec![0; 16],
+    ///     BlockDimensions::Vector { length: 2 },
+    ///     ByteOrder::Little,
+    /// );
+    /// assert_eq!(solution.as_slice().len(), 16);
+    /// assert_eq!(solution.dimensions(), BlockDimensions::Vector { length: 2 });
+    /// ```
+    pub fn new(bytes: Vec<u8>, dimensions: BlockDimensions, byte_order: ByteOrder) -> BlockBytes {
+        BlockBytes {
+            shared: std::sync::Arc::new((dimensions, byte_order, bytes)),
+        }
+    }
+}
+
 /// Prints the length of the bytes, never their contents: a block can be megabytes, and a
 /// `Debug` of a header or a list of properties should stay readable.
 impl std::fmt::Debug for BlockBytes {
@@ -1231,6 +1406,107 @@ impl Property {
     }
 }
 
+/// Building a property for the writer.
+///
+/// The constructors take the value as the reader reports it, text or bytes, and validate
+/// nothing: whether an identifier, a type or a value can be written depends on the target format
+/// and the conformance setting, so the plan judges it, exactly as it judges a property a reader
+/// reported. A built property reports [`PropertyScope::Image`]. The writer never reads that tag:
+/// a property belongs to the image or the document whose list holds it.
+#[cfg(feature = "write")]
+impl Property {
+    /// A property whose value is text, [`PropertyValue::Text`], with no `format` and no
+    /// `comment`.
+    ///
+    /// `value` is stored as given and never parsed: an `Int32` holding `abc` is built, and the
+    /// plan says whether it is written.
+    ///
+    /// ```
+    /// use astroframe::{Property, PropertyScope, PropertyType};
+    ///
+    /// let name = Property::new("Observation:Object:Name", PropertyType::String, "M31")
+    ///     .with_comment("target");
+    /// assert_eq!(name.value().as_str(), Some("M31"));
+    /// assert_eq!(name.comment(), Some("target"));
+    /// assert_eq!(name.scope(), PropertyScope::Image);
+    /// ```
+    pub fn new(id: &str, property_type: PropertyType, value: &str) -> Property {
+        Property::built(
+            id,
+            property_type,
+            PropertyValue::Text(std::sync::Arc::from(value)),
+        )
+    }
+
+    /// A property whose value is a block of bytes, [`PropertyValue::Bytes`], with no `format`
+    /// and no `comment`.
+    ///
+    /// The type comes from `property_type`; the dimensions, the byte order and the bytes come
+    /// from `bytes`. **A caller's own opaque data is a `UI8Vector`** whose `length` is the byte
+    /// count: XISF Table 7 names that type, and §8.4.4.7 names it as the generic container for
+    /// arbitrary data.
+    ///
+    /// ```
+    /// use astroframe::{BlockBytes, BlockDimensions, ByteOrder, Property, PropertyType};
+    ///
+    /// let blob = vec![1, 2, 3];
+    /// let length = blob.len() as u64;
+    /// let state = BlockBytes::new(blob, BlockDimensions::Vector { length }, ByteOrder::Little);
+    /// let property = Property::block("Pipeline:State", PropertyType::UI8Vector, state);
+    /// assert_eq!(property.value().as_bytes().map(|b| b.as_slice()), Some(&[1u8, 2, 3][..]));
+    /// ```
+    pub fn block(id: &str, property_type: PropertyType, bytes: BlockBytes) -> Property {
+        Property::built(id, property_type, PropertyValue::Bytes(bytes))
+    }
+
+    /// The same property with `bytes` as its value, replacing whatever value it had.
+    ///
+    /// The identifier, the type, the `format`, the `comment` and the scope are kept. This is
+    /// how a block a reader reported as [`PropertyValue::Block`] is copied: the reader's
+    /// `read_property_block` fetches its bytes, and this puts them in its place.
+    ///
+    /// A block element that two lists share, as when two images reach one `Property` through
+    /// `Reference`, is fetched by each `read_property_blocks` call that meets it: two fetches,
+    /// and two charges against `property_blocks_total_bytes`. On a forward-only source the
+    /// second fetch of an attachment lies behind the cursor and ends its call as
+    /// `Unsupported`. A copy from such a source fetches the block once with
+    /// `read_property_block` and gives each property a clone of the `BlockBytes` through this
+    /// method; the clone copies no bytes.
+    pub fn with_bytes(self, bytes: BlockBytes) -> Property {
+        Property {
+            value: PropertyValue::Bytes(bytes),
+            ..self
+        }
+    }
+
+    /// The same property with `comment` as its `comment` attribute, replacing any it had.
+    pub fn with_comment(self, comment: &str) -> Property {
+        Property {
+            comment: Some(std::sync::Arc::from(comment)),
+            ..self
+        }
+    }
+
+    /// The same property with `format` as its `format` attribute, replacing any it had.
+    pub fn with_format(self, format: &str) -> Property {
+        Property {
+            format: Some(std::sync::Arc::from(format)),
+            ..self
+        }
+    }
+
+    fn built(id: &str, property_type: PropertyType, value: PropertyValue) -> Property {
+        Property {
+            id: std::sync::Arc::from(id),
+            property_type,
+            value,
+            format: None,
+            comment: None,
+            scope: PropertyScope::Image,
+        }
+    }
+}
+
 /// The properties reported against one image, held as the pieces document order splits them
 /// into rather than as one merged list.
 ///
@@ -1440,6 +1716,37 @@ impl Cfa {
     }
 }
 
+/// Building a colour filter array for the writer. Nothing is checked here: whether the pattern
+/// fits its dimensions and the §11.10.1 alphabet is the plan's question.
+#[cfg(feature = "write")]
+impl Cfa {
+    /// A pattern of `width` × `height` pixels, with no name.
+    ///
+    /// ```
+    /// use astroframe::Cfa;
+    ///
+    /// let bayer = Cfa::new("RGGB", 2, 2).with_name("Bayer");
+    /// assert_eq!((bayer.pattern(), bayer.width(), bayer.height()), ("RGGB", 2, 2));
+    /// assert_eq!(bayer.name(), Some("Bayer"));
+    /// ```
+    pub fn new(pattern: &str, width: u32, height: u32) -> Cfa {
+        Cfa {
+            pattern: std::sync::Arc::from(pattern),
+            width,
+            height,
+            name: None,
+        }
+    }
+
+    /// The same pattern with `name` as its descriptive name, replacing any it had.
+    pub fn with_name(self, name: &str) -> Cfa {
+        Cfa {
+            name: Some(std::sync::Arc::from(name)),
+            ..self
+        }
+    }
+}
+
 /// The unit an XISF `Resolution` is expressed in (§11.11.2).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
@@ -1556,6 +1863,28 @@ impl Resolution {
     }
 }
 
+#[cfg(feature = "write")]
+impl Resolution {
+    /// A resolution of `horizontal` and `vertical` pixels per `unit`.
+    ///
+    /// Nothing is checked here: §11.11.1 requires both figures to be positive, and the plan
+    /// judges that.
+    ///
+    /// ```
+    /// use astroframe::{Resolution, ResolutionUnit};
+    ///
+    /// let resolution = Resolution::new(300.0, 300.0, ResolutionUnit::Inch);
+    /// assert_eq!(resolution.horizontal(), 300.0);
+    /// ```
+    pub fn new(horizontal: f64, vertical: f64, unit: ResolutionUnit) -> Resolution {
+        Resolution {
+            horizontal,
+            vertical,
+            unit,
+        }
+    }
+}
+
 /// One channel's worth of a display function's parameters (§11.9.1).
 ///
 /// Each of the five mandatory attributes is written `"v_RK:v_G:v_B:v_L"` — red/gray, green,
@@ -1640,5 +1969,50 @@ impl DisplayFunction {
     /// The `r` attribute — high dynamic range expansion bound.
     pub fn high_range(&self) -> DisplayChannels {
         self.high_range
+    }
+}
+
+/// Building a display function for the writer: start from [`DisplayFunction::default()`], the
+/// identity, and set each parameter by name.
+///
+/// There is no five-argument constructor. The five parameters share one type, so one would let
+/// `shadows` and `highlights` change places and still compile. Nothing is checked here: the
+/// ranges §11.9.1 gives each parameter are the plan's to judge.
+///
+/// ```
+/// use astroframe::{DisplayChannels, DisplayFunction};
+///
+/// let gray = |v| DisplayChannels { red_gray: v, green: v, blue: v, lightness: v };
+/// let stretch = DisplayFunction::default()
+///     .with_midtones(gray(0.25))
+///     .with_shadows(gray(0.01));
+/// assert_eq!(stretch.midtones(), gray(0.25));
+/// assert_eq!(stretch.highlights(), DisplayFunction::default().highlights());
+/// ```
+#[cfg(feature = "write")]
+impl DisplayFunction {
+    /// The same function with `midtones` as its `m` attribute.
+    pub fn with_midtones(self, midtones: DisplayChannels) -> DisplayFunction {
+        DisplayFunction { midtones, ..self }
+    }
+
+    /// The same function with `shadows` as its `s` attribute.
+    pub fn with_shadows(self, shadows: DisplayChannels) -> DisplayFunction {
+        DisplayFunction { shadows, ..self }
+    }
+
+    /// The same function with `highlights` as its `h` attribute.
+    pub fn with_highlights(self, highlights: DisplayChannels) -> DisplayFunction {
+        DisplayFunction { highlights, ..self }
+    }
+
+    /// The same function with `low_range` as its `l` attribute.
+    pub fn with_low_range(self, low_range: DisplayChannels) -> DisplayFunction {
+        DisplayFunction { low_range, ..self }
+    }
+
+    /// The same function with `high_range` as its `r` attribute.
+    pub fn with_high_range(self, high_range: DisplayChannels) -> DisplayFunction {
+        DisplayFunction { high_range, ..self }
     }
 }

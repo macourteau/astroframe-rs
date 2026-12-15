@@ -9,14 +9,16 @@ description: Use when Dependabot pull requests are open on this repository and n
 
 **A bump is graded on the graph it produces, not on the version numbers in its title.**
 
-This crate's premise is that its runtime dependency graph is pure Rust: no C library, no
+This crate's premise is that its default dependency graph is pure Rust: no C library, no
 `-sys` crate, no build-time toolchain. § Dependencies of the design document states that as a
-requirement, because it is what makes the `i686` and `wasm32` lanes cheap enough to run on
+requirement, with one named exception, the `libzstd` feature, off by default, because it is what makes the `i686` and `wasm32` lanes cheap enough to run on
 every push — and those lanes are what keep the bit-exactness guarantee scoped to targets
 somebody actually builds for. A version bump is the only change that can destroy it silently,
 from a transitive package nobody named, and **no CI lane states the rule**.
 
-`tools/check-pure-rust.sh` is where the rule is stated. Read its header once.
+`tools/check-pure-rust.sh` is where the rule is stated, over the default graph. Read its header
+once. The exception's graph is graded by the `libzstd` job of `.github/workflows/ci.yml`, which
+fails when the twelve packages under `zstd` change.
 
 ## Triage
 
@@ -92,6 +94,21 @@ Hold, and say why, if the notes describe a decoder change, an output change, or 
 that is a claim about decoded bits or about hardening, and settling it needs the corpus
 differential rather than a merge.
 
+A `ruzstd` bump needs no encoder review: the crate decodes only, and no write module calls
+its encoder. Its read is this step's decode-path read and nothing more.
+
+**6a. The bundled C** — a bump of `zstd`, `zstd-safe` or `zstd-sys`. These crates are the
+`libzstd` feature's, outside the default graph, so the purity gate and the graph diff of steps
+3 and 4 never see them: they pass on such a bump and say nothing. A `zstd-sys` bump, or a
+`zstd` bump that carries one, changes the libzstd C source compiled into every build with the
+feature. It is reviewed by the `libzstd` job's graph check, which must still list exactly its
+twelve packages, and by the `deny` job's licence check, which covers every feature. Both are in
+the required `CI` aggregate. State the bundled libzstd version before and after (the
+`+zstd.x.y.z` suffix of `zstd-sys`) from the lockfile diff, and read libzstd's release notes
+across the range: a change to the frame format or to a level's default window is a hold, since
+*No zstd frame declares a window above the reader's cap* grades the window table the plan
+states.
+
 **7. CI.** The single required check is named `CI`, and it is an aggregate: it `needs:` every
 other job, so it posts no status at all until they finish. Watch the whole set, then confirm the
 required one:
@@ -145,6 +162,7 @@ as either verdict.
 | --- | --- |
 | "It's a patch bump, the graph can't have changed" | A patch release can add a dependency and can bump a transitive one across a minor. The gate reads the graph; the title does not. |
 | "CI is green and wasm32 built, so it's pure" | The `wasm32` lane is evidence, not the check — it exists for another reason and names no package when it goes red. There is no purity lane. Run the script. |
+| "The purity gate passed, so the `zstd-sys` bump adds no C" | The gate grades the default graph, which holds no `zstd` crate. Step 6a is the review. |
 | "The gate wouldn't run, but the diff looks fine" | A gate that did not run is not a gate that passed. Report the blocker instead. |
 | "The `-sys` crate is Windows-only" / "it's only a build dependency" | The rule is *every* target the toolchain supports, with *no* host toolchain. `--target all` and the build edges are deliberate. Both still fail. |
 | "The automerge workflow held it, so a human already decided" | The hold means nobody has read it yet. Step 6 is the read. |

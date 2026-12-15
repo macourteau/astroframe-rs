@@ -77,7 +77,8 @@ the decision.
    specification embeds a C++ reference implementation of the byte-shuffling transform
    alongside its mathematical description (§10.6.3). A specification that ships sample
    code is still someone's copyrighted code. Every algorithm here is implemented from
-   the *described* transform.
+   the *described* transform: the forward shuffle the writer runs as well as the
+   unshuffle the reader runs.
 2. **The normalization convention is measured from output, never read out of an
    implementation.** The form in § Normalization is checkable by anyone holding a file:
    the corpus's `Float32` variants land on exactly the bits the integer path produces
@@ -97,7 +98,10 @@ Apache-2.0's explicit patent grant among them. The dependency graph
 does not constrain the choice either way: `quick-xml`, `lz4_flex` and `ruzstd` are MIT-only,
 and MIT's terms are satisfiable under Apache-2.0 distribution; every other runtime
 dependency is already dual-licensed this way (§ Dependencies). The `deny` lane
-(§ Operations) enforces both halves ship.
+(§ Operations) enforces both halves ship. The `libzstd` feature's three crates, `zstd` and
+`zstd-safe` under BSD-3-Clause and `zstd-sys` under BSD-3-Clause AND BSD-2-Clause for the
+libzstd C source it bundles, are outside the default graph: a consumer who switches the feature
+on takes their notices with the binary, and the `deny` lane checks every feature.
 
 ## Technical Plan
 
@@ -131,6 +135,12 @@ settles rather than one either specification imposes. The cross-format bit-ident
 guarantee is therefore *structural*, not a convention two code paths have to remember to
 honor. Layer 2 is also a **pure function of a raw sample, the scaling, and the range**, so
 the exhaustive test that pins it needs no file at all.
+
+Layer 1 has two directions: the reader takes native samples out of a container, and the writer
+of [the write design](2026-12-12-astroframe-write.md) puts them into one. Layer 2 is reached
+from the reader, and from the writer's conversion stage only when a caller attaches a sample
+converter. With none attached, no write module calls it, and the writer stores the samples it
+is handed.
 
 **The primitive owns every step**: the `f64` scaling, the narrowing cast, the multiply,
 the saturating clamp, and the zero normalization. It is a small public value built once
@@ -470,7 +480,9 @@ Everything in this section that reads a file exists under the `read` cargo featu
 header and metadata types, the errors, `Limits` and the normalization primitive exist in
 every configuration, and so does `PropertyType::as_str`, which gives a property type its
 §8.4.4 name. The write surface is listed in [the write design](2026-12-12-astroframe-write.md),
-§ The API.
+§ The API. The constructors on `Keyword`, `Property`, `Cfa`, `Resolution` and `DisplayFunction`
+exist under `write`, and a keyword's `ValueKind` chooses its serialization on write: quoting for
+`CharacterString`, the text as given for `Other`, the commentary layout for `Commentary`.
 
 ```
   constructors:  Reader::open(path)        ·  options.open(path)
@@ -1131,7 +1143,7 @@ on; it is never a silent fallback.
 | --- | --- | --- |
 | **FITS** | All image HDUs, walked forward: the primary when it holds an image, then each `XTENSION = 'IMAGE'` extension that holds one. An extension declaring `NAXIS = 0` holds no image and is skipped rather than declined, exactly as a `NAXIS = 0` primary is (§ Errors → Where a decline surfaces). `BITPIX` 8/16/32/64 integer. Any `BSCALE`/`BZERO` for native samples. `NAXIS` 2, or 3 read as channels | *For normalized output only*, native samples still decoding: `BITPIX` −32/−64, and any `BSCALE`/`BZERO` outside the FITS unsigned convention. *Outright*, with no pixel output of either kind: `NAXIS = 1`, `NAXIS > 3`, and tile-compressed images — recognized by `ZIMAGE = T` on a `BINTABLE` extension and never by filename, the corpus's tile-compressed files being named `.fits` |
 | **XISF** | Monolithic. `UInt8/16/32/64`, `Float32/64`. `Gray` and `RGB`. `Planar` and `Normal` storage. Both byte orders. `attachment` and `embedded` pixel locations. `zlib`, `lz4`, `lz4hc`, `zstd`, all `+sh` variants, `subblocks` including uncompressed subblocks (§10.6.1) — every standard codec, which §7.2 makes a baseline decoder ability, and Revision 2's §7.2 names blocks with uncompressed subblocks among them. All five checksum algorithms | `Complex32/64`. `CIELab`. Geometry other than `width:height:channels`. Distributed XISF. Signature verification. (`url(...)` and `path(...)` in a monolithic file are `Malformed`, not `Unsupported` — §10.2 forbids external blocks there outright) |
-| **Both** | Multi-image sources, advanced forward-only. FITS keywords. XISF `Property` elements whose values are attribute-borne **or character-data**, and those whose values are stored in **data blocks**, as raw bytes fetched on request | Writing. CFA/Bayer demosaicing. Colour-space conversion. WCS interpretation. Typed decoding of block-stored `Property` values; `Table`-typed properties, which §11.1 excludes from `Property` |
+| **Both** | Multi-image sources, advanced forward-only. FITS keywords. XISF `Property` elements whose values are attribute-borne **or character-data**, and those whose values are stored in **data blocks**, as raw bytes fetched on request | CFA/Bayer demosaicing. Colour-space conversion. WCS interpretation. Typed decoding of block-stored `Property` values; `Table`-typed properties, which §11.1 excludes from `Property` |
 
 **A CFA/OSC frame decodes normally, as a single channel.** Only *demosaicing* is out of
 scope — the Bayer mosaic itself is just pixel data, and refusing it would reject a large
@@ -1246,9 +1258,13 @@ reading an inline-located `Thumbnail` block would close it and is the obvious wa
 ever matters. Every declined item §7.2 speaks to at all —
 `CIELab`, complex formats, `url(…)`/`path(…)`, distributed units, signature verification —
 sits *above* baseline, so declining it leaves the decoder conforming rather than partial;
-the rest of the Declined column (writing, demosaicing, colour conversion, WCS, typed decoding
-of block values, and `Table` properties) is not a decoder ability §7.2 names. The *Baseline XISF decoder
-conformance* criterion grades the claim rather than leaving it asserted.
+the rest of the Declined column (demosaicing, colour conversion, WCS, typed decoding
+of block values, and `Table` properties) is not a decoder ability §7.2 names. Writing is not a
+decoder ability either, and it is supported: [the write design](2026-12-12-astroframe-write.md)
+says what each target writes, and its § Format support matrix makes the matching claim for the
+encoder: §7.1 defines a *baseline encoder* by eight abilities, all eight are met, and
+`tests/conformance_write.rs` grades them. The *Baseline XISF decoder conformance* criterion
+grades the decoder's claim rather than leaving it asserted.
 
 One asymmetry between the two format columns is correct rather than an omission: **XISF
 1.0 has no signed integer sample formats** — Table 11 (§11.5.1) is closed and holds only
@@ -1291,6 +1307,13 @@ classification, not a type hierarchy:
 | `ChecksumMismatch` | a data block failed verification | skip |
 | `LimitExceeded` | a configured cap tripped | skip |
 | `InvalidRequest` | the **caller** asked for something impossible | fix the call |
+
+Writing adds no variant, and each class keeps its move. `Io` is also the sink failing, an
+allocation the writer needs being refused, and a failed internal check of the writer, which
+returns `Io` where the reader panics ([the write design](2026-12-12-astroframe-write.md),
+§ Errors → A failed internal check). `LimitExceeded` is also the class of a plan refused over
+`WriteOptions::limits`. `InvalidRequest` means a caller error on every write path: a plan that
+contradicts itself, a broken converter, and every misuse of a `Writer`.
 
 Every variant except `Io` carries a human-readable reason string naming what was expected
 and what was found, and where in the file when that is known. For a consumer whose
@@ -1567,6 +1590,13 @@ header-declared, so a hostile hundred-byte FITS header announcing
 discovered. The caps are what bound that, not the rule — which is why the sample and
 output-byte caps are load-bearing rather than belt-and-braces.
 
+**`Limits` bounds what a reader is handed, and no writer input.** Every size a writer is given
+is the caller's own and is reported before anything is allocated, so nothing in a description is
+capped. A plan measures its output against `WriteOptions::limits` as this reader would read it:
+output that exceeds a cap is a note, or a refusal where a setting the caller named causes the
+excess ([the write design](2026-12-12-astroframe-write.md), § Hardening → Output that exceeds a
+reader's limits).
+
 **On a source of known length, geometry gets a second and much tighter bound.**
 `Reader::open` and `Reader::seekable` know the source length, and an uncompressed image
 cannot need more stored bytes than the file contains: a 53 MB file declaring 61
@@ -1624,7 +1654,11 @@ parameter**, defaulted to the values in the table below, and tripping one is
 `LimitExceeded`. Each caller supplies its own at construction and nobody's choice leaks
 into anybody else's: `Limits` is an argument, so it does not unify across a dependency
 graph and there is no global for a second consumer to overwrite. It reaches the reader inside
-the `DecodeOptions` a constructor takes (§ The API).
+the `DecodeOptions` a constructor takes (§ The API). The caps bound a reader's input only:
+`Limits` does not bound writer input, and output that exceeds one is a note of the plan, or a
+refusal where a setting the caller named causes the excess
+([the write design](2026-12-12-astroframe-write.md), § Hardening → Output that exceeds a
+reader's limits).
 
 **Both directions are real, which is why the knob exists at all.** A service accepting
 uploads wants the caps *tighter* than the defaults — refusing far below 2³⁰ over untrusted
@@ -1828,6 +1862,21 @@ attempt, its fallback and the held-subblock path are explored as well as the def
 byte taken off the front of an input whose front is the format signature the seeds start from.
 The stable replay lane runs every seed under both readings.
 
+The writer has seven targets of its own. Each plans a document, writes it and rereads what it
+wrote, and grades the reread against `WritePlan::document()` with the agreement check the seeded
+property test uses, every difference named by a truthful finding. The input decoder they share
+is hand-written, so that a replayed seed means the same document on stable as under libFuzzer:
+
+| Target | Input | What it reaches |
+| --- | --- | --- |
+| `transcode` | arbitrary bytes | a converter's pipeline: every position described and its property blocks fetched under the fuzz `Limits`, then planned for both formats, written and reread |
+| `write_structured` | a description decoded from the input | what only a caller can build: any sample format and scaling, any `bounds`, text of every shape, small `Limits`, converters, misuse between runs, and a sink that fails at a chosen byte |
+| `write_fits_cards` | keyword tuples | FITS card rendering alone, deeper than `write_structured` reaches it per second |
+| `write_xisf_text` | keyword, property and attribute tuples | the XML emitter and its escaper, and any text field the emitter writes that the plan does not bound |
+| `write_xisf_block` | sample bytes and the block settings | byte order, the flip, interleaving, shuffle, every `Subblocks` value, each encoder and level, and the raw fallback |
+| `write_lenient` | arbitrary text | keywords, properties and attributes planned under `Lenient` for each format: the lenient predicates are the reader's |
+| `copy_lenient` | a file the reader accepts | a same-format copy under `Lenient`, which drops nothing but the listed exceptions |
+
 **The oracle is not merely "it didn't crash".** Each target asserts that the call returns
 rather than panicking or aborting, that it terminates, and that **total allocation stays
 under `ALLOC_MULTIPLE × input_length + header_cap`, where `ALLOC_MULTIPLE = 32`** — and for
@@ -1845,6 +1894,31 @@ allocator, which needs `unsafe impl` — that lives in the fuzz crate, not the l
 `#![forbid(unsafe_code)]` is unaffected; and the bound is expressed against input length
 *plus* the caps because a twenty-byte input may legitimately declare a header the reader
 grows toward.
+
+**`ALLOC_MULTIPLE` bounds the read half only.** A write target that reads first, `transcode`
+and `copy_lenient`, holds its read to the bound above, and the counter is reset before the
+write. The write half — `plan`, the writer and `finish` together — is bounded by
+**`WRITE_MULTIPLE × predicted_output + header_cap`, where `WRITE_MULTIPLE = 16`** and
+`predicted_output` is the output the plan's document places: the sample bytes at the written
+format, each keyword and property as its text plus one card or one record of markup where it
+is written, and a header block per image. Input length is the wrong base for the write half,
+because output is legitimately a product of the image count and the document keyword count
+(an XISF unit writes every document keyword under every image), so a bound on the input would
+fail correct code or be loosened until it asserted nothing. The figure is measured. Over the
+seven targets' seeds and the inputs a 60-second run of each grew, no write allocated more than
+the header-cap term plus 2.8 times its prediction, and that one was the LZ4 encoder's table
+made per subblock, since held across subblocks. On documents past the header-cap
+term a write allocates 1 to 1.4 times its prediction for plain samples on either format, 2
+under an XISF digest or a shuffle, 3 under FITS `CHECKSUM`, 5 for Base16 text with a digest,
+and 14.1 for the most a header costs, 20 000 duplicate-named FITS keywords of quotes under
+`Lenient`, each with its findings. The buffers are each a multiple of the prediction: the
+plan's document, a clone of the caller's; the report, a finding per item that has one with its
+detail text; the rendered header, FITS cards or the XISF header rendered twice (once to
+measure, once to write) with every text escaped, up to six bytes a character; the stored image
+under a shuffle or a digest, held whole, with the shuffle's own copy; an encoder's output
+buffer and the Base64 or Base16 text of an embedded block, at up to two bytes a byte; and the
+sink, a `Vec` grown by doubling. `WRITE_MULTIPLE` changes under the conditions below, which
+`ALLOC_MULTIPLE` states and which bind it the same way.
 
 **Where `ALLOC_MULTIPLE` comes from.** It began at 8, and 8 covered one phase only. On a
 seekable source the geometry-versus-length check already bounds an uncompressed image by
@@ -2113,8 +2187,11 @@ enforcement mechanism for invariant I5 and the second enforcement path for I4.
 Verified current on 2026-08-18. The FITS reader is hand-rolled and has **no** runtime
 dependency; every crate below serves XISF.
 
-**Every runtime dependency is pure Rust, and that is a requirement rather than an
-observation.** The reason is the cross-compilation story: a graph with no C in it builds for
+**The default feature set is pure Rust, and that is a requirement rather than an
+observation. `libzstd` is the single named exception:** off by default, it binds libzstd, C
+compiled by `zstd-sys`, for the writer's `Codec::Zstd` encoder alone, and is not offered on
+`wasm32` ([the write design](2026-12-12-astroframe-write.md), § Dependencies, owns the
+decision). The reason is the cross-compilation story: a graph with no C in it builds for
 any target the Rust toolchain supports with no host toolchain, no `cc`, no build script that
 shells out, and no per-target packaging. That is what makes the `i686` and `wasm32` target
 lanes cheap enough to run on every push, and those lanes are in turn what keeps
@@ -2123,7 +2200,9 @@ for `x86_64-*`, `aarch64-*`, SSE2 `i686-*` and `wasm32-*`, and a guarantee scope
 targets nobody builds for is a guarantee nobody checks.
 
 Two rows below are decided by this rule and would otherwise read differently: `flate2`'s
-`rust_backend` over its C backends, and `ruzstd` over the far faster `zstd` bindings. Both
+`rust_backend` over its C backends, and `ruzstd` over the far faster `zstd` bindings for
+decoding. `ruzstd` stays decode-only: the `zstd` row encodes, under `libzstd`, and no build
+decodes through it. Both
 cost throughput — § Streaming's measured profile puts roughly 83% of a compressed decode
 inside those two crates — and the trade is deliberate. A consumer that needs the C codecs'
 speed more than it needs the target list should say so, and that is a change to this
@@ -2137,6 +2216,7 @@ section, not a local substitution in `Cargo.toml`.
 | `ruzstd` | MIT | `zstd` decompression, decode-only and pure Rust. `default-features = false` plus `std`: its default set enables `hash`, which pulls `twox-hash` — the very dependency the `lz4_flex` line sheds. Its `dict_builder` feature is also left off; that module is the one place in the whole graph that does floating-point arithmetic. It sets this crate's MSRV | `xisf` |
 | `base64` | MIT/Apache-2.0 | `embedded` blocks in Base64. `default-features = false` and `std`, which keeps its hand-written SIMD path out of the build: this crate does not put SIMD `unsafe` on an attacker-reachable decode path to save microseconds. Confirm the exact feature name against the pinned manifest. The Base16 alternative needs no dependency at all | `xisf` |
 | `sha1`, `sha2`, `sha3` | MIT/Apache-2.0 | block checksum verification | `checksum` |
+| `zstd` | BSD-3-Clause; `zstd-sys`, the bundled libzstd, BSD-3-Clause AND BSD-2-Clause | **Optional**, the zstd *encoder* of the writer and nothing of the reader: `zstd = { version = "0.14", optional = true, default-features = false, features = ["with-rust-allocator"] }`. Dropping the default set sheds the legacy decoders and the dictionary builder; `with-rust-allocator` routes libzstd's context and workspace through the Rust global allocator. The one C dependency, outside the default graph | `libzstd` |
 | `thiserror` | MIT/Apache-2.0 | error derives | always |
 | `fitsrs` | Apache-2.0/MIT | **dev-dependency only** — an independent FITS decoder to differential-test against | — |
 
@@ -2173,13 +2253,14 @@ line comments first. The argument for why these constructs are banned is written
 module that must not use them, so a grep over raw source flags its own rationale, and the
 only way to keep the lane green would be to delete the explanation.
 
-Versions are pinned in `Cargo.toml`, not here. No C dependency anywhere — that is
-deliberate; a cfitsio binding was rejected partly because it lists Windows MSVC as
-unsupported.
+Versions are pinned in `Cargo.toml`, not here. No C dependency in the default feature set —
+that is deliberate; a cfitsio binding was rejected partly because it lists Windows MSVC as
+unsupported. The `libzstd` feature is the one exception, named above.
 
-**Crate layout: one crate, five cargo features, all on by default.** `read` and `write`
-name the directions, `fits` and `xisf` the formats, and `checksum` the XISF block
-verification. A direction gates its public items; a format gates none and is a run-time
+**Crate layout: one crate, five cargo features on by default and a sixth off.** `read` and
+`write` name the directions, `fits` and `xisf` the formats, and `checksum` the XISF block
+verification. `libzstd`, off, supplies the zstd encoder behind an unchanged API, so it gates
+no public item and stays outside the feature powerset with a CI lane of its own. A direction gates its public items; a format gates none and is a run-time
 answer, `Unsupported` ([the write design](2026-12-12-astroframe-write.md), § Features and
 packaging, owns the table). Not `astroframe-fits` + `astroframe-xisf` behind a
 facade. The decisive argument is invariant I1 itself: the normalization primitive
@@ -2201,6 +2282,7 @@ syntax, not inherited from any consumer**:
 | `quick-xml` 0.41 | 1.79 |
 | `base64` 0.23, `thiserror` 2.0 | 1.71 |
 | `flate2` 1.1 | 1.67 |
+| `zstd` 0.14, `zstd-safe` 8.4, `zstd-sys` 2.2 (`libzstd` only) | 1.64 |
 
 The maximum is **1.88**, set by the crate's own use of let-chains — `if let … && let …` and
 `if let … && <bool>`, which edition 2024 stabilizes only from 1.88. The table lists the
@@ -2235,7 +2317,11 @@ the manifest **is** the release action. This repository computes no version from
 messages, and the reason is that whether a change moves a decoded bit is a judgement about
 arithmetic rather than a property of a `fix:` prefix — the decoded bits are part of the public
 API, so a release that changes one ULP of output for an input that decoded before is breaking,
-which at `0.x` means `0.1 → 0.2`.
+which at `0.x` means `0.1 → 0.2`. For written output the contract is what a file decodes to and
+what the plan says, never the bytes: a release that changes what a reread reports for some
+document and options, or a plan's verdict, is breaking, and one that changes only the bytes
+written is not ([the write design](2026-12-12-astroframe-write.md), § Operations → Versioning of
+written output).
 
 One skew that topology makes silent is worth naming: a tag cut against a stale manifest ships a
 crate whose own version disagrees with the ref that selected it, and nothing reports it. The
@@ -2248,13 +2334,14 @@ stage carries grep-shaped checks, and few libraries this size fuzz.
 
 | Lane | Runs | Contents |
 | --- | --- | --- |
-| `build-test` | every push | `cargo fmt --check`, `cargo clippy -D warnings`, rustdoc with `-D warnings`, and `cargo test` — the exhaustive normalization tests, the full adversarial suite, the allocation half of the peak-memory criterion, and the committed fuzz corpus replayed on stable. Then `cargo package`, which catches an `exclude` that drops a file the build needs |
-| `build` | every push | The feature powerset: all 32 combinations, from the generated loop, each linted with `--all-targets`, so the examples are compiled with `-D warnings` in every configuration that has them. Then what the powerset compiles and never runs: the tests without `checksum`, without `read`, and without a format; rustdoc with each direction off; the `lz4_flex` encoder feature following `write` in a tree without dev edges; and a binary built for every declared example |
-| `msrv` | every push | `cargo check` on the floor the manifest declares, read *from* the manifest so the two cannot disagree |
-| `targets` | every push | The exhaustive numeric tests on **32-bit** (`i686`, exercising the `usize` narrowing) and on `wasm32` (the NaN carve-out). Without it the bit-exactness guarantee is only ever proved on whichever architecture CI happens to run |
-| `greps` | every push | The grep-shaped criteria over tracked files — banned constructs, fixture coordinates, machine-local paths, derived names, no committed frame, no redistributed specification, and a `use` of any format module inside `src/normalize.rs`, without which invariant I1's "mechanical enforcement" is enforcement by review |
-| `deps-greps` | every push | The banned-construct grep across the whole non-dev dependency tree, vendored and scoped to the packages `cargo tree --edges normal` reports |
-| `deny` | every push | `cargo deny check licenses` against an allowlist of permissive licences, plus an assertion that the crate ships both `LICENSE-MIT` and `LICENSE-APACHE` and that `Cargo.toml` declares `license = "MIT OR Apache-2.0"` |
+| `build-test` | every push | `cargo fmt --check`, `cargo clippy -D warnings`, rustdoc with `-D warnings`, and `cargo test`, all on the default set and none with `--all-features` — the exhaustive normalization tests, the full adversarial suite, the allocation halves of the peak-memory criteria (decode and write) and the committed fuzz corpus replayed on stable, the last two as named steps. Then `cargo package`, which catches an `exclude` that drops a file the build needs |
+| `build` | every push | The feature powerset: all 32 combinations, from the generated loop, each linted with `--all-targets`, so the examples are compiled with `-D warnings` in every configuration that has them. Then what the powerset compiles and never runs: three test runs, with `--no-default-features` and `read,write,fits,xisf` (no `checksum`: a digest is refused for the build), `write,fits,xisf,checksum` (no `read`: the writer stands without the reader) and `read,write` (no format: every constructor returns `Unsupported` and every plan is refused for the build); rustdoc with `-D warnings` for `read` and for `write`, the other direction off; the `lz4_flex` encoder feature following `write` in a tree without dev edges; and a binary built for every declared example |
+| `libzstd` | every push | The one feature outside the powerset, and the one that compiles C: clippy and the test suite with `--features libzstd`, which writes zstd and rereads it through `ruzstd`, and a check that the feature adds exactly the twelve packages under `zstd` to the graph. Every other lane builds the default set, so none of them compiles C |
+| `msrv` | every push | `cargo check --locked --all-targets` on the default set, on the floor the manifest declares, read *from* the manifest so the two cannot disagree. The `libzstd` call site is a few lines against a crate declaring 1.64 and is not checked on the floor |
+| `targets` | every push | `cargo check --locked --all-targets` on the default set for each target, and the exhaustive numeric tests on **32-bit** (`i686`, exercising the `usize` narrowing) and on `wasm32-wasip1` (the NaN carve-out); both run `tests/write_roundtrip_memory.rs` by name, and `i686` also `tests/write_sizes.rs`. A third target, `wasm32-unknown-unknown`, is checked and runs nothing: it has no clock, and the check keeps the constant that refuses an unstated creation time compiling there. Without the lane the bit-exactness guarantee is only ever proved on whichever architecture CI happens to run |
+| `greps` | every push | The grep-shaped criteria over tracked files — banned constructs, fixture coordinates, machine-local paths, derived names, no committed frame, no redistributed specification, no `#[cfg]` on a statement or expression and no `debug_assert` in the write code, `--all-features` only on the `cargo deny` line, and a `use` of any format module inside `src/normalize.rs`, without which invariant I1's "mechanical enforcement" is enforcement by review |
+| `deps-greps` | every push | The banned-construct grep across the whole non-dev dependency tree of the default set, vendored and scoped to the packages `cargo tree --edges normal` reports |
+| `deny` | every push | `cargo deny --all-features check licenses`, so the licences hold for everything a consumer can switch on, against an allowlist of permissive licences, plus an assertion that the crate ships both `LICENSE-MIT` and `LICENSE-APACHE` and that `Cargo.toml` declares `license = "MIT OR Apache-2.0"` |
 | `fuzz` | scheduled | The exploratory run, crash artifacts published |
 | `toolchain drift` | scheduled | Clippy on current stable, gating nothing, so a new lint arrives as a note rather than as a blocked merge; and `cargo deny check advisories`, so a fresh advisory arrives without turning an unrelated push red |
 | `release` | pushes to the default branch touching `Cargo.toml` or `Cargo.lock` | Reads `version` from the manifest, checks the lockfile records the same version for this crate, and creates `v$version` if it does not already exist |
@@ -2752,9 +2839,12 @@ report, a pasted header.
 41. **Written from the published specifications alone.** `reference/` remains gitignored but
     for its README; no `pixinsight`/`pcl`/`pleiades` in crate, module or binary names.
 42. **Documentation.** `#![warn(missing_docs)]` clean. The crate-level documentation states
-    the normalization form and why, the report-don't-interpret rule, and the streaming
-    granularity table. `docs/intentional-patterns.md` exists and covers the normalization line,
-    so a reviewer or linter that wants to simplify it finds the argument first.
+    the read contract: the normalization form and why, the report-don't-interpret rule, and the
+    streaming granularity table. It states the write contract as well: the writer writes what
+    the caller states, the losslessness query, the conformance setting and the residency table
+    ([the write design](2026-12-12-astroframe-write.md), § Acceptance Criteria → Hygiene).
+    `docs/intentional-patterns.md` exists and covers the normalization line, so a reviewer or
+    linter that wants to simplify it finds the argument first.
 
 ### Invariants
 
@@ -2786,7 +2876,7 @@ The file layout is the implementer's, with these exceptions that carry decisions
 
 | Path | Why it is named here |
 | --- | --- |
-| `src/normalize.rs` | **Layer 2 lives alone.** It holds the three-step primitive and the range type, and contains no `use` of any format module. That import ban is the mechanical enforcement of invariant I1: a format cannot grow its own arithmetic without the dependency edge becoming visible in review. It is also the file the exhaustive tests target, which is why it must not depend on I/O |
+| `src/normalize.rs` | **Layer 2 lives alone.** It holds the three-step primitive and the range type, and contains no `use` of any format module. That import ban is the mechanical enforcement of invariant I1: a format cannot grow its own arithmetic without the dependency edge becoming visible in review. It is also the file the exhaustive tests target, which is why it must not depend on I/O. The ban has its converse on the write side: no write module names `Normalizer`, or anything of `normalize.rs` beyond `SampleRange`, `Sample` and `Scaling`, except `src/write/sample_convert.rs`, the conversion stage's built-in converters. A grep in CI holds both directions |
 | `src/keyword_text.rs`, `src/xisf/scalars.rs` | **The FITS value lexers and the XISF scalar grammars of §8.3 are shared with the writer.** It calls them to decide agreement and validity, and never to format: whether a keyword's text states what the image states, and whether a property's text is a serialization of its type, must be the answer the reader gives when it reads the file back. So they sit outside the `read` gate, and no formatter sits beside them ([the write design](2026-12-12-astroframe-write.md), § Module layout) |
 | `docs/intentional-patterns.md` | Why the normalization line looks the way it does. Written **before** the first review, not after — its whole purpose is to be found by the next person who wants to simplify that line |
 | `tests/COVERAGE.md` | The invariant-to-test map required by § Invariants |
@@ -2878,7 +2968,11 @@ not in the file: an XISF frame's keyword list is exactly the `FITSKeyword` eleme
 image* supplies, its own children plus root-level ones reaching it through a `Reference`. A
 root-level keyword referenced only by image 2 does not appear in image 1's `keywords()`, and
 one with a `uid` that nothing references appears nowhere. In a multi-image file, two images'
-keyword sets are different claims.
+keyword sets are different claims. The writer of [the write design](2026-12-12-astroframe-write.md)
+states its one exception, and reports it: what it writes for structure (the mandatory FITS
+cards, rendered from the image's geometry) and the `Metadata` properties it generates on an XISF
+target (`XISF:CreationTime`, `XISF:CreatorApplication`, `XISF:CreatorModule`) are its own text,
+each named by a finding of the plan, and a reread reports them as what the file says.
 
 ### FITS decisions
 
@@ -2960,7 +3054,7 @@ criterion.
 | **Plain-text scalars follow §8.3**: `0`, `+0` and `-0` are accepted as integers | §8.3's four traps for a naive parser are surrounding whitespace that *must* be ignored (§8.3.5, so `geometry=" 4096 : 2160 : 1 "` is valid), leading `+`/`-` even where the field is conceptually unsigned (§8.3.1, so a sign is parsed then range-checked), binary/octal/hex integer forms (§8.3.2), and seven non-numeric float spellings — `NaN`, `+Inf`, `-Inf` and the lowercase `nan`, `-nan`, `inf`, `-inf` (§8.3.3, which is how a `bounds nan` file comes to exist). §8.3.1's regex is `\s*[+-]?(0|[1-9][0-9]*)\s*`, so the decimal zero `attachment:0:…` needs is admitted; leading zeros on a nonzero value are not |
 | **Header encoding is UTF-8 (§9.5); invalid UTF-8 is `Malformed` and a declared non-UTF-8 encoding is `Unsupported`. A missing XML declaration is tolerated** | `quick-xml` is built without its transcoding feature and guessing would be worse than refusing. The missing declaration makes the header invalid by §9.5 and is tolerated anyway, as deliberate leniency toward real writers rather than as a conformance claim; nothing in decoding depends on it |
 | **The XML header may not be a well-formed standalone document, and that is fine** | A signed unit places its `<Signature>` element *after* `</xisf>` (§9.5), so the header buffer has two roots. Pull-parsing naturally stops caring once the `xisf` element closes, which is what makes a signed unit decode normally even though signature verification is out of scope |
-| **`Metadata`'s absence is tolerated** | The specification requires it but defines no failure mode, and a decode-only library gains nothing by refusing |
+| **`Metadata`'s absence is tolerated** | The specification requires it but defines no failure mode, and refusing would decline a frame whose pixels and every other element read as stated. The writer always writes one, first |
 | **`subblocks` without `compression` is `Malformed` — this crate's decision, not a spec rule** | §10.6's "*must* appear along with the compression attribute" is conditional: it governs the case where a block exceeds a codec's input limit, and the following paragraph makes the attribute optional otherwise. The specification never contemplates `subblocks` on an uncompressed block, so it neither permits nor forbids it; refusing is the same call made everywhere else here, since the attribute describes how compressed data was split and on an uncompressed block it describes nothing. Revision 2's uncompressed subblocks do not change that: §10.6.1 defines them as subblocks *of a compressed block*, and a list of equal pairs with no `compression` is still a split of nothing. The granularity floors accordingly never pair `subblocks` with an uncompressed codec |
 | **Subblocks are read under Revision 2's §10.6.1.** A pair with `c == u` is an **uncompressed subblock**: its stored bytes are copied unmodified, on every route. Every other pair — `c < u`, and `c > u` too — is decompressed, to exactly `u` bytes, and the codec must end there, or the block is `Malformed`. A block with no `subblocks` attribute is one pair, its stored length and its declared uncompressed size, under the same rules, so a block stored at exactly its uncompressed size is copied. `(0, 0)` is an empty uncompressed subblock. Under byte shuffling an uncompressed subblock holds bytes of the *shuffled* block and the unshuffle runs over the concatenation as before; a checksum covers the subblocks as stored, uncompressed ones included, and is verified before any of them is read. **`EqualLengthSubblocks::TryDecompress`**, off by default, reads a non-empty `c == u` pair by attempting the codec first and using the result only if it ends after exactly `u` bytes; a codec that refuses the bytes leaves them read as stored, while a cap the attempt trips — a zstd window above `zstd_window_bytes` — is reported as `LimitExceeded`. Such a pair is held whole, so the option moves a framed block's granularity to `Block`, or `WholeImage` unsplit | §10.6.1 is the rule set, and the corpus carries no equal-length pair, no `c > u` pair and no unsplit block stored at its size, so the decision is graded by fixtures on every codec, `+sh` variant and route. The option is §10.6.1's and §2.1's *may*, and it is a **deliberate, opt-in carve-out from § The organizing principle**: a damaged compressed subblock of equal lengths falls back to its stored bytes silently, decoding to wrong pixels without an error, which is why it is never the default and why a declared checksum — verified before the attempt — is what closes it. Only the codec's own refusal falls back, because only that says the bytes are not a stream; a cap refusing what may be a valid stream would otherwise become fabricated pixels. The option is fixed for the reader's life, so granularity is computed from the header and the option together and never from the source. Why the attempt is not the default, and why it holds one subblock rather than materializing the block, is in § Alternatives |
 | **Three checks are added to the subblock list**: the count is capped, the declared compressed lengths must sum to the stored block size, and the declared uncompressed lengths must sum to the geometry-implied size. All three run before any allocation | §10.6 requires no validation of the list and explicitly sets no upper limit on the number of subblocks. Without these the attribute is a cheap amplification vector the element-count cap does not cover, because the whole list is one attribute string rather than elements |
@@ -3092,7 +3186,10 @@ loses images, but the document should not imply the frequencies run the other wa
   there iterate to a fixed point and assert convergence, while the **adversarial** helper that
   builds most of the ported cases runs the same loop with no such assertion and silently gives
   up — so any fixture whose header text length changes during construction needs the assertion
-  added, not inherited. And the sample generator there uses a deliberate short repeating cycle
+  added, not inherited. The writer's header-length fixed point is production code, graded by
+  its own criterion in [the write design](2026-12-12-astroframe-write.md); reader fixtures stay
+  hand-built with their own loop and are never generated with the writer, so a fault in one
+  cannot hide behind the other. And the sample generator there uses a deliberate short repeating cycle
   to keep LZ4 blocks compressible, because an LZ4 block compressor may signal "incompressible"
   by returning zero bytes; random test pixels therefore break an LZ4 round-trip in a way that
   looks exactly like a decoder bug.
@@ -3152,7 +3249,7 @@ Questions considered during design and explicitly not answered. Each entry is a 
 8. **Out of scope** — Should v1 decode `Complex32`/`Complex64` sample formats?
    _Reason: Complex samples are not scalar pixel data, so they do not fit the crate's output model at all: the native-sample type is an enum over scalar widths, and a complex variant would widen it — and every consumer matching on it — for data no consumer reads. This is a different reason from the FITS-float case, where the samples are ordinary scalars and only the normalization is undefined, so decoding natively and refusing only the normalized output loses nothing. The XISF specification additionally leaves the representable range of complex images undefined (§8.5.5), so there would be no spec-derived normalization to offer either._
 9. **Deferred** — Should v1 offer reduced-cost decode paths for previews — sub-rectangle (ROI) decode, decimated or reduced-resolution decode, or reading XISF's purpose-built `Thumbnail` element?
-   _Reason: The Problem section names a preview consumer, and this version gives it nothing a full decode does not — so this is recorded rather than left as an inference. ROI and decimated decode interact with every layer at once: granularity stops describing delivery, the normalization primitive gains a stride, and the chunk contract changes shape, so it is a second decode path rather than an addition to this one. Reading `Thumbnail` is far cheaper and is the natural first step if a preview consumer materializes, since the element is already parsed and skipped; it was left out only because no consumer needs it yet. Nothing here forecloses either._
+   _Reason: The Problem section names a preview consumer, and this version gives it nothing a full decode does not — so this is recorded rather than left as an inference. ROI and decimated decode interact with every layer at once: granularity stops describing delivery, the normalization primitive gains a stride, and the chunk contract changes shape, so it is a second decode path rather than an addition to this one. Reading `Thumbnail` is far cheaper and is the natural first step if a preview consumer materializes, since the element is already parsed and skipped; it was left out only because no consumer needs it yet. Nothing here forecloses either. A `Thumbnail` does not survive a conversion: the reader skips it, so the writer is never handed one and writes none._
 10. **Out of scope** — Should v1 decode `CIELab` images, converting them to RGB?
     _Reason: Requires the full RGB-working-space conversion machinery (XISF §8.5.4.1-§8.5.4.2 and Annex B), which is colour science rather than container decoding. This design declines colour-space conversion generally. A baseline XISF decoder needs only Gray and RGB (§7.2)._
 11. **Out of scope** — Should v1 expose a C ABI so non-Rust consumers can link the crate?

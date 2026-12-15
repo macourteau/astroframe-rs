@@ -25,10 +25,11 @@ WORKDIR /src
 RUN cargo fetch --locked \
     && cargo fetch --locked --manifest-path fuzz/Cargo.toml
 
-# The two feature configurations whose test sets differ. `--all-features` builds every target,
-# examples included; `tests/checksum_feature_off.rs` only runs with the checksum feature off. A
-# step that fails here fails the image.
-RUN cargo test --locked --all-features --all-targets --no-run \
+# The two feature configurations whose test sets differ. `--features libzstd` is the default set
+# with the zstd encoder, every feature, and builds every target, examples included, compiling
+# the bundled libzstd from C; `tests/checksum_feature_off.rs` only runs with the checksum feature
+# off. A step that fails here fails the image.
+RUN cargo test --locked --features libzstd --all-targets --no-run \
     && cargo test --locked --no-default-features --features read,write,fits,xisf --no-run
 
 # The fuzz targets, with AddressSanitizer. A nightly that cannot build them must not fail the
@@ -38,8 +39,8 @@ RUN cargo +nightly fuzz build || echo "WARNING: the fuzz targets did not build"
 
 # Run both configurations so the build log shows the image works, without letting a failure
 # abort it.
-RUN (timeout 1200 cargo test --locked --all-features \
-        || echo "WARNING: cargo test --all-features reported failures") \
+RUN (timeout 1200 cargo test --locked --features libzstd \
+        || echo "WARNING: cargo test --features libzstd reported failures") \
     && (timeout 1200 cargo test --locked --no-default-features --features read,write,fits,xisf \
         || echo "WARNING: cargo test --features read,write,fits,xisf reported failures")
 

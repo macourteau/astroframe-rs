@@ -18,10 +18,29 @@ cargo-fuzz = true
 # libfuzzer-sys's own re-export. No target names the crate or derives the trait, so it is not
 # a direct dependency here.
 libfuzzer-sys = "0.4"
+# The independent XML parser `tests/common/xml.rs` grades a written XISF header with, the same
+# crate and version the library's dev-dependencies name.
+roxmltree = "0.21"
 
+# Both directions: the write targets read what they write. The default feature set besides, and
+# never `libzstd`, so no C enters the fuzz build.
 [dependencies.astroframe]
 path = ".."
-features = ["fits", "xisf", "checksum"]
+default-features = false
+features = ["read", "write", "fits", "xisf", "checksum"]
+
+# The files under `tests/common/` the write oracles include by path are gated on the library's
+# feature names. These forward them, so each gate reads the build the fuzz crate links.
+[features]
+default = ["read", "write", "fits", "xisf", "checksum"]
+read = ["astroframe/read"]
+write = ["astroframe/write"]
+fits = ["astroframe/fits"]
+xisf = ["astroframe/xisf"]
+checksum = ["astroframe/checksum"]
+# Off by default, because it compiles C; declared so that `input.rs`, which the replay also
+# compiles under the main crate's `libzstd`, asks the same question in both crates.
+libzstd = ["astroframe/libzstd"]
 
 [profile.release]
 debug = 1
@@ -71,6 +90,55 @@ bench = false
 [[bin]]
 name = "xisf_property_blocks"
 path = "fuzz_targets/xisf_property_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "copy_lenient"
+path = "fuzz_targets/copy_lenient.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transcode"
+path = "fuzz_targets/transcode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_structured"
+path = "fuzz_targets/write_structured.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_fits_cards"
+path = "fuzz_targets/write_fits_cards.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_xisf_text"
+path = "fuzz_targets/write_xisf_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_xisf_block"
+path = "fuzz_targets/write_xisf_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_lenient"
+path = "fuzz_targets/write_lenient.rs"
 test = false
 doc = false
 bench = false

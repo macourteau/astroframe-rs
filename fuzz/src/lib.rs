@@ -9,64 +9,38 @@
 //! It lives **here, in the fuzz crate, not in the library**, so the library's
 //! `#![forbid(unsafe_code)]` is unaffected.
 
+pub mod carried;
+pub mod copy_lenient;
+pub mod input;
+pub mod write;
+
+pub use input::{
+    ALLOC_MULTIPLE, WRITE_MULTIPLE, accumulate_implied, bound, limits, options,
+    property_blocks_bound,
+};
+
+pub mod common;
+
+/// The counter as the shared oracle files reach it, under the names `tests/common/alloc.rs`
+/// gives them in the replay lane.
+pub mod alloc {
+    use std::sync::atomic::Ordering;
+
+    /// Zero the running total.
+    pub fn reset() {
+        super::ALLOCATED.store(0, Ordering::Relaxed);
+    }
+
+    /// Bytes allocated since [`reset`].
+    pub fn total() -> usize {
+        super::ALLOCATED.load(Ordering::Relaxed)
+    }
+}
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use astroframe::{DecodeOptions, EqualLengthSubblocks, Limits, Reader, Source};
-
-/// Where the general allocation bound comes from.
-///
-/// On a seekable source the geometry-versus-length check already bounds an uncompressed image
-/// by the bytes the input contains, so the widest legitimate expansion left on every target
-/// but `decode_alloc` is a `UInt8` frame normalized to `f32` — exactly 4×, with the native
-/// samples beneath it bounded by the input length. **Eight is that figure with one doubling
-/// of slack.** The general bound carries no room for decompression or for a large image
-/// because the target that needs that room, `decode_alloc`, carries its own geometry-implied
-/// term instead.
-///
-/// One interaction follows from the derivation and is stated so it is not met as a surprise:
-/// the 4× ceiling rests on the input length bounding the stored image, which a **compressed**
-/// block breaks, its decompressed size being bounded by the caps rather than by the input.
-/// Where that bites, the knob is the [`limits`] this crate passes — **not** this number.
-///
-/// # Changing it is not tuning, and the conditions run one way only
-///
-/// - **A failure at the current value is presumed to be a bug in the allocation, not a bad
-///   bound.** "The current value", not a figure: a stale number here would misdescribe the
-///   bound in force, which is the one spelling a record like this cannot afford. That presumption is most of what the number is for. A failing run is evidence about the code
-///   until someone shows otherwise, and the burden of showing otherwise sits with whoever
-///   wants the bound raised.
-/// - **Raising it requires naming the buffer that allocated and showing why that allocation
-///   is legitimate.** A general argument — that the bound seemed too tight, that some
-///   headroom is prudent, that the failure looked unrelated — is not a justification. Name
-///   the buffer, or the bound stands.
-/// - **The justification is recorded in the design document**, beside the paragraph that
-///   fixes this number. Not in a commit message, where the next person to reach for it will
-///   not find it, and where a sequence of raises leaves no single place that shows it was a
-///   sequence.
-///
-/// The hazard is not one wrong number. It is a bound that ratchets loose one
-/// individually-reasonable step at a time — each raise justified on its own, none of them
-/// looking like the moment the oracle stopped asserting anything, and the requirement to
-/// justify being exactly what makes every step feel principled.
-///
-/// **The bound is 32, not the 8 a pixel-path derivation gives.** Eight
-/// is derived from the pixel path alone — a `UInt8` frame normalized to `f32` is exactly 4×,
-/// doubled for slack — and header parsing was never in it. A DOM's cost is per *element*, not
-/// per byte: `<Reference ref="k"/>` is twenty source bytes and about five hundred allocated
-/// once a node, its attribute list, the metadata it materializes and the amortized growth of
-/// the vectors holding them are counted. That is ~25× on header-dense input, structurally,
-/// with nothing left to remove. Thirty-two is that figure with slack.
-///
-/// The three conditions above are met rather than waived. The presumption that a failure is a
-/// bug in the allocation was honoured first and at length: interning the XML strings into one
-/// arena, packing a keyword's three texts into one allocation, not building occurrences past
-/// `Images per source`, sharing a keyword reached through many references, and sharing root
-/// `Metadata` rather than cloning it per image together took the worst shape from 2.08 GB to
-/// 24 MB. The buffers are named in § Fuzzing. And the raise still catches every defect this
-/// crate has actually had: those shapes ran at 2080×, 262× and 127× input length, all of them
-/// an order of magnitude above the new bound.
-pub const ALLOC_MULTIPLE: usize = 32;
+use astroframe::{Reader, Source};
 
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
@@ -127,90 +101,6 @@ impl AllocationRun {
     }
 }
 
-/// The `Limits` every target constructs its `Reader` with — **far tighter than the shipped
-/// defaults**.
-///
-/// Small limits are what a fuzz target should use whatever the oracle asserts: many fast
-/// iterations exploring parser state space find more than a few large ones exercising
-/// allocation volume, and large-geometry behaviour belongs to the caps tests and the local
-/// corpus rather than to the fuzzer. Without them a twenty-byte input declaring 2²⁸ samples
-/// allocates a gigabyte and *passes*, which libFuzzer's default RSS limit and any realistic
-/// corpus throughput make unworkable.
-///
-/// This is § The caps being tightened by its first caller rather than a fuzz-only constant:
-/// the fuzz crate passes a `Limits` like anyone else and the shipped defaults are unchanged.
-///
-/// **Of the geometry caps, only these two move.** The pair is one number in two units — 2¹⁸ samples at `f32` is
-/// exactly 2²⁰ bytes — so neither trips before the other on normalized output. The other
-/// fuzz-reachable buffers follow the same geometry rather than needing their own tightening:
-/// at 2¹⁸ samples the whole-image scratch is at most 2 MiB for the widest sample type and the
-/// stored block at most 4 MiB, that cap being the geometry-implied size × 2. Both sit under
-/// the header-cap term on their own.
-///
-/// **The zstd window is the one buffer that does not follow the geometry**, so it moves too.
-/// Its size is declared by the frame header, and at the shipped 8 MiB it equals the bound's
-/// whole header-cap term: a 798-byte input whose second subblock's frame declared exactly that
-/// window had it reserved outright when the reused decoder was reset, and everything else on
-/// top pushed the run over the bound. 2²⁰ is the decoded-output cap again —
-/// no window the fuzz reader could legitimately need is larger than the output it may produce.
-///
-/// **The two property-block caps move for the reason the geometry caps do**, and by the same
-/// cut: 2¹⁸ bytes for one block is the geometry pair's 2¹⁸ samples, and the total is two such
-/// blocks. `xisf_property_blocks` is allowed three times the total on top of the general bound
-/// ([`property_blocks_bound`]), so at the shipped 256 MiB its allowance would be 768 MiB and
-/// assert nothing. At 2¹⁹ the term is 1.5 MiB, small beside the 8 MiB header-cap term. Neither
-/// cap governs a pixel buffer, so no other target's bound moves with them.
-pub fn limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.total_samples = 1 << 18;
-    limits.decoded_output_bytes = 1 << 20;
-    limits.zstd_window_bytes = 1 << 20;
-    limits.property_block_bytes = 1 << 18;
-    limits.property_blocks_total_bytes = 1 << 19;
-    limits
-}
-
-/// The `DecodeOptions` every target constructs its `Reader` with: [`limits`], and the reading
-/// of an XISF subblock whose two lengths are equal, chosen by the input.
-///
-/// `EqualLengthSubblocks::TryDecompress` is a second path through every subblock walk — the
-/// attempt, the fallback, a framed block held a subblock at a time — so a fuzzer held to the
-/// default never reaches it. The **low bit of the input's last byte** picks it, rather than a
-/// byte taken off the front, so every seed keeps its meaning: the front of an input is the
-/// format signature the corpus was built to start from, and a mutation of the last byte is a
-/// single bit flip away from the other reading.
-pub fn options(input: &[u8]) -> DecodeOptions {
-    let reading = match input.last() {
-        Some(byte) if byte & 1 == 1 => EqualLengthSubblocks::TryDecompress,
-        _ => EqualLengthSubblocks::Uncompressed,
-    };
-    DecodeOptions::from(limits()).with_equal_length_subblocks(reading)
-}
-
-/// The general allocation bound: `ALLOC_MULTIPLE × input_length + header_cap`.
-///
-/// The header-cap term is there because a twenty-byte input may legitimately declare a header
-/// the reader grows toward.
-pub fn bound(input_len: usize) -> usize {
-    ALLOC_MULTIPLE
-        .saturating_mul(input_len)
-        .saturating_add(limits().xml_header_bytes as usize)
-}
-
-/// `xisf_property_blocks`'s bound: the general [`bound`] plus three times the
-/// `property_blocks_total_bytes` cap in force.
-///
-/// Three times the total is what one reader's lifetime of fetches may allocate: a fetch holds
-/// at most three buffers (stored, decompressed, unshuffled), each no larger than the charge it
-/// was admitted under, and the charges of every admitted fetch sum to at most the total. The
-/// header walk is the general bound's, unchanged. The bound is **per reader**: the target
-/// measures its seekable walk and its forward-only walk separately, each parsing the header
-/// once, as every other target's one walk does.
-pub fn property_blocks_bound(input_len: usize) -> usize {
-    let total = usize::try_from(limits().property_blocks_total_bytes).unwrap_or(usize::MAX);
-    bound(input_len).saturating_add(total.saturating_mul(3))
-}
-
 /// Fetch every block-valued property each image's header reports, in document order.
 ///
 /// Every `Block` value is fetched, a description reached through several `<Reference>`
@@ -228,45 +118,6 @@ pub fn fetch_every_block<S: Source>(reader: &mut Reader<S>) {
             }
         }
     }
-}
-
-/// Fold one image occurrence's declared geometry onto `decode_alloc`'s geometry-implied term.
-///
-/// The design document's words for the term are **"the geometry-implied size"** "on top of"
-/// the general [`bound`], and it is **per occurrence**: `read_image()` allocates its own
-/// destination on every call, sized from the validated geometry before the decode can find
-/// anything wrong with the block, so each occurrence it is called on is one destination the
-/// caller asked for. `<Reference>` makes an occurrence cost twenty bytes of input, which is
-/// why the term cannot be one ceiling over the whole run: 255 references to one compressed
-/// image returned 255 legitimate 1 MiB images, and 24 to an image whose read is refused
-/// allocated 24 destinations — each far over a 16 MiB sum that the input's length was
-/// supposed to have paid for.
-///
-/// Each occurrence is capped by the decoded-output cap the fuzz [`limits`] set, because that
-/// cap is what refuses a destination larger than it before the allocation. The sum therefore
-/// ends at `Images per source` such destinations, which is what an input of that many
-/// occurrences may legitimately ask `read_image()` for.
-///
-/// `width`, `height` and `channels` are declared, attacker-controlled `u32`s, so the sample
-/// count is computed in `u64` with `saturating_mul` rather than `*`. Three `u32`s reach 2^96
-/// and `u64` holds 2^64, so `*` panics under the debug assertions `cargo-fuzz` builds with —
-/// an oracle that aborts on a hostile input reports a crash the library did not have.
-/// `Geometry::total_samples` saturates for the same reason and one more: on the library side
-/// a wrap would also walk the declaration through the total-samples cap. This oracle once
-/// cited that function as already safe, when it was the code that made it safe.
-pub fn accumulate_implied(
-    total: usize,
-    width: u32,
-    height: u32,
-    channels: u32,
-    sample_bytes: u32,
-) -> usize {
-    let samples = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(u64::from(channels));
-    let geometry_bytes = samples.saturating_mul(u64::from(sample_bytes.max(4)));
-    let occurrence = geometry_bytes.min(limits().decoded_output_bytes);
-    total.saturating_add(usize::try_from(occurrence).unwrap_or(usize::MAX))
 }
 
 /// Assert the oracle for a run that has finished.
@@ -302,6 +153,22 @@ pub fn walk_headers(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use astroframe::Limits;
+
+    /// A seed's leading zeros are exactly what the option draw takes, so the document after
+    /// them is read from its first byte, for either target.
+    #[test]
+    fn default_options_take_their_stated_bytes() {
+        let mut seed = vec![0u8; input::DEFAULT_OPTIONS];
+        seed.push(0xAB);
+        for format in [astroframe::Format::Fits, astroframe::Format::Xisf] {
+            let mut cursor = input::Input::new(&seed);
+            let options = input::write_options(&mut cursor, format, input::Draw::Anything);
+            assert_eq!(cursor.byte(), 0xAB, "{format:?}");
+            assert_eq!(options.conformance, astroframe::Conformance::Strict);
+            assert_eq!(options.compression, None);
+        }
+    }
 
     /// The general bound carries no property-block term: `xisf_header` and the `decode_*`
     /// targets keep the bound they had before `xisf_property_blocks` existed.

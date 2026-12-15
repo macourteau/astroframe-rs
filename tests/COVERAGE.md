@@ -1,10 +1,14 @@
 # Invariant coverage map
 
 Required by § Invariants of
-[the design document](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-08-18-astroframe-library.md).
+[the design document](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-08-18-astroframe-library.md)
+for the reader, I1 to I5, and by § Acceptance Criteria → Invariants of
+[the write design](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-12-12-astroframe-write.md)
+for the writer, W1 to W5. The write invariants are lettered W so they never collide with the
+reader's.
 
-Most acceptance criteria check that a particular behaviour is right. These five are different:
-they are properties the design promises to hold **everywhere**, so a single counter-example
+Most acceptance criteria check that a particular behaviour is right. These ten are different:
+they are properties the designs promise to hold **everywhere**, so a single counter-example
 anywhere in the crate falsifies them. Criteria not listed here are ordinary behavioural checks
 and are not owned by an invariant.
 
@@ -84,7 +88,7 @@ bound* and its *Fuzzing* too.
 | *Adversarial suite* | `adversarial::compressed_usize_disagrees_with_geometry`, `adversarial::uncompressed_block_size_mismatch`, `adversarial::sample_block_byte_cap_exceeded` — the cases where a declared size is used as a cross-check instead of an allocation size — and the rest of the suite |
 | *Every cap has a test that trips it* | `fits_caps::*`, `xml_guards::the_stored_block_cap_trips_on_a_sequential_source`, `xml_guards::the_subblock_count_cap_trips`, `xml_guards::the_zstd_declared_window_cap_trips`, `xml_guards::a_declared_header_length_above_the_cap_is_rejected_before_the_read` |
 | *A decompression bomb is refused without materializing* | `bombs::a_decompression_bomb_is_refused_without_materializing` (zlib, LZ4 and the zstd declared window, with the allocation asserted) |
-| *Fuzzing* | `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound` — both seed sources, the synthetic ones and the committed corpus and crash artifacts, the `xisf_property_blocks` lane (`property_blocks_lane`) among the lanes it replays them through — and the seven `fuzz/fuzz_targets/*` under `cargo fuzz`; the oracles' arithmetic and the fuzz caps in `fuzz/src/lib.rs`'s unit tests (`cargo test --manifest-path fuzz/Cargo.toml --lib`) |
+| *Fuzzing* | `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound` — both seed sources, the synthetic ones and the committed corpus and crash artifacts, the `xisf_property_blocks` lane (`property_blocks_lane`) among the lanes it replays them through — and the fourteen `fuzz/fuzz_targets/*` under `cargo fuzz`: the reader's `decode_any`, `decode_alloc`, `decode_sequential`, `fits_header`, `xisf_block`, `xisf_header` and `xisf_property_blocks`, and the writer's `transcode`, `write_structured`, `write_fits_cards`, `write_xisf_text`, `write_xisf_block`, `write_lenient` and `copy_lenient`, whose oracles (`fuzz/src/write.rs`, `fuzz/src/copy_lenient.rs`) the replay runs through `write_lane` on their seeds and corpora, a directory named for no target failing it; `fuzz_option_draws::the_option_draws_reach_every_setting` for the draws they share, which reach every `WriteOptions` setting and built-in converter; the oracles' arithmetic, the fuzz caps and the input decoder in `fuzz/src/lib.rs`'s unit tests (`cargo test --manifest-path fuzz/Cargo.toml --lib`) |
 | *Every fetch error has its class, in the stated order* | for blocks held in the header: `property_block_fetch::every_fetch_error_has_its_class` (one fixture per cell, in each held form), `property_block_fetch::text_that_is_not_its_encoding_is_malformed`, `property_block_fetch::adjacent_validation_steps_fail_with_the_earlier_steps_class`, `property_block_fetch::the_stored_form_is_judged_compression_then_subblocks_then_checksum`, `property_block_fetch::encoded_text_over_the_cap_is_graded_in_both_encodings`, `property_block_fetch::a_description_is_good_for_its_own_reader_only`, `property_block_fetch::checksums_gate_the_bytes`, and without the `checksum` feature `checksum_feature_off::an_over_cap_checksummed_property_block_is_unsupported`; for attached blocks, the cells only an attachment reaches: `property_block_attachments::an_attachment_inside_the_header_region_is_malformed`, `property_block_attachments::an_attachment_past_the_end_of_the_source_is_malformed` (a known source length, and the source ending inside the block), `property_block_attachments::the_forward_only_rule` (behind a sequential cursor), `property_block_attachments::reaching_an_attachment_past_the_skipped_block_cap_is_limit_exceeded`, `property_block_attachments::a_failing_source_is_io`, the pairs `property_block_attachments::adjacent_validation_steps_fail_with_the_earlier_steps_class` (3-4, 4-5, 5-6, 6-7) and `property_block_attachments::the_file_decides_every_step_before_the_source`, and the checksum cells in the attachment form in `property_block_fetch::checksums_gate_the_bytes` |
 | *Both caps trip, in both directions* | `property_block_fetch::the_per_block_cap_trips_in_both_directions`, `property_block_fetch::the_image_caps_do_not_govern_a_property_block`, `property_block_fetch::the_total_trips_across_repeated_fetches_of_one_block`, `property_block_fetch::the_total_trips_across_fetches_through_references`, `property_block_fetch::the_total_counts_a_fetch_that_failed_after_admission`, `property_block_fetch::a_fetch_refused_before_admission_charges_nothing`, and the allocation half, `property_block_alloc::a_property_block_fetch_allocates_what_limits_states` through its shapes `a_refused_fetch_allocates_no_block_buffer`, `an_uncompressed_fetch_allocates_one_buffer`, `a_shuffled_fetch_allocates_at_most_three_buffers_and_keeps_none` and `an_attached_fetch_allocates_its_stored_buffer_or_nothing`; for attached blocks, `property_block_attachments::a_refusal_by_the_source_charges_nothing` |
 | *Header-only decode reads no property block* | `property_blocks::header_only_decode_reads_no_property_block` (a read-recording source, sequential and seekable, over a unit carrying an attached, an inline and an embedded property block), `property_blocks::a_prefix_cut_off_before_its_property_blocks_reports_a_complete_header`, and the fetch of an attached block from that prefix, `property_block_attachments::an_attached_block_of_a_unit_truncated_after_its_header_is_malformed` |
@@ -127,6 +131,123 @@ hung on an 80-byte file, and
 `adversarial::zlib_stream_ending_before_the_geometry_implied_size` reaches it in microseconds.
 A hang is reachable by a test exactly when some loop can fail to make progress — which is a
 property to assert about the loop, not a hazard to characterize as untestable.
+
+## W1 — The writer converts no sample unless a converter is attached
+
+> With none, every sample reaches the file as the bits supplied, in the target's byte order, or
+> through the Table 11 flip and nothing else. With one, the file holds what its function
+> returned for each sample.
+
+Enforced **structurally** as well as by test: the flip is the writer's one sample mapping, fused
+with the byte-order pass in `src/write/samples.rs`, and `src/write/sample_convert.rs` is the one
+write file that names `Normalizer`; the `greps` CI lane fails on any other.
+
+| Criterion | Tests |
+| --- | --- |
+| *Exhaustive 16-bit round trip* | `write_roundtrip_memory::fits::exhaustive_16_bit_round_trip`, `write_roundtrip_memory::xisf::exhaustive_16_bit_round_trip` |
+| *The Table 11 flip is asserted on the emitted bytes* | `fits_write_decisions::bytes::the_table_11_flip_is_on_the_emitted_bytes`, `fits_write_decisions::bytes::every_format_is_stored_big_endian_as_supplied` |
+| *Same-format round trip is bit-identical for every sample type* | `write_roundtrip_memory::fits::same_format_round_trip_is_bit_identical_for_every_sample_type`, `write_roundtrip_memory::xisf::same_format_round_trip_is_bit_identical_for_every_sample_type`, `write_roundtrip_memory::fits::unsigned_samples_reread_under_their_table_11_pair`, `write_roundtrip_memory::xisf::signed_samples_under_their_table_11_pair_reread_unsigned` |
+| *Cross-format round trip returns the same samples, and two crossings return the same bits* | `cross_format::u8_and_the_floats_cross_bit_for_bit`, `cross_format::a_table_11_image_crosses_each_way_as_its_counterpart`, `cross_format::two_crossings_return_the_starting_type_and_bits` |
+| *Every stored form decodes to the input* | `write_matrix::fits::*` and `write_matrix::xisf::*`: every unit of the sets of the write design's § Options → The test matrix, reread and compared with its input (6,480 core units, 9,072 under `libzstd`) |
+| *Normalized output is the reader's normalization* | `write_conversion_reread::normalized_output_is_the_readers_normalization` |
+| *Physical values are exact where the table says so, and defined elsewhere* | `write_conversion_reread::physical_values_are_exact_at_8_and_16_bits`, `write_conversion_reread::physical_values_at_32_and_64_bits_and_in_the_floats`, `write_conversion_reread::xisf::physical_values_normalize_as_the_source_does` |
+| *One file names the normalizer* | the `normalizer_files` check of the `greps` job in `.github/workflows/ci.yml` |
+
+Supporting: `write_conversion::nothing_is_applied_to_a_conversions_output`,
+`write_conversion::an_image_every_converter_leaves_alone_is_written_as_supplied`,
+`write_conversion::an_unsigned_result_is_stored_under_its_table_11_pair`.
+
+## W2 — Supply does not change bytes
+
+> Whole-image and incremental supply, in either feed order, with or without a conversion or an
+> observer, produce the same file.
+
+Enforced **structurally**: whole and incremental supply are one pipeline, differing only in
+where stored-order bytes come from, so no second encoder or placement path exists to disagree.
+
+| Criterion | Tests |
+| --- | --- |
+| *Supply does not change bytes* | `writer::supply_does_not_change_bytes`, `writer::supply_in_the_readers_fits_chunks_does_not_change_bytes`, `writer::supply_in_the_readers_row_interleaved_chunks_does_not_change_bytes`, `write_matrix::xisf::the_xisf_sinks_and_supplies`, and the `write_structured` fuzz target's oracle, replayed by `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound` |
+| *A conversion does not depend on how samples arrive* | `write_conversion::a_conversion_does_not_depend_on_how_samples_arrive`, `write_conversion_reread::a_conversion_does_not_depend_on_the_readers_fits_chunks`, `write_conversion_reread::a_conversion_does_not_depend_on_the_readers_row_interleaved_chunks` |
+| *An observer is shown every sample once per tap and changes nothing* | `write_conversion::an_observer_is_shown_every_sample_once_per_tap_and_changes_nothing`, `write_conversion::an_observer_attached_late_is_shown_the_rest`, `write_conversion_reread::the_observers_taps_are_the_supplied_and_the_reread_samples` |
+
+## W3 — Nothing is lost silently
+
+> Every item supplied is written as stated, written in a form a finding names, or not written
+> with a finding. An item left out because the output states the same fact elsewhere still has
+> its finding, a `Note`.
+
+| Criterion | Tests |
+| --- | --- |
+| *No silent loss* | `query_and_write::no_silent_loss_for_a_fits_target`, `query_and_write::no_silent_loss_for_an_xisf_target`, `query_and_write::a_negative_zero_bzero_is_never_silently_dropped`, and `query_and_write::the_comparison_rules::*`, which grade the comparator `tests/common/roundtrip.rs` holds |
+| The Complete and Truthful rows of *The query and the write agree* | `common::agree::assert_query_and_write_agree` on every unit of `write_matrix`, `query_and_write`, `cross_format` and `write_departures`, and on the generated cases of `write_validation::rows::the_query_and_the_write_agree_over_generated_cases` |
+| *Metadata crosses verbatim where the target holds it* | `fits_copy::a_fits_copy_crosses_everything_but_the_owned_keywords`, `cross_format::an_xisf_copy_crosses_everything_a_header_reports`, `cross_format::keyword_tuples_cross_both_copies_and_both_double_crossings`, `cross_format::xisf_to_fits_carries_samples_and_keywords_and_reports_the_rest`, `fits_write_decisions::reread::keywords_reread_as_the_same_tuples` |
+| *Block values follow the table* | `write_matrix::xisf::property_blocks::block_values_follow_the_table`, `write_matrix::xisf::property_blocks::the_inline_threshold_set` |
+| *A same-format copy drops nothing but the listed exceptions* | `fits_copy::a_lenient_fits_copy_of_every_moved_rule_drops_nothing`, the `copy_lenient` fuzz target's oracle (`fuzz/src/copy_lenient.rs`), replayed by `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound`, and on real frames `corpus::write::every_frame_copies_as_its_plan_says` (`#[ignore]`d, corpus tier) |
+
+## W4 — The query is the write, under both conformance values
+
+> The plan a caller inspected is the plan that runs: its verdict is the outcome, its predicates
+> are the report's, and its findings are the report.
+
+Enforced **structurally**: a `Writer` can only be built from a plan, and only `plan` reads
+`conformance`. The tests exist because a later change can bypass a structure.
+
+| Criterion | Tests |
+| --- | --- |
+| *The query and the write agree* | `common::agree::assert_query_and_write_agree` (all four rows) over the units W3 names, `write_validation::rows::every_row_a_plan_can_raise_occurs_and_planning_is_pure` (the Pure row: two calls to `plan` give equal results) |
+| *The predicates follow the table* | `write_validation::once_and_derived::the_predicates_follow_the_table`, and the unit test `src/write/plan.rs` holds for criterion 30 |
+| *A refused plan touches nothing* | `writer::a_refused_plan_touches_nothing`, `writer::the_refusal_check_comes_before_the_one_image_check`, `write_validation::xisf_target::step_2b_every_opener_refuses_a_digest_and_the_same_document_writes` |
+| *Findings come in the stated order, all of them, once* | `write_validation::fits_steps::every_step_in_order_on_fits`, `write_validation::xisf_steps::every_step_in_order_on_xisf`, `write_validation::xisf_target::the_findings_come_in_the_order_of_the_steps`, `write_validation::once_and_derived::a_document_scope_fault_is_reported_once`, `write_validation::once_and_derived::an_item_carries_one_finding_per_axis` |
+| *`ReaderLimits` notes are true in both directions* | `write_reader_limits::every_fits_cap_is_true_in_both_directions`, `write_reader_limits::every_xisf_cap_is_true_in_both_directions`, `write_reader_limits::an_excess_a_setting_causes_is_refused_not_noted` |
+| *`Lenient` writes each row and the reader reads it back* | `conformance_write::lenient_writes_each_row_and_the_reader_reads_it_back` |
+| *The setting moves nothing else* | `conformance_write::the_setting_moves_nothing_else`, `write_matrix` criterion 53 on every unit whose `Strict` plan names no conformance finding |
+
+## W5 — Caller input and sink failure error, never abort
+
+> No description, option, converter output, sample call or sink behaviour causes a panic in this
+> crate's code, a hang or a file completed with invented bytes. Attached code is outside the
+> promise, and a panic in it poisons the writer.
+
+| Criterion | Tests |
+| --- | --- |
+| *Writer misuse is an error, not a panic, and the writer survives it* | `write_validation::station_3::*`, one test per step of station 3, and `write_validation::station_3::station_3_reports_the_first_of_two_faults` |
+| *A failing sink is `Io`, at every write site* | `writer::a_failing_sink_is_io_at_every_write_site`, `writer::a_failing_sink_is_io_at_every_write_site_under_fits_checksum`, `writer::a_sink_that_accepts_nothing_is_io`, `writer::a_failed_flush_in_finish_is_io`, and the failing-sink sweeps of `xisf_writer` |
+| *Attached code that panics poisons the writer* | `write_conversion::attached_code_that_panics_poisons_the_writer`, `writer::a_panic_in_a_conversion_poisons_the_writer` |
+| *Allocation from the description is fallible* | `src/write/writer.rs`'s `a_refused_allocation_is_out_of_memory`, `a_plain_buffer_too_large_for_a_vec_is_out_of_memory`, `a_reservation_too_large_to_hold_is_out_of_memory`, `an_embedded_unit_too_large_to_hold_is_out_of_memory` and `a_refused_normal_accumulation_is_out_of_memory`; `write_sizes` on `i686`; `zstd_allocation::zstd_refused_workspace_is_out_of_memory` and `zstd_allocation::a_refused_context_is_io_from_the_opener_with_the_sink_untouched` in the `libzstd` lane |
+| *No caller text changes the structure of the output* | `write_caller_text::fits::no_caller_text_changes_the_structure_of_a_fits_header`, `write_caller_text::xisf::no_caller_text_changes_the_structure_of_an_xisf_header` |
+| *A failed internal check is `Io`, before the bytes it protects* | `src/write/writer.rs`'s `header_reservation_is_io_before_the_seek` (`xisf-header-reservation`), `layout_convergence_is_io_before_the_header` (`xisf-layout-convergence`), `subblock_growth_is_io_before_the_block_is_placed` (`subblock-growth`) and the `position_overflow_*` tests (`position-overflow`); the messages by `the_message_says_nothing_it_must_not` in both of its modules; the `greps` lane's ban on `debug_assert` in the write modules |
+| *A file never causes `InvalidRequest`* | `cross_format::a_file_never_causes_invalid_request`, and the `copy_lenient` and `transcode` fuzz oracles |
+| *Fuzzing* | the seven write-side targets, `fuzz/fuzz_targets/{write_structured,write_fits_cards,write_xisf_text,write_xisf_block,write_lenient,transcode,copy_lenient}.rs`, and their corpora and crash artifacts replayed on stable by `fuzz_replay::every_seed_replays_within_the_fuzz_oracles_bound`. A panic in any of them falsifies W5 and blocks a release |
+
+## The leniency table
+
+The reader relaxes some rules of the two specifications on read, as the library design's
+§ FITS decisions and § XISF decisions record them, and the writer's output must not need any of
+them. Each row names the relaxation and the byte-level assertion that shows the writer's output
+is the strict form. `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid`
+grades every row of the four tables of § Conformance → Rules the setting moves on the written
+bytes, and is cited by the row numbers of those tables, counted from 0 in each table's order.
+
+| Target | The reader relaxes | The writer's output, asserted on bytes |
+| --- | --- | --- |
+| FITS | A byte outside 0x20 to 0x7E in a comment or in commentary is decoded lossily | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (rows 6 and 7 of the first table: the bytes lack the character) and `fits_card_boundaries` (every record of the sweep parses under the Appendix A classifier) |
+| FITS | An orphaned `CONTINUE` is commentary | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (row 10: no `CONTINUE` record is written alone) and `fits_write_decisions::an_orphan_continue_that_would_continue_is_never_written` |
+| FITS | A record named `COMMENT`, `HISTORY` or blank is commentary whatever follows the name | `conformance_write::strict_output_is_what_the_validators_see` (the Appendix A classifier reads each such record as commentary, with no value indicator) |
+| FITS | A reserved keyword of the wrong type, an unquoted value that is not a §4.2 value, a lower-case or `=`-holding name, and a zero-led indexed counter are reported verbatim | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (rows 0, 2, 3, 4 and 5 of the first table: no record of the name is written) |
+| FITS | `BLANK` is lexed and applied to no sample; the table, random-group and tile-compression keywords mean nothing in an image HDU | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (row 1 of the first table) |
+| FITS | A `CONTINUE` chain is folded under any keyword name | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (rows 8 and 9: a string too long for its record is left out, so the chain is written only where §4.2.1.2 allows it) and `fits_card_boundaries::a_continue_piece_and_a_hierarch_string_are_never_padded` |
+| FITS | A `HIERARCH` record is read through the same fold | `fits_card_boundaries::names_in_the_hierarch_form` and `fits_card_boundaries::a_hierarch_string_and_its_record` |
+| FITS | `CHECKSUM` and `DATASUM` are reported and not verified | `fits_checksum::fits_checksums_verify` (an independent checker, sharing nothing with the encoder, verifies the written sums) |
+| XISF | The four reserved preamble bytes are ignored | `conformance_write::baseline::a_monolithic_file` (bytes 12 to 15 are zero) |
+| XISF | `attached:` is accepted beside `attachment:`; a missing XML declaration is tolerated | `conformance_write::baseline::an_attached_pixel_block` and `conformance_write::baseline::a_monolithic_file` (the header begins `<?xml` and every block is `attachment:position:size`) |
+| XISF | The header need not be a well-formed standalone document; unknown elements and attributes are ignored | `write_xml_independent::every_written_header_parses_under_an_independent_xml_parser` (an independent parser accepts the header, and every element it holds is matched against an item of the document) |
+| XISF | `Metadata` may be absent | `conformance_write::baseline::the_metadata_element_with_its_mandatory_properties` |
+| XISF | `colorSpace` absent is `Gray`, and the channel count is never compared with it | `conformance_write::baseline::gray_and_rgb` and `conformance_write::xisf_written::each_refused_attribute_row_refuses_every_opener` (`RGB` on one channel is refused) |
+| XISF | Property identifiers, `FITSKeyword` names and values, `id` and `uuid` are reported verbatim and validated by nothing | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (the rows of the second, third and fourth tables: the header lacks each item, or the plan is refused and no byte is written) and `conformance_write::xisf_target::a_version_1_uuid_is_refused` |
+| XISF | `imageType`, `orientation` and a `Resolution` unit outside their tables are classified into an `Other` variant | `conformance_write::strict_is_the_default_and_writes_nothing_the_rules_forbid` (row 2 of the fourth table: refused) |
+| XISF | §8.3 admits number forms the published schema rejects: `0x`, `0b` and `0o` forms, a sign before a prefix, `-0` for an unsigned type, surrounding blanks, the non-finite floats | `conformance_write::xisf_written::the_named_strict_cases_of_the_scalar_text_table` and `conformance_write::baseline::properties_of_every_scalar_type` (the text is written as the `value`, in the type's own grammar) |
+| XISF | Blanks are stripped from embedded Base64 and Base16 before they decode; an `inline` `Image` is read | `conformance_write::needs_no_relaxation::embedded_data_is_the_alphabet_alone_and_no_image_is_inline` |
 
 ## Where the evidence is weakest
 

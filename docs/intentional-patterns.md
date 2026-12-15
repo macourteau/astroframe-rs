@@ -35,6 +35,14 @@ input it previously decoded is a breaking change. `tests/normalization.rs` fails
 is changed — it asserts the *count* of divergent levels, not merely that the current
 implementation matches itself.
 
+The writer reaches this line through one file. No write module names `Normalizer`, or anything
+of `normalize.rs` beyond `SampleRange`, `Sample` and `Scaling`, except
+`src/write/sample_convert.rs`, whose built-in converters call `Normalizer::normalize` and the
+step 1 function it calls, and a grep in the CI `greps` lane holds that. The conversion loop
+there is element-wise and holds no reduction: one sample in, one sample out, the function
+called once per sample, so no cut of an image into runs changes what is written, and nothing in
+the loop accumulates across samples where a reordering could move a bit.
+
 ### Five smaller things in the same lines, each load-bearing
 
 - **`(hi - lo) as f32` — the cast is not redundant.** Narrowing the width and then taking
@@ -463,6 +471,33 @@ were learnt by the property being wrong first.
   multiplier* — the bytes allocated per extra image are the same whether the thing those images
   share is four kilobytes or four hundred — which is the invariant above stated as a
   measurement. An axis added there names both of its caps.
+
+**The invariant covers the write report.** A description shares the reader's lists, so the
+multiplier a header offers the reader it offers the plan too: 256 images pushed from one source
+share one keyword list, and a rule that cannot write a keyword on that list finds it 256 times.
+A `Finding` holds its item by reference count, the `Keyword` or `Property` itself with its
+`Arc<str>` texts, never a `String` copy of a name, so those 256 findings hold one keyword; the
+`detail` of a rule is a string literal wherever the rule's sentence allows one. A finding about
+the document as a whole (`Subject::Document`, a document-scope list) is raised once, not once
+per image that reaches it: the note for an array-holding primary list `push_header` left out is
+one finding whatever the image count.
+
+## A failed internal check panics in the reader and is `Io` in the writer
+
+Both directions check invariants of their own that no input can break, and they answer a broken
+one differently on purpose. The reader panics on a decoder-internal invariant: a panic there is
+a defect in the crate, the frame is already lost, and the no-panic contract is about malformed
+input, not about the crate's own arithmetic. The writer returns
+`Error::Io(std::io::Error::other(message))` instead, from a check present in a release build and
+never a `debug_assert!`: the writer owns a sink the caller may be filling over hours, a panic
+there would unwind through the caller's code with a half-written file and no account of it, and
+`Io` is the class whose move, abort, is already the right one. The message is fixed text formatted
+from integers and enumerations only, so it carries no keyword, path or converter name
+([the write design](design/2026-12-12-astroframe-write.md), § Errors → A failed internal check).
+
+Neither is a candidate for "consistency". Turning the reader's panics into errors would invent a
+recovery for a state that has none; turning the writer's errors into panics would put an unwind
+where a caller holds a sink. Change neither to match the other.
 
 ## Autovectorization is fine; reductions are not
 

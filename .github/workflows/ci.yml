@@ -35,15 +35,18 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      # The default set, which is every feature but `libzstd`: what a consumer gets, the
+      # pure-Rust graph. `libzstd` compiles C and has a lane of its own below, so no command
+      # here asks for every feature, which would mean "and compile C".
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Documentation
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --no-deps
         env:
           # Enforces `#![warn(missing_docs)]` and catches broken intra-doc links, which are
           # easy to introduce here: rustdoc reads a specification citation like `[23]` as a
           # link.
           RUSTDOCFLAGS: -D warnings
-      - run: cargo test --locked --all-features
+      - run: cargo test --locked
       # The corpus is 84 GB, lives on one machine, and carries observatory coordinates at
       # full precision. No lane may depend on it. The corpus-backed tests are `#[ignore]`d
       # and read this variable, so the guard is that the variable is never set here.
@@ -55,17 +58,21 @@ jobs:
             exit 1
           fi
           echo "ASTROFRAME_CORPUS is unset, as required"
-      # These two are strict subsets of the `cargo test`
-      # above, which already builds and runs both binaries, so they are steps rather than
-      # jobs: a separate job buys a second runner and a second full compile for no coverage.
+      # These are strict subsets of the `cargo test` above, which already builds and runs
+      # their binaries, so they are steps rather than jobs: a separate job buys a second
+      # runner and a second full compile for no coverage.
       # They stay named so a failure still says which criterion broke.
       - name: Criterion — peak decode memory, allocation half
-        run: cargo test --locked --all-features --test peak_memory
+        run: cargo test --locked --test peak_memory
+      - name: Criterion — peak write memory, allocation half
+        run: cargo test --locked --test peak_memory_write --test peak_memory_compress
+      - name: Criterion — every written header parses under an independent XML parser
+        run: cargo test --locked --test write_xml_independent
       - name: Criterion — fuzz corpus replays on stable
-        run: cargo test --locked --all-features --test fuzz_replay
+        run: cargo test --locked --test fuzz_replay
       # Cheap early warning that packaging works at all: it catches an `exclude` that drops
       # a file the build needs, which no ordinary build ever sees.
-      - run: cargo package --locked --all-features
+      - run: cargo package --locked
 
   build:
     name: Feature powerset
@@ -96,12 +103,21 @@ jobs:
       # in `src/lib.rs` grade that, and exist in this configuration alone.
       - name: Tests without the read feature
         run: cargo test --locked --no-default-features --features write,fits,xisf,checksum
-      # Without a format every reader constructor returns `Unsupported`. Run by name: the
+      # Without a format every reader constructor returns `Unsupported`, and every plan is
+      # refused at step 1b, the one build where `Setting("format")` is raised. Run by name: the
       # other test files build fixtures in a format and carry no gate for its absence.
       - name: Tests without a format
         run: |
           cargo test --locked --no-default-features --features read,write \
-            --test build_without_a_format --test shared_types --test normalization
+            --test build_without_a_format --test shared_types --test normalization \
+            --test write_validation
+      # An example built without a format prints the `Cause::Build` finding and goes on, and
+      # `tests/write_examples.rs` runs it only in this set. A full-test lane here is no option:
+      # the fits fixtures of `tests/decode_options.rs` are ungated.
+      - name: An example built without a format
+        run: |
+          cargo build --locked --examples --no-default-features --features read,write,xisf
+          cargo test --locked --no-default-features --features read,write,xisf --test write_examples
       # Two checks no test makes. Documentation on an always-compiled item may link only to
       # always-compiled items, and such a link breaks only with a direction off.
       - name: Documentation with each direction off
@@ -134,7 +150,7 @@ jobs:
       - name: Every declared example builds
         run: |
           set -eu
-          cargo build --locked --all-features --examples
+          cargo build --locked --examples
           names="$(sed -n '/^\[\[example\]\]/,/^$/s/^name *= *"\(.*\)"/\1/p' Cargo.toml)"
           [ -n "$names" ] || { echo "Cargo.toml declares no example" >&2; exit 1; }
           for name in $names; do
@@ -142,6 +158,53 @@ jobs:
               || { echo "example $name is declared and was not built" >&2; exit 1; }
           done
           echo "every declared example was built"
+      # The examples that need no frame, then the converter tool over what they wrote, with no
+      # variable set. The script builds the default feature set itself before it runs anything,
+      # so a binary left over from an earlier checkout is never what gets graded. Frames are
+      # never committed, so the reading examples run only in the corpus sweep.
+      - name: The frameless examples and the synthetic converter chain
+        run: tools/run-examples.sh --synthetic
+
+  # The one feature that compiles C, outside the powerset: it supplies the `Codec::Zstd`
+  # encoder behind an unchanged API, so in the loop it would double the count for one call.
+  # Its round trip decodes libzstd's frames with the `ruzstd` reader under default `Limits`.
+  libzstd:
+    name: libzstd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets --features libzstd -- -D warnings
+      # The whole suite with the feature: the zstd rows of `tests/write_matrix.rs` (9,072 core
+      # units against 6,480 without it), *No zstd frame declares a window above the reader's
+      # cap* in `tests/write_reader_limits.rs`, the `Send + Sync` assertions of
+      # `tests/writer.rs`, the refused-workspace test in `tests/zstd_allocation.rs`, and the
+      # counted context and workspace of `tests/peak_memory_compress.rs`.
+      - run: cargo test --locked --features libzstd
+      # The one exception to the pure-Rust rule cannot grow unseen: the packages under
+      # `zstd`, on every target and with build edges, are exactly these twelve (probed
+      # against `zstd` 0.14.5), and the default graph holds none of the three `zstd` crates.
+      # `libc` and `cfg-if` are in the default graph already, so a difference of the two
+      # graphs would not name them; the subtree does.
+      - name: The libzstd feature adds exactly its graph
+        run: |
+          set -eu
+          want="cc cfg-if find-msvc-tools getrandom jobserver libc pkg-config r-efi shlex zstd zstd-safe zstd-sys"
+          got="$(cargo tree --locked --target all -e normal,build --features libzstd \
+                   --prefix depth --no-dedupe | awk '
+            { d = $0; sub(/[^0-9].*/, "", d); d += 0; line = $0; sub(/^[0-9]+/, "", line)
+              split(line, f, " ") }
+            inside && d <= depth { inside = 0 }
+            f[1] == "zstd" && !inside { inside = 1; depth = d }
+            inside { print f[1] }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+          [ "$got" = "$want" ] || { echo "libzstd's graph is '$got'; expected '$want'" >&2; exit 1; }
+          default="$(cargo tree --locked --target all -e normal,build --prefix none \
+                       | awk '{print $1}' | grep -xE 'zstd|zstd-safe|zstd-sys' || true)"
+          [ -z "$default" ] || { echo "the default graph holds $default" >&2; exit 1; }
+          echo "libzstd adds exactly: $want"
 
   msrv:
     name: MSRV
@@ -168,7 +231,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "false"
-      - run: cargo check --locked --all-features --all-targets
+      # The default set: the `libzstd` call site is a few lines against a crate declaring
+      # 1.64, and is not checked on the floor.
+      - run: cargo check --locked --all-targets
 
   targets:
     name: ${{ matrix.target }}
@@ -176,7 +241,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [i686-unknown-linux-gnu, wasm32-wasip1]
+        target: [i686-unknown-linux-gnu, wasm32-wasip1, wasm32-unknown-unknown]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.98
@@ -190,25 +255,47 @@ jobs:
         if: matrix.target == 'wasm32-wasip1'
         with:
           tool: wasmtime
+      # The default set, as everywhere, compiled for the target. The third target has no
+      # clock and no runner: it is checked and runs nothing. An XISF plan with no stated
+      # `creation_time` is refused there, and the constant that decides it
+      # (`cfg!(all(target_family = "wasm", target_os = "unknown"))`) has to keep compiling on
+      # the one target where it is true. `libzstd` is not offered on `wasm32`, so no
+      # command here asks for it. The third target is checked without `--all-targets`: the library
+      # is what must compile where there is no clock, and nothing there runs a test.
+      - name: Check
+        run: |
+          set -eu
+          if [ "${{ matrix.target }}" = "wasm32-unknown-unknown" ]; then
+            cargo check --locked --target ${{ matrix.target }}
+          else
+            cargo check --locked --all-targets --target ${{ matrix.target }}
+          fi
       # **The exhaustive numeric tests**, not the whole suite. This lane exists to prove the
       # bit-exactness guarantee on architectures CI does not otherwise run: i686 exercises
-      # the checked u64-to-usize narrowing, which is why the caps suite joins it there, and
+      # the checked u64-to-usize narrowing, which is why the caps suite joins it there, with
+      # the plan-cost test at the image size a 32-bit `usize` can describe, the write sizes
+      # (2^30 `Float64` samples are out of memory at the narrowing) and the FITS round
+      # trips of every sample type, which touch no file, and
       # wasm32 exercises the NaN carve-out, WebAssembly leaving a NaN result's payload and
-      # sign bit nondeterministic. The memory criteria are deliberately excluded — they write
-      # a 52 MB fixture and size a 104 MB destination, which says nothing about 32-bit
-      # correctness and much about the runner. A wasmtime guest has no preopened filesystem,
-      # so anything touching a real file cannot run there and would say nothing if it did.
+      # sign bit nondeterministic: `tests/write_roundtrip_memory.rs` runs on both targets
+      # for its float rows, written to and reread from memory. The peak-memory criteria are
+      # deliberately excluded — they write a 52 MB fixture and size a 104 MB destination,
+      # which says nothing about 32-bit correctness and much about the runner. A wasmtime
+      # guest has no preopened filesystem, so anything touching a real file cannot run there
+      # and would say nothing if it did.
       - name: Exhaustive numeric tests
+        if: matrix.target != 'wasm32-unknown-unknown'
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
         run: |
           set -eu
           if [ "${{ matrix.target }}" = "i686-unknown-linux-gnu" ]; then
-            cargo test --locked --all-features --target ${{ matrix.target }} \
-              --test normalization --test fits_caps
+            cargo test --locked --target ${{ matrix.target }} \
+              --test normalization --test fits_caps --test write_sizes \
+              --test write_roundtrip_memory
           else
-            cargo test --locked --all-features --target ${{ matrix.target }} \
-              --test normalization
+            cargo test --locked --target ${{ matrix.target }} \
+              --test normalization --test write_roundtrip_memory
           fi
 
   deny:
@@ -266,7 +353,10 @@ jobs:
           # an expected value with `mul_add` produces a *wrong oracle* and then agrees with
           # itself, so the check that is supposed to catch a fused multiply-add on the decode
           # path passes green while the comparison it rests on has already fused one.
-          hits="$(git ls-files 'src/*.rs' 'tests/*.rs' \
+          #
+          # `examples/` is in scope as well: the write modules are under `src/`, and an example
+          # that rounds a sample by hand is a second arithmetic the guarantee does not cover.
+          hits="$(git ls-files 'src/*.rs' 'tests/*.rs' 'examples/*.rs' \
                   | xargs grep -nE 'mul_add|algebraic_|\bpowi\b|to_degrees|to_radians|fmuladd' \
                   | sed 's|//.*||' \
                   | grep -E 'mul_add|algebraic_|\bpowi\b|to_degrees|to_radians|fmuladd' || true)"
@@ -387,6 +477,170 @@ jobs:
             fail "a converted specification file is committed under reference/: $(echo "$converted" | tr '\n' ' ')"
           fi
 
+          # One file names the normalizer. Under `src/write/` only `sample_convert.rs` may name
+          # `Normalizer`; no other write file, neither `encode` module and not `compress.rs`
+          # names anything of `src/normalize.rs` beyond `SampleRange`, `Sample` and `Scaling`
+          # (the last because `ImageReport::scaling` returns it). A file that does not exist
+          # yet is not listed by `git ls-files`, so it is skipped. Comments are stripped before
+          # the `Normalizer` search for the reason given for the numeric ban above; the import
+          # scan reads whole files, so a rustfmt-wrapped `use` list is one unit.
+          normalizer_files="$(git ls-files 'src/write/*.rs' src/fits/encode.rs src/xisf/encode.rs \
+                              src/xisf/compress.rs | grep -vFx src/write/sample_convert.rs || true)"
+          for f in $normalizer_files; do
+            sed 's|//.*||' "$f" | grep -qw Normalizer && fail "$f names Normalizer"
+            hits="$(sed 's|//.*||' "$f" | perl -0777 -ne '
+                while (/\bnormalize::(\{[^}]*\}|\w+)/g) {
+                  for my $n ($1 =~ /\w+/g) {
+                    print "$n\n" unless $n =~ /^(SampleRange|Sample|Scaling|self)$/;
+                  }
+                }')"
+            [ -z "$hits" ] || fail "$f names $(echo "$hits" | tr '\n' ' ')of normalize beyond SampleRange, Sample and Scaling"
+          done
+
+          # The XISF spellings come from one source. `src/xisf/wire.rs` holds the tables and
+          # constants, and neither the reader's match arms nor the emitter hold a spelling of
+          # their own: a string literal that is exactly a spelling, outside tests and comments,
+          # is a second copy. `codec.rs` is not listed: its two such literals are labels in a
+          # decline reason, not spellings the file matches or writes.
+          spellings='UInt8|UInt16|UInt32|UInt64|Float32|Float64|Complex32|Complex64|Gray|RGB|CIELab|Planar|Normal|little|big|embedded|base64|hex|zlib|lz4|lz4hc|zstd|[+]sh|sha-?1|sha-?256|sha-?512|sha3-256|sha3-512|xisf|Metadata|Image|Reference|FITSKeyword|Property|ColorFilterArray|Resolution|DisplayFunction|Data|ICCProfile|RGBWorkingSpace|Table|Structure|Thumbnail|attachment:|attached:|inline:|url[(]|path[(]'
+          for f in src/xisf/attributes.rs src/xisf/block.rs src/xisf/image.rs src/xisf/xml.rs src/xisf/encode.rs; do
+            hits="$(awk '/^#\[cfg\(test\)\]/ { exit } { print FILENAME ":" FNR ":" $0 }' "$f" \
+                    | sed 's|//.*||' | grep -E "\"($spellings)\"" || true)"
+            [ -z "$hits" ] || { echo "$hits"; fail "$f holds an XISF spelling that src/xisf/wire.rs owns"; }
+          done
+
+          # The quoting routine is the one formatter in a file the reader calls, and it stays
+          # there only because it sits under a `write` gate: the reader neither calls nor
+          # compiles it. It must be defined in `src/keyword_text.rs`, directly under that gate,
+          # and no file that is not a writer may import it.
+          grep -B1 -E '^pub\(crate\) fn escape\b' src/keyword_text.rs \
+            | grep -qFx '#[cfg(feature = "write")]' \
+            || fail "the quoting routine is not 'escape' under #[cfg(feature = \"write\")] in src/keyword_text.rs"
+          stray="$(git ls-files 'src/*.rs' | grep -vFx src/keyword_text.rs \
+                   | xargs grep -nE '^\s*(pub(\([a-z]+\))? )?fn escape\b' || true)"
+          [ -z "$stray" ] || { echo "$stray"; fail "a second quoting routine outside src/keyword_text.rs"; }
+          for f in $(git ls-files 'src/*.rs'); do
+            case "$f" in
+              src/keyword_text.rs|src/spec.rs|src/write/*|src/fits/encode.rs|src/xisf/encode.rs|src/xisf/compress.rs) continue ;;
+            esac
+            sed 's|//.*||' "$f" | perl -0777 -ne 'exit(/keyword_text::(escape\b|\{[^}]*\bescape\b)/ ? 1 : 0)' \
+              || fail "$f, which the reader calls, imports the quoting routine"
+          done
+
+          # The writer holds no second parser of keyword value text: whether a keyword states
+          # a logical goes through the reader's `lex_logical`. A hand comparison of value
+          # text with `"T"` or `"F"` (`==`, `!=`, or a match pattern) is that second parser.
+          # The `"T"` and `"F"` literals the writer builds a card from are not compared and
+          # are not matched; only a literal beside a comparison operator, or in a pattern
+          # arm, fails. Comments are stripped, and the scan reads the whole file so a
+          # rustfmt-wrapped expression is one unit.
+          sed 's|//.*||' src/write/plan.rs | perl -0777 -ne '
+              exit(/(?:[=!]=\s*"[TF]"|"[TF]"\s*[=!]=|"[TF]"\s*(?:\||=>))/ ? 1 : 0)' \
+            || fail "src/write/plan.rs compares value text with a \"T\" or \"F\" literal"
+          sed 's|//.*||' src/write/plan.rs | perl -0777 -ne '
+              exit(/Declared::Logical\s*=>[^,\n]*\blex_logical\(/ ? 0 : 1)' \
+            || fail "the Declared::Logical arm of src/write/plan.rs does not call lex_logical"
+
+          # The Table 11 flip is the sign-bit flip of FITS 4.0 §4.4.2.5, footnote 9: the most
+          # significant bit of each sample inverted, with no add or subtract. Adding 2^(n-1)
+          # gives the same bits mod 2^n, so no written output can tell the two apart and only
+          # the source can: `store` in src/write/samples.rs flips by `^ mask` and holds no
+          # arithmetic on a sample word, neither an operator nor a wrapping, overflowing,
+          # checked or saturating method. The function is read from its signature to the first
+          # closing brace in column 0, comments stripped.
+          store="$(sed 's|//.*||' src/write/samples.rs \
+                   | perl -0777 -ne 'print $1 if /(pub\(super\) fn store\b.*?\n\})/s')"
+          [ -n "$store" ] || fail "src/write/samples.rs has no store function"
+          printf '%s' "$store" | grep -qF 'let word = *sample ^ mask;' \
+            || fail "store in src/write/samples.rs does not flip a sample by XOR"
+          hits="$(printf '%s' "$store" \
+                  | grep -nE '[+]|-[^>]|\b(wrapping|overflowing|checked|saturating)_' || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "store in src/write/samples.rs does arithmetic on a sample"; }
+
+          # The flip is fused with the byte-order conversion in one pass (§ Streaming and
+          # memory): in `store` the XOR and `to_be_bytes` are in one loop body, and no other
+          # write file flips a sample or renders a sample's bytes. A second pass gives the same
+          # bytes, so this too is graded on the source. String literals are stripped with the
+          # comments, since a detail text may write a power as `2^30`.
+          printf '%s' "$store" | perl -0777 -ne '
+              exit(/for \([^)]*\) in [^{]*\{\s*let word = \*sample \^ mask;\s*match order \{[^}]*to_be_bytes/s ? 0 : 1)' \
+            || fail "store in src/write/samples.rs does not flip and order a sample in one loop body"
+          for f in $(git ls-files 'src/write/*.rs' | grep -vFx src/write/samples.rs); do
+            hits="$(sed 's|//.*||' "$f" | perl -0777 -pe 's/"(?:[^"\\]|\\.)*"//gs' \
+                    | grep -nE '\^|\bto_(be|le|ne)_bytes\b' || true)"
+            [ -z "$hits" ] || { echo "$f: $hits"; fail "$f flips a sample or renders sample bytes outside samples::store"; }
+          done
+
+          # Every test that compares written bytes states `creation_time`: the default reads the
+          # clock, so a comparison that passes on a FITS target today is a comparison of two
+          # clock readings the day a time-bearing field joins it. A write test file that
+          # compares a byte buffer names `creation_time`.
+          for f in $(git ls-files 'tests/*.rs' | xargs grep -lF 'WriteOptions'); do
+            grep -qE '\bbytes *[!=]=|[!=]= *\*?(reference|first)\b|assert_eq!\(bytes\[' "$f" || continue
+            grep -qF 'creation_time' "$f" \
+              || fail "$f compares written bytes and states no creation_time"
+          done
+
+          # What grows with arrived bytes is allocated plainly (§ Allocation): the header text
+          # and the buffers of fixed size, the run buffer and the conversion scratch, go
+          # through `plain_buffer` or `Vec::with_capacity` and never through a fallible
+          # reservation, which is kept for the buffers sized from the description before their
+          # samples exist. A line that reserves fallibly (`try_reserve`, or the writer's
+          # `zeroed`, `reserve` or a fallible `allocate`) and names a header, the run buffer or
+          # the scratch fails, except the zero-filled header reservation.
+          hits="$(git ls-files 'src/write/*.rs' | xargs grep -nE \
+                    'try_reserve|(^|[^:_[:alnum:]])(zeroed|reserve|allocate)\(' \
+                  | sed 's|//.*||' \
+                  | grep -iE 'header|run.?buffer|scratch' | grep -viE 'reservation' || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "the header text or a fixed-size buffer is allocated fallibly"; }
+          # The two plain allocators themselves, each read from its signature to the first
+          # closing brace in column 0, comments stripped, reserve nothing fallibly.
+          for fn in plain_buffer conversion_scratch; do
+            body="$(sed 's|//.*||' src/write/writer.rs \
+                    | perl -0777 -ne "print \$1 if /(\nfn $fn\b.*?\n\})/s")"
+            [ -n "$body" ] || fail "src/write/writer.rs has no $fn function"
+            hits="$(printf '%s' "$body" \
+                    | grep -nE 'try_reserve|(^|[^:_[:alnum:]])(zeroed|reserve|allocate)\(' || true)"
+            [ -z "$hits" ] || { echo "$hits"; fail "$fn in src/write/writer.rs allocates fallibly"; }
+          done
+
+          # The writer's code is one code in every configuration, and its checks run in release.
+          # The files are the write modules, the shared description (`src/spec.rs`) and the
+          # two encoders with the compressor.
+          write_files="$(git ls-files 'src/write/*.rs' src/spec.rs src/fits/encode.rs \
+                         src/xisf/encode.rs src/xisf/compress.rs)"
+          [ -n "$write_files" ] || fail "no write file is tracked"
+
+          # No `#[cfg]` sits on a statement or an expression there, because a configuration
+          # that removes a statement is a second function body no other lane reads. A `#[cfg]`
+          # is allowed on an item: the line after it (and after any further attributes) must
+          # open one, or be a `pub` field. Comments are stripped and the scan reads the whole
+          # file, so a rustfmt-wrapped attribute is one unit.
+          for f in $write_files; do
+            hits="$(sed 's|//.*||' "$f" | perl -0777 -ne '
+                while (/#\[cfg\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*([^\n]*)/g) {
+                  my $next = $1;
+                  next if $next =~ /^(?:pub\b|macro_rules!|(?:const|async|unsafe)?\s*(?:fn|impl|trait|extern|struct|enum|union|type|mod|use|static|const)\b)/;
+                  print "$next\n";
+                }')"
+            [ -z "$hits" ] || { echo "$f: $hits"; fail "$f has a #[cfg] on something that is not an item"; }
+          done
+
+          # No `debug_assert` there: a check that exists only in debug builds is not one. The
+          # writer's own invariants are checked in release builds and returned as `Io`.
+          hits="$(for f in $write_files; do sed 's|//.*||' "$f" | grep -nE '\bdebug_assert' | sed "s|^|$f:|"; done || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "a debug_assert in the write code"; }
+
+          # Cargo's every-feature flag is not the spelling of "everything pure Rust": with
+          # `libzstd` in the manifest it means "and compile C". In the workflows, `tools/`,
+          # `.oss-scanner/`, `CLAUDE.md` and `CONTRIBUTING.md` it appears on the `cargo deny`
+          # lines alone, where the licences and advisories must hold for everything a consumer
+          # can switch on. The pattern is split so that this file does not match itself.
+          flag='--all-''features'
+          hits="$(git ls-files .github/workflows tools .oss-scanner CLAUDE.md CONTRIBUTING.md \
+                  | xargs grep -nF -- "$flag" | grep -vE 'cargo deny '"$flag"' check' || true)"
+          [ -z "$hits" ] || { echo "$hits"; fail "$flag outside a cargo deny line"; }
+
           echo "all grep-shaped criteria pass"
 
   deps-greps:
@@ -420,7 +674,7 @@ jobs:
           set -eu
           cargo vendor --locked --versioned-dirs vendor/ >/dev/null
 
-          cargo tree --locked --all-features --edges normal --prefix none --no-dedupe \
+          cargo tree --locked --edges normal --prefix none --no-dedupe \
             | sed 's/ (\*)$//' \
             | awk 'NF>=2 {print $1 "-" substr($2,2)}' \
             | sort -u > normal-graph.txt
@@ -484,7 +738,7 @@ jobs:
   ci-ok:
     name: CI
     runs-on: ubuntu-latest
-    needs: [build-test, build, msrv, targets, deny, greps, deps-greps, tag-matches-manifest]
+    needs: [build-test, build, libzstd, msrv, targets, deny, greps, deps-greps, tag-matches-manifest]
     if: always()
     steps:
       - name: Fail unless every job succeeded or was deliberately skipped

@@ -52,10 +52,16 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
 
+    /// Live and peak book `new_size` while the old block is still live, then release the old
+    /// one: a growing buffer copies what it holds into its new block, and for that moment both
+    /// exist. Whether `System` extends in place is the platform's luck, not a bound the code
+    /// under test may lean on, and booking the new size alone is what let one `Vec` grown to
+    /// hold a block pass for a list of segments. The total still books the growth alone, the
+    /// figure the reader's allocation oracles are stated in.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCATED.fetch_add(new_size.saturating_sub(layout.size()), Ordering::Relaxed);
-        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
         grew(new_size);
+        LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 

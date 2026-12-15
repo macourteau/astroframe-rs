@@ -14,7 +14,10 @@
 //! [`fold_cards`].
 
 use crate::error::{Error, Result};
-use crate::keyword_text::{collapse_whitespace, is_commentary_name};
+use crate::keyword_text::{
+    collapse_whitespace, comment_text, field, is_commentary_name, split_value_comment,
+    trim_end_lossy,
+};
 use crate::metadata::{Keyword, KeywordOrigin, ValueKind};
 
 /// Where a card-level fault was found: the card's ordinal in the header region, counted from
@@ -257,13 +260,6 @@ fn cards(region: &[u8]) -> impl Iterator<Item = &[u8; CARD]> {
     region.as_chunks::<CARD>().0.iter()
 }
 
-/// `bytes[from..to]`, clamped — this module never indexes hostile input.
-fn field(bytes: &[u8], from: usize, to: usize) -> &[u8] {
-    let to = to.min(bytes.len());
-    let from = from.min(to);
-    &bytes[from..to]
-}
-
 /// Whether the keyword a chain points at is still open.
 fn continuable(state: &Chain) -> bool {
     // An un-continued chain has no accumulated value yet; it was opened because the card's own
@@ -396,29 +392,6 @@ fn parse_value(body: &[u8], at: At<'_>) -> Result<(String, Option<String>, Value
     }
 }
 
-/// Split a card body at the comment separator: the first `/` outside a quoted string.
-fn split_value_comment(body: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let mut quoted = false;
-    let mut i = 0;
-    while let Some(&b) = body.get(i) {
-        if quoted {
-            if b == b'\'' {
-                if body.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                quoted = false;
-            }
-        } else if b == b'\'' {
-            quoted = true;
-        } else if b == b'/' {
-            return (field(body, 0, i), Some(field(body, i + 1, body.len())));
-        }
-        i += 1;
-    }
-    (body, None)
-}
-
 /// Unquote a character-string value (§4.2.1). `None` if the text does not open with a
 /// quote or never closes it.
 fn parse_quoted(value_part: &[u8]) -> Option<String> {
@@ -447,16 +420,6 @@ fn parse_quoted(value_part: &[u8]) -> Option<String> {
     }
     // Trailing blanks are not significant; leading blanks are.
     Some(String::from_utf8_lossy(content.trim_ascii_end()).into_owned())
-}
-
-/// The comment a card carries, if it carries one at all.
-fn comment_text(comment_part: Option<&[u8]>) -> Option<String> {
-    comment_part.map(|text| String::from_utf8_lossy(text).trim().to_owned())
-}
-
-/// Decode text that the character-set rule tolerates: lossily, right-trimmed only.
-fn trim_end_lossy(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes.trim_ascii_end()).into_owned()
 }
 
 /// Reject a byte outside the header character set (§4.1) in a field where it cannot be

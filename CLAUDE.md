@@ -35,6 +35,14 @@ So before bumping: if the change can alter a decoded sample for any input that d
 it is a minor bump at `0.x` and a major after `1.0`. The exhaustive tests in
 `tests/normalization.rs` are what tell you.
 
+Written output has the same rule with a different subject. Its contract is what a file decodes
+to and what the plan says, never the bytes: a change to what a reread reports for some document
+and options (a sample bit, a keyword or property tuple, an attribute, a built-in converter's
+output) or to a plan's verdict (what is refused, a finding's `Effect` or `Cause`, a finding
+added or removed, `Note`s included, their order, a refusal's class, a `Subject` name) is
+breaking. A change to the bytes alone, to `Finding::detail` or any text, or to a
+`Residency::bytes` figure is not.
+
 Conventional-commit prefixes (`feat:`, `fix:`, `chore:`, `docs:`) are still house style for
 readability. They carry no release semantics here.
 
@@ -44,7 +52,9 @@ yet reached its removal line. Bumping past that line fails the suite with the it
 failure there is the mechanism working — delete the item, then delete its test.
 
 Every entry in `CHANGELOG.md` states whether decoded output moved and what was compared to
-establish it. A release that cannot answer that question is not ready to be tagged.
+establish it. It also states whether a reread of written output moved and whether a plan's
+verdict moved; `tests/write_matrix.rs` and `tests/write_validation.rs` are what answer those
+two. A release that cannot answer all three questions is not ready to be tagged.
 
 ## Local verification — run this before pushing
 
@@ -52,27 +62,68 @@ Every command below runs locally. None of them should be discovered by a red pip
 confirmation, not discovery.
 
 ```sh
+# The default set is every feature but `libzstd`, the one that compiles C, so these commands
+# name no feature. Turning every feature on would mean "and compile C", and only the
+# `cargo deny` line below does it.
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 
-# `--all-features` never runs the tests whose subject is a configuration it does not build.
+# The default set never runs the tests whose subject is a configuration it does not build.
 # `tests/checksum_feature_off.rs` is one: §7 governs what a decoder does with a block whose
 # checksum it cannot verify, which is only reachable with the feature off.
+# `tests/write_validation.rs` is another: step 2b refuses a digest only with the feature off.
 cargo test --locked --no-default-features --features read,write,fits,xisf
 
 # With `read` off the reading API is not part of the crate, and the doctests on `ReadGate` in
 # `src/lib.rs` grade exactly that. With no format every reader constructor returns
-# `Unsupported`; that one runs by name, because the other test files build fixtures in a
+# `Unsupported`, and every plan is refused at step 1b, the one build that raises
+# `Setting("format")`; that one runs by name, because the other test files build fixtures in a
 # format and carry no gate for its absence.
 cargo test --locked --no-default-features --features write,fits,xisf,checksum
 cargo test --locked --no-default-features --features read,write \
-  --test build_without_a_format --test shared_types --test normalization
+  --test build_without_a_format --test shared_types --test normalization \
+  --test write_validation
+
+# An example built with a format off prints the `Cause::Build` finding and goes on, and
+# `tests/write_examples.rs` runs it only in this set. Build the examples first: the test runs
+# the binaries beside its own. No full-test lane fits here, since `tests/decode_options.rs`
+# has ungated fits fixtures.
+cargo build --locked --examples --no-default-features --features read,write,xisf
+cargo test --locked --no-default-features --features read,write,xisf --test write_examples
+
+# Every declared example builds, then the examples that need no frame and the converter tool
+# over what they wrote, with no corpus variable set. The script builds the default set itself.
+cargo build --locked --examples
+tools/run-examples.sh --synthetic
+
+# The criteria `build-test` runs by name. Each is a subset of `cargo test` above, named so that a
+# failure says which criterion broke: the allocation halves of the two peak-memory criteria,
+# the independent XML parser over every written header, and the fuzz corpus replay.
+cargo test --locked --test peak_memory
+cargo test --locked --test peak_memory_write --test peak_memory_compress
+cargo test --locked --test write_xml_independent
+cargo test --locked --test fuzz_replay
 
 # `missing_docs` and broken intra-doc links are both errors in CI, and neither clippy nor the
 # doctests reach them — only rustdoc does. Specification citations are what break this: a
 # reference written `[23]` reads to rustdoc as a link to an item named `23`.
-RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
+
+# The `libzstd` lane, the only commands that need a C compiler. The packages under `zstd`,
+# every target and build edges included, must be exactly `cc cfg-if find-msvc-tools getrandom
+# jobserver libc pkg-config r-efi shlex zstd zstd-safe zstd-sys`, and the default graph must
+# print nothing for the last command.
+cargo clippy --locked --all-targets --features libzstd -- -D warnings
+cargo test --locked --features libzstd
+cargo tree --locked --target all -e normal,build --features libzstd --prefix depth --no-dedupe \
+  | awk '{ d = $0; sub(/[^0-9].*/, "", d); d += 0; line = $0; sub(/^[0-9]+/, "", line)
+           split(line, f, " ") }
+         inside && d <= depth { inside = 0 }
+         f[1] == "zstd" && !inside { inside = 1; depth = d }
+         inside { print f[1] }' | sort -u | tr '\n' ' '
+cargo tree --locked --target all -e normal,build --prefix none \
+  | awk '{print $1}' | grep -xE 'zstd|zstd-safe|zstd-sys'
 
 # Documentation on an always-compiled item may link only to always-compiled items, and such a
 # link breaks only with a direction off.
@@ -101,7 +152,21 @@ cargo tree --locked -e features,no-dev -i lz4_flex --no-default-features --featu
 # let-chain through a 1.87 check locally and CI caught it instead.
 rustup toolchain install 1.88 --profile minimal
 RT=~/.rustup/toolchains/1.88-$(rustc -vV | sed -n 's/^host: //p')/bin
-RUSTC=$RT/rustc $RT/cargo check --locked --all-features --all-targets
+RUSTC=$RT/rustc $RT/cargo check --locked --all-targets
+
+# The `targets` lane: the exhaustive numeric tests and the in-memory round trips on the
+# architectures nothing else runs. `wasm32-unknown-unknown` has no clock and no runner, so it is
+# checked without `--all-targets` and runs nothing; `wasm32-wasip1` runs under `wasmtime`. The
+# `i686` half needs a 32-bit C runtime (`gcc-multilib`), so it runs on Linux; there the `usize`
+# narrowing is not a no-op.
+rustup target add wasm32-unknown-unknown wasm32-wasip1 i686-unknown-linux-gnu
+cargo check --locked --target wasm32-unknown-unknown
+cargo check --locked --all-targets --target wasm32-wasip1
+CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --locked --target wasm32-wasip1 \
+  --test normalization --test write_roundtrip_memory
+cargo check --locked --all-targets --target i686-unknown-linux-gnu
+cargo test --locked --target i686-unknown-linux-gnu \
+  --test normalization --test fits_caps --test write_sizes --test write_roundtrip_memory
 
 # `cargo fuzz` loses the same fight, and needs nightly for `-Zsanitizer`. Neither
 # `rustup run nightly cargo fuzz` nor `RUSTUP_TOOLCHAIN=nightly cargo fuzz` survives a
@@ -112,7 +177,7 @@ NT=~/.rustup/toolchains/nightly-$(rustc -vV | sed -n 's/^host: //p')/bin
 PATH=$NT:$PATH cargo fuzz run <target>
 
 cargo deny --all-features check licenses
-cargo package --locked --all-features
+cargo package --locked
 
 # The resident-memory half of § Streaming's peak-memory criterion. Maintainer-local rather
 # than per-push: it reads `/proc`, so it is Linux-only, and it measures what the operating
@@ -122,7 +187,12 @@ cargo package --locked --all-features
 # `--nocapture` is load-bearing. Off Linux the test skips and still reports `ok`, so without
 # the printed figures a skip and a measurement are indistinguishable — which is how this half
 # of the criterion went unmeasured while appearing to pass.
-cargo test --release --all-features --test peak_memory_resident -- --ignored --nocapture
+cargo test --release --test peak_memory_resident -- --ignored --nocapture
+
+# The write side's resident-memory form of *Peak write memory meets the stated target*, under
+# the same terms: the 25 MP frame converted as the converter tool converts it, to FITS, to
+# plain XISF and to shuffled zstd XISF. The zstd half needs `libzstd` and says when it skips.
+cargo test --release --features libzstd --test peak_memory_resident_write -- --ignored --nocapture
 ```
 
 Off Linux, run it in a container rather than reading that skip as a pass. `git archive` rather
@@ -132,12 +202,56 @@ than a bind mount, so the tag is what gets measured and no target directory ride
 git archive --format=tar HEAD > /tmp/astroframe-src.tar
 docker run --rm -v /tmp/astroframe-src.tar:/src.tar:ro rust:1 bash -c '
   mkdir -p /work && tar xf /src.tar -C /work && cd /work
-  cargo test --release --locked --all-features \
-    --test peak_memory_resident -- --ignored --nocapture'
+  cargo test --release --locked --features libzstd \
+    --test peak_memory_resident --test peak_memory_resident_write -- --ignored --nocapture'
 ```
 
 The grep-shaped checks in `.github/workflows/ci.yml`'s `greps` job are plain shell — read them
 there and run them directly if you touched fixtures, the normalization module, or `reference/`.
+
+## The maintainer-local validators
+
+Five checks of the write design's § Independent validation cannot be CI criteria. Before a
+release each runs once on `Strict` output, and its date, tool version and result go in that
+design's § Local corpus validation. Every validator is an installed tool run on output as a
+black box: never a dependency of any lane, and its source is never consulted (the licensing
+rule). The units are synthetic, written by the `#[ignore]`d tests of `local_validators` in
+`tests/conformance_write.rs` into the directory `ASTROFRAME_VALIDATION_DIR` names; unset, they
+skip and say so. Nothing they write is committed.
+
+```sh
+# Schema validation. Fetches the published XISF 1.0 schema into the gitignored `reference/`
+# (it is not redistributed), writes the headers of the conformance fixtures to a temporary
+# directory, and runs `xmllint --schema` over each. Exit status 1 on any failure.
+tools/validate-xisf-schema.sh
+
+d=$(mktemp -d)
+ASTROFRAME_VALIDATION_DIR=$d cargo test --locked --test conformance_write -- --ignored local_validators
+# fitsverify over written FITS, each unit with `fits_checksum` off and on (`index.txt` says
+# which). Warnings are read, not only errors.
+fitsverify -q "$d"/fitsverify/*.fits
+# The independent LZ4 and zlib decodes: every subblock through Python's `zlib` module (the
+# system's zlib) at levels 1, 6 and 9, or through the installed liblz4 by `ctypes`, then
+# unshuffled and compared with the input. Set LIBLZ4 if `ctypes` does not find the library.
+python3 tools/independent-decode.py "$d"/decoders
+rm -rf "$d"
+```
+
+PixInsight is the fifth. Open the XISF units `12_multi_image` and `13_xisf_codecs` write; build
+the second with `--features libzstd` so that its zstd rows are units and not refusals. The
+stronger form has PixInsight save each image it opened as FITS, and this crate's reader compare
+the FITS with the XISF image, native samples bit for bit (a `UInt16` image comes back as
+`BITPIX = 16` under `BZERO = 32768`, the Table 11 flip). PixInsight runs unattended:
+
+```sh
+/Applications/PixInsight/PixInsight.app/Contents/MacOS/PixInsight \
+  -n --automation-mode --no-startup-scripts -r=SCRIPT.js --force-exit
+```
+
+where `SCRIPT.js` calls `ImageWindow.open` on each unit, records each window's geometry and
+sample type, calls `saveAs` to FITS, and writes its log with `console.beginLog()`/`endLog()` so
+read-side warnings are seen. The script and the comparison program are throwaway, and the
+record names the PixInsight build they ran against.
 
 ## The corpus is never a CI dependency
 

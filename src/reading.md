@@ -1,4 +1,9 @@
-# Three tiers
+# Reading
+
+A [`Reader`] walks the image positions of a FITS file or an XISF unit, reports each header
+before a pixel is read, and decodes the pixels on request, natively or normalized.
+
+## Three tiers
 
 ```no_run
 use astroframe::Reader;
@@ -22,7 +27,7 @@ top of it, which makes "streamed and whole-buffer decode produce bit-identical b
 true by construction rather than by two code paths agreeing — and a tier-3 caller reaches
 the same guarantee by handing [`Reader::normalizer`] to [`Chunk::normalize_into`].
 
-# Streaming is real, and the API says how real before you decode
+## Streaming is real, and the API says how real before you decode
 
 [`Header::granularity`] reports **how much of the input the decoder must hold before it
 can produce any sample** — not how large a chunk you receive, and not where in the
@@ -53,7 +58,7 @@ roughly half of peak. Real integrated masters are uncompressed and unchecksummed
 streams by rows exactly as FITS does. For a compressed single-block frame streaming wins
 nothing, and the API says so before you decode.
 
-# Block-valued properties
+## Block-valued properties
 
 An XISF property can keep its value in a data block rather than as text, and that is where a
 vector, a matrix or PixInsight's astrometric solution lives. The header reports such a value
@@ -91,7 +96,7 @@ unshuffling it declares: no byte is swapped and no number is decoded, so turning
 cursor is [`Error::Unsupported`], as any block behind it is. A block this crate does not read,
 such as one in an external file, is [`PropertyValue::Unavailable`] with the reason.
 
-# Hardening
+## Hardening
 
 Malformed input produces an `Err`, never a panic, a hang, or unbounded allocation. Every
 size the header declares is a cross-check rather than an allocation size, and [`Limits`]

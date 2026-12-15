@@ -12,7 +12,7 @@
 //! asked for. An attachment's is reached at the pixel call, where it was already contained.
 //! Both must decline, and neither may fail `open`.
 //!
-//! This file runs only in the configuration it describes. `cargo test --all-features` skips
+//! This file runs only in the configuration it describes. The default `cargo test` skips
 //! it entirely, which is why the CI lane that builds without the feature also runs the tests.
 
 #![cfg(all(feature = "read", feature = "xisf", not(feature = "checksum")))]

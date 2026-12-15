@@ -21,6 +21,7 @@ use quick_xml::{Reader, XmlVersion};
 
 use crate::error::{Error, Result};
 use crate::limits::Limits;
+use crate::xisf::wire::element;
 
 /// A half-open range of [`Doc::arena`], standing in for an owned `String`.
 ///
@@ -135,7 +136,7 @@ impl Doc {
         // hop can land on one however a file spells its `uid`. The invariant that makes this
         // unreachable lives in another function, and this sits on the resolution path of a
         // parser reading hostile input, so the check stays where the assumption is used.
-        if self.name(target) == "Reference" {
+        if self.name(target) == element::REFERENCE {
             return None;
         }
         Some(target)
@@ -154,12 +155,12 @@ pub(crate) const XISF_NAMESPACE: &str = "http://www.pixinsight.com/xisf";
 /// Elements this crate reports that §11.13 permits at the root, and so the only targets a
 /// root-level `Reference` may resolve to. A `Reference` to anything else is ignored.
 pub(crate) const REFERENCEABLE: [&str; 6] = [
-    "FITSKeyword",
-    "Property",
-    "ColorFilterArray",
-    "Resolution",
-    "DisplayFunction",
-    "Image",
+    element::FITS_KEYWORD,
+    element::PROPERTY,
+    element::COLOR_FILTER_ARRAY,
+    element::RESOLUTION,
+    element::DISPLAY_FUNCTION,
+    element::IMAGE,
 ];
 
 /// Parse an XISF XML header under the caps.
@@ -364,7 +365,7 @@ pub(crate) fn parse(bytes: &[u8], limits: &Limits) -> Result<Doc> {
     }
 
     let root = root.ok_or_else(|| Error::malformed("XISF header carries no root element"))?;
-    if &arena[nodes[root].name.range()] != "xisf" {
+    if &arena[nodes[root].name.range()] != element::ROOT {
         return Err(Error::malformed(format!(
             "XISF header's root element is {:?}, not xisf",
             &arena[nodes[root].name.range()]
