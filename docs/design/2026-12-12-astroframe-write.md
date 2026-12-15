@@ -4364,7 +4364,7 @@ counted.
 | Verdict equals outcome on every frame | The rules meet keyword and property text nobody invented |
 | Same-format and cross-format round trips, with `fitsrs` over written FITS | Identical native bits, identical metadata where the plan says lossless, and the flip on the frames it exists for: `BITPIX = 16` under `BZERO = 32768` |
 | Same-format copy under `Lenient` | The guarantee of § Conformance on real frames: no refused plan, and no loss outside its exceptions table, counted by subject and cause |
-| Every block-valued property copied and reread | *A copied block is lossless* over the corpus's 2,052 blocks, the astrometric solutions of the integrated masters among them |
+| Every block-valued property copied and reread | *A copied block is lossless* over the corpus's 2,052 blocks, the astrometric solutions of the integrated masters among them, except a block holding a property the writer generates, which a copy restates under the generated-properties row and the test counts apart |
 | The outcome counts | How many frames convert losslessly in each direction and what the rest lose, by effect and cause, under each conformance value. Every tile-compressed file fails `push_header` and is counted |
 | The cross-revision digest | *The release states that decoded output did not move*: a digest per decoded position, printed at 0.4.1 and at the release and compared outside the repository |
 
