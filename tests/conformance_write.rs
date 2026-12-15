@@ -2097,6 +2097,429 @@ fn strict_output_is_what_the_validators_see() {
     assert!(checked > 20, "{checked}");
 }
 
+/// The units the maintainer-local checks of § Independent validation run on, all written under
+/// `Strict`. Each test is `#[ignore]`d and writes into a subdirectory of the directory
+/// `ASTROFRAME_VALIDATION_DIR` names, and skips, saying so, when it is unset: the corpus tier's
+/// `cargo test --release -- --ignored` runs every ignored test with the corpus variable alone.
+/// The tools that run the validators make the directory and remove it:
+///
+/// ```text
+/// tools/validate-xisf-schema.sh                          # xmllint and the published schema
+/// ASTROFRAME_VALIDATION_DIR=DIR cargo test --test conformance_write -- --ignored local_validators
+/// fitsverify DIR/fitsverify/*.fits
+/// python3 tools/independent-decode.py DIR/decoders      # the system's zlib and liblz4
+/// ```
+///
+/// Nothing here calls a validator, and nothing written here is committed.
+mod local_validators {
+    use super::*;
+    use std::path::PathBuf;
+
+    const VARIABLE: &str = "ASTROFRAME_VALIDATION_DIR";
+
+    /// The subdirectory `sub` of the directory the variable names, emptied of what an earlier run
+    /// left, or `None` once the skip is said.
+    fn out(sub: &str) -> Option<PathBuf> {
+        let Some(root) = std::env::var_os(VARIABLE).map(PathBuf::from) else {
+            println!("{VARIABLE} is unset: skipped, nothing was written");
+            return None;
+        };
+        let dir = root.join(sub);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("removes the last run's units");
+        }
+        std::fs::create_dir_all(&dir).expect("makes the directory");
+        Some(dir)
+    }
+
+    /// Samples of the format of `spec` that change from one to the next, so that no checksum
+    /// sums zeros and a codec has a pattern to find.
+    fn ramp(spec: &ImageSpec) -> Samples {
+        let n = (spec.width() * spec.height() * spec.channels()) as usize;
+        let at = |i: usize| (i * 37 % 251) as u64 + (i / 64) as u64;
+        match spec.sample_format() {
+            SampleFormat::U8 => Samples::U8((0..n).map(|i| at(i) as u8).collect()),
+            SampleFormat::U16 => Samples::U16((0..n).map(|i| (at(i) * 199) as u16).collect()),
+            SampleFormat::U32 => Samples::U32((0..n).map(|i| (at(i) << 20) as u32).collect()),
+            SampleFormat::U64 => Samples::U64((0..n).map(|i| at(i) << 52).collect()),
+            SampleFormat::I16 => Samples::I16((0..n).map(|i| at(i) as i16 - 128).collect()),
+            SampleFormat::I32 => Samples::I32((0..n).map(|i| (at(i) as i32 - 128) << 16).collect()),
+            SampleFormat::I64 => Samples::I64((0..n).map(|i| (at(i) as i64 - 128) << 40).collect()),
+            SampleFormat::F32 => Samples::F32((0..n).map(|i| at(i) as f32 / 256.0).collect()),
+            SampleFormat::F64 => Samples::F64((0..n).map(|i| at(i) as f64 / 256.0).collect()),
+            other => panic!("no samples for {other:?}"),
+        }
+    }
+
+    /// The unit `document` writes under `options` from ramp samples, or `None` for a refused
+    /// plan. Every unit is `Strict` output (criterion 59), and its report conforms.
+    fn unit(options: &WriteOptions, document: &Document, what: &str) -> Option<Vec<u8>> {
+        assert_eq!(options.conformance, Conformance::Strict, "{what}");
+        let plan = options.plan(document);
+        if plan.is_refused() {
+            return None;
+        }
+        assert!(plan.report().is_conforming(), "{what}: {}", plan.report());
+        let images = plan.document().images().to_vec();
+        let mut writer = plan.sequential(Vec::new()).expect("opens");
+        for spec in &images {
+            writer.write_image(ramp(spec).as_slice()).expect("writes");
+        }
+        Some(writer.finish().expect("finishes").0)
+    }
+
+    /// The documents of the rows of both tables that are for `target`.
+    // Called by the FITS test and by the schema test, which needs `checksum`.
+    #[cfg(any(feature = "fits", feature = "checksum"))]
+    fn row_documents(target: Format) -> Vec<(String, Document)> {
+        let mut documents: Vec<(String, Document)> = rows()
+            .into_iter()
+            .filter(|r| r.table.target() == target)
+            .map(|r| (format!("{:?} {}: {}", r.table, r.row, r.what), r.document))
+            .collect();
+        documents.extend(
+            unmoved_rows()
+                .into_iter()
+                .filter(|r| r.target == target)
+                .map(|r| (format!("unmoved {}: {}", r.row, r.what), r.document)),
+        );
+        documents
+    }
+
+    /// Writes `units` into `dir` as `NNN.ext`, with `index.txt` naming what each is.
+    // Called by the FITS test and by the schema test, which needs `checksum`.
+    #[cfg(any(feature = "fits", feature = "checksum"))]
+    fn save(dir: &std::path::Path, ext: &str, units: &[(String, Vec<u8>)]) {
+        let mut index = String::new();
+        for (n, (what, bytes)) in units.iter().enumerate() {
+            std::fs::write(dir.join(format!("{n:03}.{ext}")), bytes).expect("writes a unit");
+            index.push_str(&format!("{n:03}.{ext} {what}\n"));
+        }
+        std::fs::write(dir.join("index.txt"), index).expect("writes the index");
+        println!("{} units in {}", units.len(), dir.display());
+    }
+
+    /// The headers `tools/validate-xisf-schema.sh` runs `xmllint --schema` over: the XISF units
+    /// of the conformance rows that `Strict` writes, and the forms whose validity the
+    /// specification's prose alone does not settle, each asserted present so that the schema's
+    /// verdict on it is a graded result. The checksummed forms need the `checksum` feature.
+    #[cfg(all(feature = "xisf", feature = "checksum"))]
+    #[test]
+    #[ignore = "maintainer-local: needs ASTROFRAME_VALIDATION_DIR, run by tools/validate-xisf-schema.sh"]
+    fn xisf_headers_for_the_schema() {
+        use astroframe::{
+            BlockBytes, BlockDimensions, BlockLocation, ByteOrder, Checksum, Codec, Compression,
+            PixelStorage, Property, PropertyType,
+        };
+        let Some(dir) = out("schema") else {
+            return;
+        };
+        let xisf = || options(Format::Xisf);
+        let block = |id: &str, ty: PropertyType, bytes: Vec<u8>, length: u64| {
+            Property::block(
+                id,
+                ty,
+                BlockBytes::new(bytes, BlockDimensions::Vector { length }, ByteOrder::Little),
+            )
+        };
+        let forms = || {
+            let mut spec = ImageSpec::new(3, 2, 1, SampleFormat::F32).expect("sizes");
+            spec.bounds = astroframe::SampleRange::new(0.0, 1.0);
+            spec.offset = Some(-0.0);
+            let properties = spec.properties_mut();
+            properties.push(block(
+                "Sentinel:Block",
+                PropertyType::UI8Vector,
+                (0..32).collect(),
+                32,
+            ));
+            properties.push(block(
+                "Sentinel:Empty",
+                PropertyType::F64Vector,
+                Vec::new(),
+                0,
+            ));
+            Document::from(spec)
+        };
+        let mut documents = row_documents(Format::Xisf)
+            .into_iter()
+            .map(|(what, document)| (what, xisf(), document))
+            .collect::<Vec<_>>();
+        documents.push((
+            "embedded blocks with a checksum".to_owned(),
+            xisf()
+                .with_location(BlockLocation::EmbeddedBase64)
+                .with_checksum(Checksum::Sha256),
+            forms(),
+        ));
+        documents.push((
+            "embedded Base16 blocks, compressed, with a checksum".to_owned(),
+            xisf()
+                .with_location(BlockLocation::EmbeddedBase16)
+                .with_compression(Compression::new(Codec::Zlib).with_shuffle(true))
+                .with_checksum(Checksum::Sha1),
+            forms(),
+        ));
+        documents.push((
+            "inline property blocks".to_owned(),
+            xisf().with_max_inline_block_bytes(64),
+            forms(),
+        ));
+        documents.push((
+            "attached blocks, compressed in subblocks, aligned, with a checksum".to_owned(),
+            xisf()
+                .with_compression(
+                    Compression::new(Codec::Lz4).with_subblocks(astroframe::Subblocks::Bytes(8)),
+                )
+                .with_checksum(Checksum::Sha3_512)
+                .with_block_alignment(4096)
+                .with_byte_order(ByteOrder::Big),
+            forms(),
+        ));
+        let mut normal = ImageSpec::new(4, 2, 3, SampleFormat::U16).expect("sizes");
+        normal.pixel_storage = Some(PixelStorage::Normal);
+        normal.color_space = Some(astroframe::ColorSpace::Rgb);
+        let mut several = Document::from(normal);
+        for format in [
+            SampleFormat::U8,
+            SampleFormat::U32,
+            SampleFormat::U64,
+            SampleFormat::F64,
+        ] {
+            let mut spec = ImageSpec::new(2, 2, 1, format).expect("sizes");
+            if format == SampleFormat::F64 {
+                spec.bounds = astroframe::SampleRange::new(-1.0, 1.0);
+            }
+            several.push(spec);
+        }
+        documents.push(("several images".to_owned(), xisf(), several));
+
+        let mut units = Vec::new();
+        let mut refused = 0;
+        for (what, options, document) in &documents {
+            match unit(options, document, what) {
+                Some(bytes) => units.push((what.clone(), xisf_header(&bytes).as_bytes().to_vec())),
+                None => refused += 1,
+            }
+        }
+        // Each form is graded only if a header holds it.
+        let headers: Vec<roxmltree::Document> = units
+            .iter()
+            .map(|(_, h)| roxmltree::Document::parse(std::str::from_utf8(h).expect("UTF-8")))
+            .collect::<Result<_, _>>()
+            .expect("every header parses");
+        let any = |test: &dyn Fn(roxmltree::Node) -> bool| {
+            headers
+                .iter()
+                .any(|h| h.descendants().any(|n| n.is_element() && test(n)))
+        };
+        let named = |n: roxmltree::Node, name: &str| n.tag_name().name() == name;
+        let data_child = |n: roxmltree::Node| n.children().any(|c| named(c, "Data"));
+        let forms_present = [
+            (
+                "an embedded image block with a checksum",
+                any(&|n| {
+                    named(n, "Image")
+                        && n.attribute("location") == Some("embedded")
+                        && n.attribute("checksum").is_some()
+                        && data_child(n)
+                }),
+            ),
+            (
+                "an embedded property block with a checksum",
+                any(&|n| {
+                    named(n, "Property")
+                        && n.attribute("location") == Some("embedded")
+                        && n.attribute("checksum").is_some()
+                        && data_child(n)
+                }),
+            ),
+            (
+                "an inline property block",
+                any(&|n| {
+                    named(n, "Property")
+                        && n.attribute("location")
+                            .is_some_and(|l| l.starts_with("inline:"))
+                        && n.text().is_some_and(|t| !t.is_empty())
+                }),
+            ),
+            (
+                "an empty vector",
+                any(&|n| {
+                    named(n, "Property")
+                        && n.attribute("type") == Some("F64Vector")
+                        && n.attribute("length") == Some("0")
+                }),
+            ),
+            (
+                "an Image with offset=\"-0\"",
+                any(&|n| named(n, "Image") && n.attribute("offset") == Some("-0")),
+            ),
+        ];
+        for (form, present) in forms_present {
+            assert!(present, "no header holds {form}");
+        }
+        assert!(units.len() > 20, "{} headers", units.len());
+        println!("{refused} documents refused under Strict, not written");
+        save(&dir, "xml", &units);
+    }
+
+    /// The FITS units `fitsverify` runs over: those of the conformance rows that `Strict`
+    /// writes, every sample format, the three layouts and the card forms, each once with
+    /// `fits_checksum` off and once with it on.
+    #[cfg(feature = "fits")]
+    #[test]
+    #[ignore = "maintainer-local: needs ASTROFRAME_VALIDATION_DIR, for fitsverify"]
+    fn fits_units_for_fitsverify() {
+        use astroframe::FitsLayout;
+        let Some(dir) = out("fitsverify") else {
+            return;
+        };
+        let mut documents = row_documents(Format::Fits)
+            .into_iter()
+            .map(|(what, document)| (what, FitsLayout::Derived, document))
+            .collect::<Vec<_>>();
+        let formats = [
+            SampleFormat::U8,
+            SampleFormat::U16,
+            SampleFormat::U32,
+            SampleFormat::U64,
+            SampleFormat::I16,
+            SampleFormat::I32,
+            SampleFormat::I64,
+            SampleFormat::F32,
+            SampleFormat::F64,
+        ];
+        for format in formats {
+            let mut spec = ImageSpec::new(7, 5, 2, format).expect("sizes");
+            spec.keywords_mut().extend([
+                string("OBJECT", "a synthetic field"),
+                lit("EXPTIME", "30.0").with_comment("[s] exposure"),
+                lit("FLAG", "T"),
+                string("LONGTEXT", &"a long value ".repeat(12)),
+                lit("A.Long.Keyword.Name", "42"),
+                commentary("HISTORY", "written for fitsverify"),
+                commentary("COMMENT", ""),
+            ]);
+            documents.push((
+                format!("{format:?}"),
+                FitsLayout::Derived,
+                Document::from(spec),
+            ));
+        }
+        let mut several = Document::new();
+        several
+            .keywords_mut()
+            .push(string("OBSERVER", "an observer"));
+        for format in [SampleFormat::U16, SampleFormat::F32, SampleFormat::I64] {
+            several.push(ImageSpec::new(4, 3, 1, format).expect("sizes"));
+        }
+        for layout in [
+            FitsLayout::Derived,
+            FitsLayout::PrimaryImage,
+            FitsLayout::Extensions,
+        ] {
+            documents.push((format!("three images, {layout:?}"), layout, several.clone()));
+        }
+
+        let mut units = Vec::new();
+        let mut refused = 0;
+        for checksum in [false, true] {
+            for (what, layout, document) in &documents {
+                let options = options(Format::Fits)
+                    .with_fits_layout(*layout)
+                    .with_fits_checksum(checksum);
+                let what = format!("fits_checksum {checksum}, {what}");
+                match unit(&options, document, &what) {
+                    Some(bytes) => units.push((what, bytes)),
+                    None => refused += 1,
+                }
+            }
+        }
+        let checksummed = units
+            .iter()
+            .filter(|(_, b)| has_record(b, "CHECKSUM") && has_record(b, "DATASUM"))
+            .count();
+        let asked = units
+            .iter()
+            .filter(|(what, _)| what.starts_with("fits_checksum true"))
+            .count();
+        assert!(asked > 0, "no unit has fits_checksum on");
+        assert_eq!(checksummed, asked, "checksummed units");
+        println!("{refused} documents refused under Strict, not written");
+        save(&dir, "fits", &units);
+    }
+
+    /// The units the independent decodes run over: zlib at levels 1, 6 and 9 and lz4, each
+    /// with and without shuffling, as one block and in subblocks of 4 KiB, on a 16-bit and a
+    /// 32-bit float image. Beside each `NNN.xisf` is `NNN.raw`, the samples supplied as the
+    /// block holds them before shuffling: little-endian, channel-planar.
+    #[cfg(feature = "xisf")]
+    #[test]
+    #[ignore = "maintainer-local: needs ASTROFRAME_VALIDATION_DIR, for tools/independent-decode.py"]
+    fn xisf_units_for_the_independent_decoders() {
+        use astroframe::{Codec, Compression, SampleRange, Subblocks};
+        let Some(dir) = out("decoders") else {
+            return;
+        };
+        let u16s = ImageSpec::new(64, 64, 3, SampleFormat::U16).expect("sizes");
+        let mut f32s = ImageSpec::new(64, 32, 1, SampleFormat::F32).expect("sizes");
+        f32s.bounds = SampleRange::new(0.0, 1.0);
+        let codecs = [
+            Compression::new(Codec::Zlib).with_level(1),
+            Compression::new(Codec::Zlib).with_level(6),
+            Compression::new(Codec::Zlib).with_level(9),
+            Compression::new(Codec::Lz4),
+        ];
+        let mut index = String::new();
+        let mut n = 0;
+        for spec in [&u16s, &f32s] {
+            let samples = ramp(spec);
+            let raw: Vec<u8> = match &samples {
+                Samples::U16(v) => v.iter().flat_map(|s| s.to_le_bytes()).collect(),
+                Samples::F32(v) => v.iter().flat_map(|s| s.to_le_bytes()).collect(),
+                other => panic!("no raw bytes for {other:?}"),
+            };
+            let document = Document::from(spec.clone());
+            for compression in codecs {
+                for shuffle in [false, true] {
+                    for subblocks in [Subblocks::Auto, Subblocks::Bytes(4096)] {
+                        let compression =
+                            compression.with_shuffle(shuffle).with_subblocks(subblocks);
+                        let options = options(Format::Xisf).with_compression(compression);
+                        let what = format!(
+                            "{:?} {} level {:?} shuffle {shuffle} {subblocks:?}",
+                            spec.sample_format(),
+                            compression.codec.as_str(),
+                            compression.level,
+                        );
+                        let plan = options.plan(&document);
+                        assert!(!plan.is_refused(), "{what}: {}", plan.report());
+                        // The plan resolves `Auto` to a split, so the split is not compared.
+                        let resolved = plan.report().images()[0]
+                            .compression()
+                            .map(|c| (c.codec, c.shuffle, c.level));
+                        assert_eq!(
+                            resolved,
+                            Some((compression.codec, shuffle, compression.level)),
+                            "{what}"
+                        );
+                        let bytes = unit(&options, &document, &what).expect("not refused");
+                        std::fs::write(dir.join(format!("{n:03}.xisf")), &bytes)
+                            .expect("writes a unit");
+                        std::fs::write(dir.join(format!("{n:03}.raw")), &raw)
+                            .expect("writes the input");
+                        index.push_str(&format!("{n:03}.xisf {what}\n"));
+                        n += 1;
+                    }
+                }
+            }
+        }
+        std::fs::write(dir.join("index.txt"), index).expect("writes the index");
+        println!("{n} units in {}", dir.display());
+    }
+}
+
 // ------------------------------------------------------------------ XISF §7.1
 
 /// XISF §7.1 defines a baseline encoder by eight abilities. Each test is one of them, under

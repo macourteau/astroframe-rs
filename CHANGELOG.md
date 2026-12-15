@@ -345,6 +345,13 @@ release that ships the writer, and the version stays 0.4.1 until then.
   it. Without `--synthetic` the script's corpus sweep adds rows for `10_streamed_copy`,
   `11_converters` and the converter tool, the writing examples that take a frame, and
   `tests/write_examples.rs` runs every writing example over frames built in the test source.
+- The maintainer-local validators of written output: `tools/validate-xisf-schema.sh` fetches
+  the published XISF 1.0 schema into the gitignored `reference/` and runs `xmllint --schema`
+  over the headers of the conformance fixtures, and `tools/independent-decode.py` decodes the
+  zlib and lz4 subblocks of written units with the system's zlib and liblz4. The `#[ignore]`d
+  tests of `local_validators` in `tests/conformance_write.rs` write their units, and those for
+  `fitsverify`; `CLAUDE.md` and `CONTRIBUTING.md` give the commands, PixInsight among them.
+  Neither tool is a dependency of any lane.
 
 ### Documentation
 

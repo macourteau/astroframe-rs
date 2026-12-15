@@ -102,6 +102,36 @@ cargo test --release --test peak_memory_resident -- --ignored --nocapture
 cargo test --release --features libzstd --test peak_memory_resident_write -- --ignored --nocapture
 ```
 
+Before a release, the maintainer runs the five validators that cannot be CI criteria, once each
+on `Strict` output, and records the date and result in the write design's § Local corpus
+validation. Each is an installed tool used as a black box on output: its source is never
+consulted, and none is a dependency of any lane. The units are synthetic and written to a
+temporary directory; none is committed. The `#[ignore]`d tests of `local_validators` in
+`tests/conformance_write.rs` write them.
+
+```sh
+# Schema validation: fetches the published XISF 1.0 schema into the gitignored `reference/`
+# and runs `xmllint --schema` over the headers of the conformance fixtures.
+tools/validate-xisf-schema.sh
+
+d=$(mktemp -d)
+ASTROFRAME_VALIDATION_DIR=$d cargo test --locked --test conformance_write -- --ignored local_validators
+# fitsverify over written FITS, with `fits_checksum` off and on.
+fitsverify -q "$d"/fitsverify/*.fits
+# The zlib subblocks at levels 1, 6 and 9 through Python's `zlib` (the system's zlib), and the
+# lz4 subblocks through the installed liblz4, each compared with the input.
+python3 tools/independent-decode.py "$d"/decoders
+rm -rf "$d"
+```
+
+The fifth is PixInsight: open the XISF units `12_multi_image` and `13_xisf_codecs` write
+(`cargo run --example 12_multi_image -- DIR/multi`, and the same for `13_xisf_codecs` with
+`--features libzstd` so that its zstd rows are written), and in the stronger form have
+PixInsight save each image as FITS and compare the two with this crate's reader, native samples
+bit for bit. PixInsight runs unattended with
+`PixInsight -n --automation-mode --no-startup-scripts -r=SCRIPT.js --force-exit`, where the
+script calls `ImageWindow.open` and `ImageWindow.saveAs` on each file.
+
 ## Tests and fixtures
 
 Fixtures are built **byte by byte in the test source**, never checked in as opaque blobs. Two

@@ -172,6 +172,50 @@ docker run --rm -v /tmp/astroframe-src.tar:/src.tar:ro rust:1 bash -c '
 The grep-shaped checks in `.github/workflows/ci.yml`'s `greps` job are plain shell — read them
 there and run them directly if you touched fixtures, the normalization module, or `reference/`.
 
+## The maintainer-local validators
+
+Five checks of the write design's § Independent validation cannot be CI criteria. Before a
+release each runs once on `Strict` output, and its date, tool version and result go in that
+design's § Local corpus validation. Every validator is an installed tool run on output as a
+black box: never a dependency of any lane, and its source is never consulted (the licensing
+rule). The units are synthetic, written by the `#[ignore]`d tests of `local_validators` in
+`tests/conformance_write.rs` into the directory `ASTROFRAME_VALIDATION_DIR` names; unset, they
+skip and say so. Nothing they write is committed.
+
+```sh
+# Schema validation. Fetches the published XISF 1.0 schema into the gitignored `reference/`
+# (it is not redistributed), writes the headers of the conformance fixtures to a temporary
+# directory, and runs `xmllint --schema` over each. Exit status 1 on any failure.
+tools/validate-xisf-schema.sh
+
+d=$(mktemp -d)
+ASTROFRAME_VALIDATION_DIR=$d cargo test --locked --test conformance_write -- --ignored local_validators
+# fitsverify over written FITS, each unit with `fits_checksum` off and on (`index.txt` says
+# which). Warnings are read, not only errors.
+fitsverify -q "$d"/fitsverify/*.fits
+# The independent LZ4 and zlib decodes: every subblock through Python's `zlib` module (the
+# system's zlib) at levels 1, 6 and 9, or through the installed liblz4 by `ctypes`, then
+# unshuffled and compared with the input. Set LIBLZ4 if `ctypes` does not find the library.
+python3 tools/independent-decode.py "$d"/decoders
+rm -rf "$d"
+```
+
+PixInsight is the fifth. Open the XISF units `12_multi_image` and `13_xisf_codecs` write; build
+the second with `--features libzstd` so that its zstd rows are units and not refusals. The
+stronger form has PixInsight save each image it opened as FITS, and this crate's reader compare
+the FITS with the XISF image, native samples bit for bit (a `UInt16` image comes back as
+`BITPIX = 16` under `BZERO = 32768`, the Table 11 flip). PixInsight runs unattended:
+
+```sh
+/Applications/PixInsight/PixInsight.app/Contents/MacOS/PixInsight \
+  -n --automation-mode --no-startup-scripts -r=SCRIPT.js --force-exit
+```
+
+where `SCRIPT.js` calls `ImageWindow.open` on each unit, records each window's geometry and
+sample type, calls `saveAs` to FITS, and writes its log with `console.beginLog()`/`endLog()` so
+read-side warnings are seen. The script and the comparison program are throwaway, and the
+record names the PixInsight build they ran against.
+
 ## The corpus is never a CI dependency
 
 The 84 GB local corpus lives outside the repository, is reached only through
