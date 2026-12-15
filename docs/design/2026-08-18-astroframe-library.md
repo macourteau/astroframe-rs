@@ -1590,6 +1590,13 @@ header-declared, so a hostile hundred-byte FITS header announcing
 discovered. The caps are what bound that, not the rule — which is why the sample and
 output-byte caps are load-bearing rather than belt-and-braces.
 
+**`Limits` bounds what a reader is handed, and no writer input.** Every size a writer is given
+is the caller's own and is reported before anything is allocated, so nothing in a description is
+capped. A plan measures its output against `WriteOptions::limits` as this reader would read it:
+output that exceeds a cap is a note, or a refusal where a setting the caller named causes the
+excess ([the write design](2026-12-12-astroframe-write.md), § Hardening → Output that exceeds a
+reader's limits).
+
 **On a source of known length, geometry gets a second and much tighter bound.**
 `Reader::open` and `Reader::seekable` know the source length, and an uncompressed image
 cannot need more stored bytes than the file contains: a 53 MB file declaring 61
@@ -1647,7 +1654,11 @@ parameter**, defaulted to the values in the table below, and tripping one is
 `LimitExceeded`. Each caller supplies its own at construction and nobody's choice leaks
 into anybody else's: `Limits` is an argument, so it does not unify across a dependency
 graph and there is no global for a second consumer to overwrite. It reaches the reader inside
-the `DecodeOptions` a constructor takes (§ The API).
+the `DecodeOptions` a constructor takes (§ The API). The caps bound a reader's input only:
+`Limits` does not bound writer input, and output that exceeds one is a note of the plan, or a
+refusal where a setting the caller named causes the excess
+([the write design](2026-12-12-astroframe-write.md), § Hardening → Output that exceeds a
+reader's limits).
 
 **Both directions are real, which is why the knob exists at all.** A service accepting
 uploads wants the caps *tighter* than the defaults — refusing far below 2³⁰ over untrusted
@@ -2306,7 +2317,11 @@ the manifest **is** the release action. This repository computes no version from
 messages, and the reason is that whether a change moves a decoded bit is a judgement about
 arithmetic rather than a property of a `fix:` prefix — the decoded bits are part of the public
 API, so a release that changes one ULP of output for an input that decoded before is breaking,
-which at `0.x` means `0.1 → 0.2`.
+which at `0.x` means `0.1 → 0.2`. For written output the contract is what a file decodes to and
+what the plan says, never the bytes: a release that changes what a reread reports for some
+document and options, or a plan's verdict, is breaking, and one that changes only the bytes
+written is not ([the write design](2026-12-12-astroframe-write.md), § Operations → Versioning of
+written output).
 
 One skew that topology makes silent is worth naming: a tag cut against a stale manifest ships a
 crate whose own version disagrees with the ref that selected it, and nothing reports it. The
@@ -2824,9 +2839,12 @@ report, a pasted header.
 41. **Written from the published specifications alone.** `reference/` remains gitignored but
     for its README; no `pixinsight`/`pcl`/`pleiades` in crate, module or binary names.
 42. **Documentation.** `#![warn(missing_docs)]` clean. The crate-level documentation states
-    the normalization form and why, the report-don't-interpret rule, and the streaming
-    granularity table. `docs/intentional-patterns.md` exists and covers the normalization line,
-    so a reviewer or linter that wants to simplify it finds the argument first.
+    the read contract: the normalization form and why, the report-don't-interpret rule, and the
+    streaming granularity table. It states the write contract as well: the writer writes what
+    the caller states, the losslessness query, the conformance setting and the residency table
+    ([the write design](2026-12-12-astroframe-write.md), § Acceptance Criteria → Hygiene).
+    `docs/intentional-patterns.md` exists and covers the normalization line, so a reviewer or
+    linter that wants to simplify it finds the argument first.
 
 ### Invariants
 
