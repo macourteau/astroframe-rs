@@ -1724,12 +1724,13 @@ mod write {
                 .with_conformance(conformance)
                 .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         };
-        let compiled = |target| match target {
-            Format::Fits => cfg!(feature = "fits"),
-            _ => cfg!(feature = "xisf"),
-        };
-        for target in [Format::Fits, Format::Xisf] {
-            if !compiled(target) {
+        // The targets this build writes; a format compiled out is not a lane.
+        let targets = [
+            (Format::Fits, cfg!(feature = "fits")),
+            (Format::Xisf, cfg!(feature = "xisf")),
+        ];
+        for (target, compiled) in targets {
+            if !compiled {
                 continue;
             }
             let direction = format!("{}->{}", lowercase(frame.source), lowercase(target));
@@ -1751,7 +1752,7 @@ mod write {
             let guarantee = target == frame.source;
             lane(&mut tally, at, &name, &frame, &lenient, &[false], guarantee);
         }
-        if spread && compiled(Format::Xisf) {
+        if spread && cfg!(feature = "xisf") {
             tally.count(SPREAD_FRAMES);
             let direction = format!("{}->xisf", lowercase(frame.source));
             for (codec, shuffle) in CODINGS {
