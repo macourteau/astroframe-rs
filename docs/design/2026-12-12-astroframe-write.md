@@ -4459,6 +4459,21 @@ and `zstd` with and without shuffling and each of the five digests on a seekable
 same outcome in every one of the eleven: 63 frames lossless, 26 with `NotWritten`,
 `Conformance`, one refused, and 151 property blocks reread equal beside 5 restated.
 
+**The five maintainer-local checks, run 2026-12-14** on macOS arm64, every unit written under
+`Strict` by the `#[ignore]`d tests of `local_validators` in `tests/conformance_write.rs` or by the
+two examples, synthetic, and removed after the run. No check found a defect.
+
+| Check | Tool | Result |
+| --- | --- | --- |
+| Schema validation | `tools/validate-xisf-schema.sh`: `xmllint` of libxml2 2.9.13 against `xisf-1.0.xsd` as published on 2026-12-14 (SHA-256 `0ca64e8ae33e75e58dad8e0abdb41900fe86752f7a058bed125f792545951ab2`) | 35 headers, all valid: the 22 keyword and property rows of the conformance tables and the 8 rows of the unmoved table that `Strict` writes (16 documents are refused and write nothing, the image-attribute rows among them), and five documents holding an embedded image block and an embedded property block each with a checksum, in Base64 and in Base16, an inline property block, an empty `F64Vector`, `offset="-0"`, compressed subblocks under big-endian, alignment, and several images in `Normal` and planar storage |
+| PixInsight | PixInsight Core 1.9.6 Lockhart (arm64), in automation mode | The 26 units of `13_xisf_codecs` built with `libzstd` and the unit of `12_multi_image`, 29 images, open with no read-side warning, as do the four FITS files of `12_multi_image`. The stronger form: each of the 29 images saved by PixInsight as FITS and read back by this crate's reader is the XISF image bit for bit, native samples compared, `UInt16` through the Table 11 flip |
+| `fitsverify` | `fitsverify` 4.22 (CFITSIO 4.7.0) | 138 units, 69 with `fits_checksum` off and the same 69 with it on: the FITS conformance rows `Strict` writes, the nine sample formats, the three layouts. 0 errors. 18 warnings, one on each of the 18 sample-format units, the units that hold a `CONTINUE` string: the long-string convention without the `LONGSTRN` keyword, which FITS 4.0 Appendix H says is no longer required or recommended, and which the writer, stating no keyword the caller did not, does not add. The checksum units verify their `CHECKSUM` and `DATASUM`. The five FITS files of `08_write_image` and `12_multi_image` verify with no warning |
+| Independent LZ4 decode | liblz4 1.11.1 (`LZ4_decompress_safe` through `ctypes`), `tools/independent-decode.py` | 8 units, `UInt16` and `Float32`, shuffled and not, whole and in 4 KiB subblocks: 20 subblocks decoded, every block equal to its input |
+| Independent zlib decode | the system's zlib 1.2.12 through Python's `zlib` module, the same tool | 24 units at levels 1, 6 and 9 over the same axes: 60 subblocks decoded, every block equal to its input |
+
+Written XISF is therefore validated against another implementation's reading, PixInsight's, as
+well as against this crate's reading of the specification.
+
 ### Testing mechanics
 
 The test tree is the implementer's, except as follows. Test files are gated in-file.
