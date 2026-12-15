@@ -4405,7 +4405,11 @@ The two shapes of § Hardening → What a hostile source can make the writer hol
 on either sink: the FITS file of 256 `IMAGE` extensions under a primary of 4096 cards, 1,802,880
 bytes, makes a unit of 56,383,243 bytes and peaks at 56,657,268 against a residency of
 56,668,427; 256 distinct XISF images reaching one 1 MiB `CONTINUE` chain, a unit of 1,100,022
-bytes, make one of 268,484,875 bytes and peak at 268,758,900 against 268,769,803.
+bytes, make one of 268,484,875 bytes and peak at 268,758,900 against 268,769,803. **Their XML
+headers, measured 2026-12-14**, are 56,382,715 bytes, 31.3 times the FITS source, and
+268,484,347 bytes, 244 times the XISF one: the header length field of each unit, equal to the
+bytes before `</xisf>` ends, the same on a sequential and on a seekable sink. Each unit is its
+16-byte preamble, that header and 512 bytes of samples.
 
 The unsplit shuffled block, `Subblocks::Auto` on a seekable sink: under `zlib` the peak is
 100,982,846 bytes (2.006 `S`) under both supplies, against a residency of 101,061,414; under
@@ -4458,6 +4462,42 @@ sixteen, 90 frames with one position of the spread above the budget, under each 
 and `zstd` with and without shuffling and each of the five digests on a seekable sink, with the
 same outcome in every one of the eleven: 63 frames lossless, 26 with `NotWritten`,
 `Conformance`, one refused, and 151 property blocks reread equal beside 5 restated.
+
+**Encode throughput, measured 2026-12-14** through `Writer`, on the `Writer` path a caller
+takes: `plan`, `sequential` over a sink that keeps nothing, one `write_image` and `finish`,
+timed from the opener to the end of `finish` and the best of three. The frames are two of the
+corpus's `xisf_variants`, 9,576 by 6,388 by one channel (61,171,488 samples), read with
+`read_samples` before the clock starts: the `UInt16` frame, 122,342,976 bytes, and its `Float32`
+counterpart, 244,685,952 bytes. Release profile, `--features libzstd`, macOS on Apple M5 Max,
+one thread. Figures are input megabytes (10^6 bytes) a second, then stored bytes over input
+bytes. The `UInt16` rows were measured twice, and agree within 5 percent.
+
+| Configuration | `UInt16`: MB/s, stored/input | `Float32`: MB/s, stored/input |
+| --- | --- | --- |
+| FITS | 40,426; 1.000 | 47,835; 1.000 |
+| FITS, `fits_checksum` | 7,154; 1.000 | 7,158; 1.000 |
+| XISF, plain | 45,000; 1.000 | 46,901; 1.000 |
+| XISF, SHA-256 | 3,234; 1.000 | 3,096; 1.000 |
+| XISF, `lz4`; `lz4+sh` | 525, 0.578; 1,615, 0.570 | 879, 0.449; 686, 0.570 |
+| XISF, `zlib` 1; `zlib+sh` 1 | 332, 0.461; 453, 0.324 | 273, 0.380; 276, 0.326 |
+| XISF, `zlib` 6; `zlib+sh` 6 | 20, 0.361; 84, 0.325 | 22, 0.228; 23, 0.294 |
+| XISF, `zlib` 9; `zlib+sh` 9 | 7, 0.358; 47, 0.324 | 6, 0.214; 9, 0.290 |
+| XISF, `zstd` 1; `zstd+sh` 1 | 510, 0.377; 1,042, 0.301 | 627, 0.238; 653, 0.276 |
+| XISF, `zstd` 3; `zstd+sh` 3 | 336, 0.353; 493, 0.312 | 615, 0.235; 345, 0.308 |
+| XISF, `zstd` 9; `zstd+sh` 9 | 79, 0.349; 109, 0.317 | 89, 0.223; 72, 0.292 |
+| XISF, `zstd` 19; `zstd+sh` 19 | 4, 0.308; 2, 0.289 | 4, 0.169; 2, 0.256 |
+
+Uncompressed output runs at memory speed, the byte-order pass and the flip included, and a
+digest costs what the hash costs. Every compressed row is the encoder's own speed: the default
+level, 1, of each codec writes either frame in under a second, and the top level of each takes 3
+to 108 s and stores from 0 percent less than level 1 (shuffled `UInt16` under `zlib`) to 44
+percent less (unshuffled `Float32` under `zlib`).
+
+**The feature powerset's time, measured 2026-12-14** by `tools/feature-powerset.sh`, the 32
+combinations, on macOS on Apple M2 Ultra (24 cores): 57 s from an empty target directory, 33 s
+after an edit to `src/lib.rs` with the dependencies built, and 4 s with nothing changed. The
+estimate of § Operations → The powerset, 70 to 80 s from 0.4.1's 16 to 18 s for 8
+combinations, was for the second case; the `build` lane's runner is slower than this machine.
 
 **The five maintainer-local checks, run 2026-12-14** on macOS arm64, every unit written under
 `Strict` by the `#[ignore]`d tests of `local_validators` in `tests/conformance_write.rs` or by the
