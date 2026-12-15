@@ -16,12 +16,71 @@ A *decline* is not a decode: a position the crate refuses with a stated reason h
 output to move. Entries that change what is declined say so, because that is visible to a
 caller even though no sample changes.
 
-## [Unreleased]
+For written output the contract is what a file decodes to and what the plan says, never the
+bytes. A release that changes the bytes written for a document while every reread is unchanged
+is not breaking: an encoder upgrade, what a default level or `Subblocks::Auto` resolves to,
+element order, and the version in `XISF:CreatorModule`, which is why every release changes
+written bytes. A release that changes what a reread reports for some document and options (a
+sample bit, a keyword or property tuple, an attribute, the output of a built-in converter
+included) is breaking, and so is one that changes a plan's verdict: what is refused, a
+finding's `Effect` or `Cause`, a finding added or removed (a `Note` included), the order of the
+findings, the class of a refusal, or a name a `Subject` carries. `Finding::detail`, a `Display`
+form, an error's text, a variant added to a `#[non_exhaustive]` enum and a `Residency::bytes`
+figure are not part of it. `tests/write_matrix.rs` and `tests/write_validation.rs` are what
+settle it, so **every entry from 0.5.0 on also states whether a reread of written output moved
+and whether a plan's verdict moved.**
 
-**Decoded output does not move.** The reader's files are regrouped behind a feature and no
-arithmetic, cap, error class or validation order changed: step 1 of the normalization is one
-crate-private function with the body it had, and the FITS value lexers, the keyword packing and
-the text-level `HIERARCH` fold moved to `src/keyword_text.rs` with their bodies unchanged.
+## [0.5.0] — 2026-12-14
+
+The release that ships the writer: FITS image HDUs and monolithic XISF units from native
+samples and a description of each image, to any `std::io::Write` sink, with a plan that says
+before the first byte what a reread would lose. Reading and writing sit behind the `read` and
+`write` features, both on by default.
+
+**Decoded output does not move.** No sample, no normalized value, no error class and no
+granularity changed for any input 0.4.1 decoded. The write work moved code the reader calls (the
+value lexers and the keyword packing to `src/keyword_text.rs`, the XISF spellings to
+`src/xisf/wire.rs`, step 1 of the normalization to a crate-private function, the Base64 and
+Base16 decoders to in-place forms), so the claim rests on three comparisons against 0.4.1,
+each made under 0.4.1 and under this release:
+
+- **The test suite, per direction.** Every test file of 0.4.1 is in this release's suite.
+  `tests/normalization.rs`, the exhaustive normalization tests, and `tests/deprecations.rs` are
+  byte for byte those of 0.4.1; the others gain a feature gate, imports and tests, and change
+  one assertion, the block-valued property of `tests/xisf_decisions.rs`, listed under Breaking.
+  The suite passes under the default set, under `read,write,fits,xisf` (no `checksum`), under
+  `write,fits,xisf,checksum` (no `read`), under `read,write` (no format, by name, with
+  `tests/normalization.rs` among the files), and under `--features libzstd`; 0.4.1's suite
+  passes under 0.4.1.
+- **The corpus digests.** `tests/corpus_digests.rs`, run over the corpus at 0.4.1 and at this
+  release, wrote 5,910 lines each: 1,566 files, 2,958 positions across the two
+  `EqualLengthSubblocks` readings of every XISF file, 2,822 of them decoded, 120 declined and 16
+  above the sweep's pixel budget. The diff of the two listings is empty: 0 sample digests, 0
+  normalized digests, 0 error classes and 0 granularities changed.
+- **The reported keyword and property tuples.** A listing of every keyword and property tuple
+  each corpus position reports, one digest per tuple, made the same way at both revisions:
+  76,462 tuples, 59,196 keywords and 17,266 properties. They differ in exactly the two rules the
+  corpus exercises and nowhere else: 2,396 XISF `COMMENT` and `HISTORY` keywords with an empty
+  value, in 1,108 files, and the 2,052 block-valued properties, in 419 files. The 676 FITS
+  records named `COMMENT`, `HISTORY` or blank report what they reported in 0.4.1, since none in
+  the corpus holds text 0.4.1 read as a value, and no XISF keyword in the corpus has an empty
+  name. The other 56,124 keywords and 15,214 text-valued properties are identical.
+
+**Reported metadata moves, in four ways, each listed under Breaking with what 0.4.1 reported:**
+the reading API behind `read`; a FITS record named `COMMENT`, `HISTORY` or blank is commentary
+whatever follows the name; an XISF `COMMENT` or `HISTORY` keyword with an empty value, and an
+XISF keyword with an empty name and an empty value, are commentary; and a block-valued XISF
+property is reported as its description, with `Reader::read_property_block` and
+`Reader::read_property_blocks` to fetch its bytes. That makes this a minor bump at `0.x`.
+Nothing is deprecated and no path moves.
+
+**Written output is new in this release,** so nothing written can move against an earlier one.
+Its contract is the one stated above: what a file decodes to and what the plan says.
+
+**The steps, each with its own comparison.** The reader's files are regrouped behind a feature
+and no arithmetic, cap, error class or validation order changed: step 1 of the normalization is
+one crate-private function with the body it had, and the FITS value lexers, the keyword packing
+and the text-level `HIERARCH` fold moved to `src/keyword_text.rs` with their bodies unchanged.
 Compared: the 0.4.1 suite, unchanged in what it asserts, under the default set, under
 `read,write,fits,xisf`, and under `read,fits,xisf,checksum`, the exhaustive
 `tests/normalization.rs` included, which also runs with no feature at all.
@@ -71,11 +130,6 @@ property-block step, wrote 5,910 lines each, and every diff against 0.4.1 is emp
 documented `--ignored` corpus sweep passed, its XISF-against-FITS and `fitsrs` differentials
 included.
 
-**What moves is breaking, and the 0.5.0 bump carries it,** listed under Breaking: the
-`read` gate, the three commentary rules and the report of a block-valued property, the shape of
-`PropertyValue::Unavailable` among it. None of this is released on its own: 0.5.0 is the
-release that ships the writer, and the version stays 0.4.1 until then.
-
 ### Breaking
 
 - **A block-valued XISF property reports its description.** `PropertyValue::Unavailable` was a
@@ -100,12 +154,16 @@ release that ships the writer, and the version stays 0.4.1 until then.
   only. `value="''"` is the null string and stays a valued keyword.
 - **The reading API sits behind a `read` feature, on by default.** `Reader`, `Chunk`, `Chunks`,
   `DecodeOptions`, `EqualLengthSubblocks`, `Source`, `Sequential`, `Seekable` and `Image` exist
-  under it. A build with `default-features = false, features = ["fits"]` has no `Reader` until
-  it adds `"read"`: a compile error naming `Reader`, fixed by one word. `fits` and `xisf` gate
-  no public item, as before, and a file in a format the build lacks is `Unsupported`.
+  under it; in 0.4.1 they existed in every build. A build with
+  `default-features = false, features = ["fits"]` has no `Reader` until it adds `"read"`: a
+  compile error naming `Reader`, fixed by one word. `fits` and `xisf` gate no public item, as
+  before, and a file in a format the build lacks is `Unsupported`.
 
 ### Changed
 
+- The crate metadata names a reader and a writer: the description is "Pure-Rust reader and
+  writer for FITS and XISF astronomical image frames", `codec` replaces `decoder` among the
+  keywords, and `multimedia::images` joins the categories.
 - **A `write` feature exists, on by default.** It enables `lz4_flex`'s `safe-encode` when `xisf`
   has brought that crate in, and gates the description of an output listed under Added.
 - **The examples live in `examples/read/`** under the names they had, each declared in
@@ -355,6 +413,17 @@ release that ships the writer, and the version stays 0.4.1 until then.
 
 ### Documentation
 
+- The README and the crate documentation describe a reader and a writer. The crate
+  documentation is an overview and one chapter per direction, `src/reading.md` under `read` and
+  `src/writing.md` under `write`; the writing chapter states the write contract (the writer
+  writes what the caller states, the losslessness query, the conformance setting, the residency
+  table and the versioning of written output), and its example and the README's writing section
+  are doctests. The pure-Rust paragraph names the default feature set.
+- The library design states that `Limits` bounds no writer input, its versioning paragraph
+  gains the clause on written output, and its *Documentation* criterion covers the write
+  contract. `CLAUDE.md` and `CONTRIBUTING.md` give the release rule its question about written
+  output and carry the local-verification block of every lane, and `tests/COVERAGE.md` maps the
+  five write invariants, W1 to W5, to their criteria.
 - The library design records the XISF writer's amendments: the keyword-synthesis rule gains the
   writer's stated exception (structure and the generated `Metadata` properties), writing leaves
   the Declined column of the format support matrix, the ruling that tolerates a missing

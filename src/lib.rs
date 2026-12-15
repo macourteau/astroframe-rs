@@ -1,7 +1,16 @@
-//! `astroframe` reads a FITS or XISF frame and produces two things: the header metadata a
-//! tool needs — geometry, exposure, gain, pixel scale, pointing, timestamps — and the pixels
-//! themselves, either in the file's own sample type or normalized to `f32` in `[0,1]`,
-//! row-major and channel-planar. It is decode-only: nothing in it writes a frame.
+//! `astroframe` reads and writes FITS and XISF astronomical image frames.
+//!
+//! Reading a frame produces two things: the header metadata a tool needs — geometry, exposure,
+//! gain, pixel scale, pointing, timestamps — and the pixels themselves, either in the file's own
+//! sample type or normalized to `f32` in `[0,1]`, row-major and channel-planar. Writing produces
+//! FITS image HDUs or a monolithic XISF unit from native samples and a description of each
+//! image, to any `std::io::Write` sink, and says before the first byte whether the file will
+//! reread as described.
+//!
+//! The default feature set is pure Rust end to end: no C library, no `-sys` crate, and no
+//! build-time toolchain beyond `cargo`. The compression and hashing dependencies are Rust
+//! implementations, and the crate sets `#![forbid(unsafe_code)]`. The one exception is named and
+//! off by default: the `libzstd` feature, which compiles libzstd from C to write zstd.
 //!
 //! # Report, don't interpret
 //!
@@ -17,7 +26,8 @@
 //! | A keyword a consumer cares about | Reports the value as text, verbatim |
 //!
 //! The rule cuts the other way too: a frame it cannot decode under its documented rules is an
-//! error, never a best guess.
+//! error, never a best guess. The writer keeps the same rule from the other side: it writes what
+//! the caller states, and converts no sample the caller did not attach a converter for.
 //!
 //! # Normalization is pinned bit-for-bit
 //!
@@ -38,31 +48,41 @@
 //! See [`Normalizer`] and [`docs/intentional-patterns.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/intentional-patterns.md).
 //!
 //! **The decoded bits are part of the public API.** A release that changes one ULP of output
-//! for an input it previously decoded is a breaking change.
+//! for an input it previously decoded is a breaking change. For written output the contract is
+//! what a file decodes to and what the plan says, never the bytes: a release that changes what a
+//! reread reports, or a plan's verdict, is breaking, and one that changes only the bytes written
+//! is not.
 //!
 //! # Features
 //!
 //! `fits` and `xisf` say which formats are compiled, `read` and `write` which directions, and
-//! `checksum` adds XISF block verification. All five are on by default. A direction gates its
-//! public items: the reading API described below exists under `read`. A format gates none, and
-//! a file in a format this build lacks is refused with [`Error::Unsupported`] when it is met.
-//! With no direction a build is the shared types and the normalization primitive.
+//! `checksum` adds XISF block checksums in whichever directions are on. All five are on by
+//! default. A direction gates its public items: the reading API described below exists under
+//! `read` and the writing API under `write`, each in its own chapter. A format gates none: a
+//! file in a format this build lacks is refused with [`Error::Unsupported`] when it is met, and
+//! a plan to write one is refused for the build. With no direction a build is the shared types
+//! and the normalization primitive.
 //!
 //! `libzstd`, off by default, supplies the writer's zstd encoder, libzstd through the `zstd`
-//! crate. It is the one feature that compiles C, and the default feature set is pure Rust. It
-//! gates no public item: without it a plan asking for zstd is refused for the build. Every build
-//! with `xisf` reads zstd.
+//! crate. It is the one feature that compiles C. It gates no public item: without it a plan
+//! asking for zstd is refused for the build. Every build with `xisf` reads zstd.
 //!
 // The reading chapter: it links to the reading API, which exists under `read` alone, and
 // rustdoc fails on a link to an item that is not compiled.
 #![cfg_attr(feature = "read", doc = include_str!("reading.md"))]
+// The writing chapter, under `write` for the same reason.
+#![cfg_attr(feature = "write", doc = include_str!("writing.md"))]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
-// The README's example is compiled and run as a doctest, so a snippet that drifts from the API
+// The README's examples are compiled and run as doctests, so a snippet that drifts from the API
 // fails the build rather than misleading a reader. `cfg(doctest)` is what keeps the README out
-// of the rendered crate documentation, which covers the same ground in its own words.
-#![cfg_attr(all(doctest, feature = "read"), doc = include_str!("../README.md"))]
+// of the rendered crate documentation, which covers the same ground in its own words. The
+// README has a reading and a writing section, so it needs both directions.
+#![cfg_attr(
+    all(doctest, feature = "read", feature = "write"),
+    doc = include_str!("../README.md")
+)]
 
 // Every public item has exactly one stable path: the modules are private and the root
 // re-exports them. Publishing both `astroframe::Error` and `astroframe::error::Error` would
