@@ -4421,6 +4421,44 @@ shuffle 2, FITS `CHECKSUM` 3, Base16 text with a digest 5, and 20,000 duplicate-
 keywords of quotes under `Lenient` 14.1. The 25 MP frame shuffled under `zlib` into a `Vec`
 allocates 3.01 times its prediction.
 
+**The outcome counts, measured 2026-12-14** by `tests/corpus.rs`,
+`write::every_frame_copies_as_its_plan_says` (release profile, `--all-features`), over the 1,566
+frames of the walk. 1,437 are described: 60 FITS and 1,377 XISF. Of the rest, 120 are the
+tile-compressed files, each of whose positions `push_header` refuses as `Unsupported`, and one
+more has no position the reader accepts; 8 hold a position above the decode sweep's 1 GiB budget,
+8 positions in all, counted and not written. No frame fails a check.
+
+| Direction | `Strict`: lossless, with a loss, refused | `Lenient`: lossless, with a loss, refused |
+| --- | --- | --- |
+| FITS to FITS | 60, 0, 0 | 60, 0, 0 |
+| FITS to XISF | 46, 0, 14 | 59, 0, 1 |
+| XISF to XISF | 988, 389, 0 | 1,377, 0, 0 |
+| XISF to FITS | 446, 931, 0 | 446, 931, 0 |
+
+What the rest lose, by frame and by finding. FITS to XISF under `Strict`: 13 frames refused for
+`Refused`, `Conformance` on an image attribute, which `Lenient` writes
+with 13 `NonConforming` findings, and one refused under both values for `Refused`,
+`TargetFormat` on the samples. XISF to XISF under `Strict`: 389 frames with `NotWritten`,
+`Conformance`, over 1,183 properties and 18 keywords, which `Lenient` writes as 1,201
+`NonConforming` findings. XISF to FITS under either value: 931 frames with `NotWritten`,
+`TargetFormat`, over 6,862 properties and 952 attributes, and under `Strict` 2 frames with
+`NotWritten`, `Conformance` over 18 keywords, which `Lenient` writes. The `Note` findings are
+10,320 `WriterOwned` on properties from an XISF source and 180 `WriterOwned` on the document
+and 77 on keywords from a FITS source to XISF.
+
+The same-format copies under `Lenient` meet § Conformance → Same-format copies under `Lenient`
+with no exception used: none is refused and none has a `NotWritten` or `Altered` finding. Of the
+2,052 property blocks, 2,022 reread equal from a same-format copy under either value. The other
+30 are copies of `Metadata` properties the writer generates, held as `String` blocks, which a
+copy restates with the writer's own (`Note`, `WriterOwned`, the generated-properties row). Every
+image written to FITS, 60 from FITS and 1,377 from XISF under each value, is read by `fitsrs` as
+the samples stored, and the flip runs on 282 unsigned XISF images written to FITS and 32 FITS
+images under `BITPIX = 16`, `BZERO = 32768` written to XISF. The codec sets ran over one frame in
+sixteen, 90 frames with one position of the spread above the budget, under each of `zlib`, `lz4`
+and `zstd` with and without shuffling and each of the five digests on a seekable sink, with the
+same outcome in every one of the eleven: 63 frames lossless, 26 with `NotWritten`,
+`Conformance`, one refused, and 151 property blocks reread equal beside 5 restated.
+
 ### Testing mechanics
 
 The test tree is the implementer's, except as follows. Test files are gated in-file.
