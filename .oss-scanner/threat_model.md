@@ -2,13 +2,15 @@
 
 ## What this project does and where untrusted input enters
 
-astroframe (crates.io `astroframe`) is a pure-Rust, decode-only library for FITS and XISF
-astronomical image frames. It returns header metadata (geometry, exposure, pointing, keywords, XISF
-properties) and pixels, as native samples or normalized to `f32` in `[0,1]`. Callers are graders,
-ingest services, calibration pipelines and viewers fed frames from telescopes, public archives,
-collaborators, uploads and the web, and they use the decoded numbers as scientific data. The crate
-sets `#![forbid(unsafe_code)]` (`src/lib.rs`), has no C dependency and no build script, and writes
-nothing.
+astroframe (crates.io `astroframe`) is a pure-Rust library that reads and writes FITS and XISF
+astronomical image frames. Reading returns header metadata (geometry, exposure, pointing, keywords,
+XISF properties) and pixels, as native samples or normalized to `f32` in `[0,1]`. Writing produces
+FITS image HDUs or a monolithic XISF unit from native samples and a description, to a sink the
+caller supplies. Callers are graders, ingest services, calibration pipelines, converters and
+viewers fed frames from telescopes, public archives, collaborators, uploads and the web, and they
+use the decoded numbers as scientific data. The crate sets `#![forbid(unsafe_code)]`
+(`src/lib.rs`), has no C dependency and no build script in its default feature set, and writes
+only to the sink or path its caller hands the writer.
 
 **Every byte of the source is untrusted.** The calling program is trusted: the path it passes to
 `Reader::open`, its `DecodeOptions` and the `Limits` in them, its destination slices, and its
@@ -39,12 +41,24 @@ nothing.
   declared position and the measured length count from the caller's cursor, so a frame that is
   one member of a larger stream reads in its own coordinates (`docs/implementation-decisions.md`).
 
-Feature gates, all on by default: `fits` (hand-rolled, no dependency); `xisf` (`quick-xml`,
+- **Writing** (`write`, `src/write/`, `src/spec.rs`): the program states a `Document` and
+  `WriteOptions`, and is trusted for what it states. A converter copying untrusted frames builds
+  that `Document` with `Document::push_header` or `from_header` from a header the reader reported,
+  so attacker text (keyword and property values, comments, identifiers) and fetched property-block
+  bytes reach `WriteOptions::plan` and the writer. The write design
+  (`docs/design/2026-12-12-astroframe-write.md`) promises, as invariant W5, no panic, hang or file
+  completed with invented bytes for any document, option, sample call or sink behaviour, and that
+  no caller text changes the structure of the output. The seven write-side fuzz targets
+  (`write_*`, `transcode`, `copy_lenient`) exercise it.
+
+Feature gates, all on by default: `read` and `write` (the two directions' public items); `fits`
+(hand-rolled, no dependency); `xisf` (`quick-xml`,
 `lz4_flex` with `safe-decode` + `checked-decode`, `flate2` on `miniz_oxide`, `ruzstd`, `base64`);
 `checksum` (`sha1`, `sha2`, `sha3`; inert without `xisf`). Off by default: `libzstd` (`zstd`,
 binding the bundled libzstd, compiled from C), which supplies the zstd encoder of the writer and
-nothing of the reader; this image builds with it. With the empty set the crate compiles and every
-constructor returns `Unsupported`.
+nothing of the reader; this image builds with it. With no direction the crate compiles to the
+shared types and the normalization primitive; with `read` and no format every reader constructor
+returns `Unsupported`.
 
 ## What the crate promises on hostile input
 
