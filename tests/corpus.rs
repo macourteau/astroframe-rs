@@ -33,6 +33,13 @@
 #[cfg(feature = "write")]
 mod common;
 
+// The list of what a same-format `Lenient` copy still does not carry, the `copy_lenient`
+// oracle's, which the write sweep grades criterion 58 with; the oracle uses the rest of it.
+#[cfg(feature = "write")]
+#[allow(dead_code)]
+#[path = "../fuzz/src/carried.rs"]
+mod carried;
+
 use astroframe::{Bounds, Error, PropertyValue, Reader, Samples};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1158,29 +1165,59 @@ fn every_property_block_fetches_and_the_counts_hold() {
 /// The write sweep: every frame copied to each target in memory and reread.
 ///
 /// Its mechanics are the decode sweep's: the `ASTROFRAME_CORPUS` variable, `#[ignore]`, the
-/// walk of [`frames_under`] and the work queue of [`queue`], with the frames above
+/// walk of [`frames_under`] and the work queue of [`queue`], with the positions above
 /// [`PIXEL_BUDGET`] counted rather than written. **Nothing written reaches a disk**: every copy is
 /// a `Vec<u8>` in this process, reread from memory and dropped. **Nothing a frame holds is
 /// printed**: the run prints counts by label, findings by effect, cause and subject kind, and for
-/// a failure the path, the lane and an error's class or a difference's category and address,
-/// never a finding's detail, an error's message or a metadata value, since those quote a header
-/// and the corpus carries site coordinates.
+/// a failure the frame's index in the sorted walk, the lane and an error's class or a
+/// difference's category and address, never a path, a finding's detail, an error's message or a
+/// metadata value, since those quote a header and the corpus carries site coordinates.
 #[cfg(feature = "write")]
 mod write {
+    use super::carried::{loss_listed, refusal_listed};
     use super::common::agree::unnamed;
-    use super::common::roundtrip::{Native, diff_fits, diff_xisf};
-    use super::{PIXEL_BUDGET, class, corpus, frames_under, queue, workers};
+    use super::common::independent::{fitsrs_hdus, stored};
+    use super::common::roundtrip::{Address, Loss, Native, diff_fits, diff_xisf};
+    use super::{PIXEL_BUDGET, class, corpus, frames_under, queue, the_documented_census, workers};
     use astroframe::{
-        Conformance, Document, Format, PropertyValue, Reader, SampleSlice, Samples, Subject,
-        WriteOptions, WritePlan,
+        Checksum, Codec, Compression, Conformance, Document, Effect, Finding, Format,
+        PropertyValue, Reader, SampleFormat, SampleSlice, Samples, Scaling, Subject, WriteOptions,
+        WritePlan,
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io::Cursor;
     use std::ops::Range;
     use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
 
-    /// What one frame gave: counts by label, and the failures, each naming the frame.
+    /// One frame in this many of the sorted walk, the first among them, is written under the
+    /// codec sets: a spread of the corpus rather than all of it, since each frame of the spread
+    /// is compressed once per coding.
+    const SPREAD: usize = 16;
+
+    /// The codings of the codec set, each with and without shuffling. `zstd` is among them in
+    /// every build: without `libzstd` its plan is refused with `Cause::Build`, and the lane
+    /// grades that refusal against the opener's as it grades any other.
+    const CODINGS: [(Codec, bool); 6] = [
+        (Codec::Zlib, false),
+        (Codec::Zlib, true),
+        (Codec::Lz4, false),
+        (Codec::Lz4, true),
+        (Codec::Zstd, false),
+        (Codec::Zstd, true),
+    ];
+
+    /// The digests of the checksum set, each on a plain block. Without `checksum` each plan is
+    /// refused with `Cause::Build`, graded as above.
+    const DIGESTS: [Checksum; 5] = [
+        Checksum::Sha1,
+        Checksum::Sha256,
+        Checksum::Sha512,
+        Checksum::Sha3_256,
+        Checksum::Sha3_512,
+    ];
+
+    /// What one frame gave: counts by label, and the failures, each naming the frame by index.
     #[derive(Default)]
     pub(super) struct Tally {
         pub(super) counts: BTreeMap<String, usize>,
@@ -1189,15 +1226,46 @@ mod write {
 
     impl Tally {
         fn count(&mut self, label: impl Into<String>) {
-            *self.counts.entry(label.into()).or_default() += 1;
+            self.add(label, 1);
+        }
+
+        fn add(&mut self, label: impl Into<String>, n: usize) {
+            *self.counts.entry(label.into()).or_default() += n;
         }
 
         fn merge(&mut self, other: Tally) {
             for (label, n) in other.counts {
-                *self.counts.entry(label).or_default() += n;
+                self.add(label, n);
             }
             self.failures.extend(other.failures);
         }
+
+        pub(super) fn get(&self, label: &str) -> usize {
+            self.counts.get(label).copied().unwrap_or(0)
+        }
+    }
+
+    /// The labels the test asserts on, beside the ones it only prints.
+    pub(super) const DESCRIBED: &str = "frames described";
+    pub(super) const FETCHED: &str = "property blocks fetched";
+    pub(super) const TILE_FILES: &str =
+        "files with a tile-compressed position, push_header refused";
+    pub(super) const SPREAD_FRAMES: &str = "codec sets: frames of the spread described";
+
+    pub(super) fn over_budget() -> String {
+        format!("positions above the {PIXEL_BUDGET}-byte decode bound, not written")
+    }
+
+    pub(super) fn spread_over_budget() -> String {
+        format!("codec sets: positions of the spread above the {PIXEL_BUDGET}-byte decode bound")
+    }
+
+    pub(super) fn blocks_equal(lane: &str) -> String {
+        format!("{lane}: property blocks reread equal")
+    }
+
+    pub(super) fn flipped(lane: &str) -> String {
+        format!("{lane}: images through the flip, BITPIX 16 under BZERO 32768")
     }
 
     /// One image of a frame: its native samples, assembled from the reader's chunks, and the
@@ -1205,6 +1273,13 @@ mod write {
     struct Image {
         samples: Samples,
         chunks: Vec<Range<usize>>,
+    }
+
+    /// A frame's accepted positions described, with the format it came in.
+    struct Described {
+        source: Format,
+        document: Document,
+        images: Vec<Image>,
     }
 
     /// Copies `run` into `dst` at `at`.
@@ -1256,22 +1331,56 @@ mod write {
         Ok(())
     }
 
-    /// The document of a frame and its images, or the label of why there is none.
-    fn describe(path: &Path) -> Result<(Document, Vec<Image>), String> {
-        let mut reader = Reader::open(path).map_err(|e| format!("unopened: {}", class(&e)))?;
+    /// The accepted positions of a frame described, its property blocks fetched and its samples
+    /// read, or `None`, with the reason counted. A position the reader declines has no
+    /// description: `push_header` must refuse it with the decline's own class, and it is
+    /// counted, a tile-compressed one apart. A position above [`PIXEL_BUDGET`] leaves the frame
+    /// unwritten, and every such position is counted.
+    fn describe(path: &Path, at: usize, tally: &mut Tally) -> Option<Described> {
+        let unwritten = |tally: &mut Tally, why: String| {
+            tally.count(format!("frames not written: {why}"));
+            None
+        };
+        let mut reader = match Reader::open(path) {
+            Ok(reader) => reader,
+            Err(e) => return unwritten(tally, format!("unopened: {}", class(&e))),
+        };
+        let mut source = None;
         let mut document = Document::new();
         let mut images = Vec::new();
+        let mut above = 0;
+        let mut tile = false;
         loop {
             match reader.next_image() {
                 Ok(true) => {}
                 Ok(false) => break,
-                Err(e) => return Err(format!("unread: {}", class(&e))),
+                Err(e) => return unwritten(tally, format!("unread: {}", class(&e))),
             }
-            let header = reader
-                .current_header()
-                .map_err(|e| format!("unread: {}", class(&e)))?;
-            if header.decline_reason().is_some() {
-                return Err("declined by the reader".into());
+            let header = match reader.current_header() {
+                Ok(header) => header,
+                Err(e) => return unwritten(tally, format!("unread: {}", class(&e))),
+            };
+            source.get_or_insert(header.format());
+            if let Some(decline) = header.decline_reason() {
+                let reason = decline.reason();
+                let tiled = reason.contains("tile-compressed") || reason.contains("ZIMAGE");
+                tile |= tiled;
+                let kind = if tiled { "tile-compressed" } else { "other" };
+                match document.push_header(&header) {
+                    Err(e) if e.decline_class() == Some(decline.class()) => tally.count(format!(
+                        "positions declined, {kind}: push_header refuses as {}",
+                        class(&e)
+                    )),
+                    Err(e) => tally.failures.push(format!(
+                        "frame #{at}: push_header refuses a declined position as {}, not as \
+                         its decline",
+                        class(&e)
+                    )),
+                    Ok(()) => tally.failures.push(format!(
+                        "frame #{at}: push_header accepts a declined position"
+                    )),
+                }
+                continue;
             }
             let (Some(format), Some(w), Some(h), Some(c)) = (
                 header.sample_format(),
@@ -1279,21 +1388,28 @@ mod write {
                 header.height(),
                 header.channels(),
             ) else {
-                return Err("no format or geometry".into());
+                return unwritten(tally, "no format or geometry".into());
             };
             let len = w as usize * h as usize * c as usize;
-            if len.saturating_mul(format.bytes() as usize) > PIXEL_BUDGET {
-                return Err(format!("above the {PIXEL_BUDGET}-byte decode bound"));
+            if above > 0 || len.saturating_mul(format.bytes() as usize) > PIXEL_BUDGET {
+                if len.saturating_mul(format.bytes() as usize) > PIXEL_BUDGET {
+                    above += 1;
+                }
+                continue;
             }
-            document
-                .push_header(&header)
-                .map_err(|e| format!("push_header: {}", class(&e)))?;
+            if let Err(e) = document.push_header(&header) {
+                return unwritten(tally, format!("push_header: {}", class(&e)));
+            }
             // Every block-valued property fetched over the seekable source and put in place: the
             // image's own, and at the first image the document's.
             let last = document.images().len() - 1;
-            fetch(&mut reader, document.images_mut()[last].properties_mut())?;
-            if images.is_empty() {
-                fetch(&mut reader, document.properties_mut())?;
+            if let Err(why) = fetch(&mut reader, document.images_mut()[last].properties_mut()) {
+                return unwritten(tally, why);
+            }
+            if images.is_empty()
+                && let Err(why) = fetch(&mut reader, document.properties_mut())
+            {
+                return unwritten(tally, why);
             }
             let mut samples = Samples::zeroed(format, len);
             let mut ranges = Vec::new();
@@ -1305,7 +1421,7 @@ mod write {
                         ranges.push(chunk.range());
                     }
                     Ok(None) => break,
-                    Err(e) => return Err(format!("samples: {}", class(&e))),
+                    Err(e) => return unwritten(tally, format!("samples: {}", class(&e))),
                 }
             }
             images.push(Image {
@@ -1313,7 +1429,21 @@ mod write {
                 chunks: ranges,
             });
         }
-        Ok((document, images))
+        if tile {
+            tally.count(TILE_FILES);
+        }
+        if above > 0 {
+            tally.add(over_budget(), above);
+            return unwritten(tally, "a position above the decode bound".into());
+        }
+        match source {
+            Some(source) if !images.is_empty() => Some(Described {
+                source,
+                document,
+                images,
+            }),
+            _ => unwritten(tally, "no position the reader accepts".into()),
+        }
     }
 
     fn subject_kind(subject: Subject<'_>) -> &'static str {
@@ -1327,6 +1457,20 @@ mod write {
             Subject::Setting(_) => "setting",
             Subject::Document => "document",
             _ => "another subject",
+        }
+    }
+
+    /// A finding's effect, cause and subject kind, which is all of it a run prints.
+    fn label(f: &Finding) -> String {
+        let cause = f.cause().map_or("no cause".into(), |c| format!("{c:?}"));
+        format!("{:?} {cause} on {}", f.effect(), subject_kind(f.subject()))
+    }
+
+    fn lowercase(format: Format) -> &'static str {
+        match format {
+            Format::Fits => "fits",
+            Format::Xisf => "xisf",
+            _ => "another format",
         }
     }
 
@@ -1350,39 +1494,50 @@ mod write {
         }
     }
 
-    /// One lane of one frame: the plan, the verdict against the outcome on each sink kind, and
-    /// the reread against the plan's document.
+    /// One lane of one frame: the plan, the verdict against the outcome on each sink kind, the
+    /// reread against the plan's document, `fitsrs` over written FITS, and for a `Lenient`
+    /// same-format copy the guarantee of § Conformance.
     fn lane(
         tally: &mut Tally,
-        path: &Path,
-        document: &Document,
-        images: &[Image],
+        at: usize,
+        name: &str,
+        frame: &Described,
         options: &WriteOptions,
         sinks: &[bool],
+        guarantee: bool,
     ) {
-        let name = format!("{:?} {:?}", options.format, options.conformance).to_lowercase();
         let fail = |tally: &mut Tally, what: String| {
-            tally
-                .failures
-                .push(format!("{}: {name}: {what}", path.display()));
+            tally.failures.push(format!("frame #{at}: {name}: {what}"));
         };
-        let plan = options.plan(document);
-        for f in plan.report().findings() {
-            tally.count(format!(
-                "{name}: finding {:?} {:?} on {}",
-                f.effect(),
-                f.cause(),
-                subject_kind(f.subject())
-            ));
+        let plan = options.plan(&frame.document);
+        let findings = plan.report().findings();
+        for f in findings {
+            tally.count(format!("{name}: finding {}", label(f)));
+        }
+        // The guarantee: no refusal and no loss outside the list of what is still not carried,
+        // each loss counted by subject and cause.
+        if guarantee {
+            for f in findings {
+                let listed = match f.effect() {
+                    Effect::Refused => refusal_listed(&plan, f),
+                    Effect::NotWritten | Effect::Altered => loss_listed(options.format, f),
+                    _ => continue,
+                };
+                if listed {
+                    tally.count(format!("{name}: listed exception {}", label(f)));
+                } else {
+                    fail(tally, format!("no listed exception is a {}", label(f)));
+                }
+            }
         }
         let mut outputs = Vec::new();
         for &seekable in sinks {
-            let outcome = written(options.plan(document), images, seekable);
+            let outcome = written(options.plan(&frame.document), &frame.images, seekable);
             match (plan.is_refused(), outcome) {
                 (false, Ok(bytes)) => outputs.push(bytes),
                 (true, Err(e)) => {
                     let verdict = options
-                        .plan(document)
+                        .plan(&frame.document)
                         .require_lossless()
                         .expect_err("refused");
                     if class(&e) != class(&verdict) {
@@ -1399,26 +1554,48 @@ mod write {
                 (true, Ok(_)) => fail(tally, "refused, and the write succeeds".into()),
             }
         }
+        // The outcome counts: per frame, lossless or not, and what a frame loses or is refused
+        // for, each effect and cause once.
+        let causes: BTreeSet<String> = findings
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.effect(),
+                    Effect::Refused | Effect::NotWritten | Effect::Altered | Effect::Converted
+                )
+            })
+            .map(|f| {
+                let cause = f.cause().map_or("no cause".into(), |c| format!("{c:?}"));
+                format!("{:?} {cause}", f.effect())
+            })
+            .collect();
+        for cause in &causes {
+            tally.count(format!("{name}: frames with {cause}"));
+        }
         if plan.is_refused() {
-            tally.count(format!("{name}: refused"));
+            tally.count(format!("{name}: frames refused"));
             return;
         }
         let Some(bytes) = outputs.first() else {
-            tally.count(format!("{name}: not written"));
+            tally.count(format!("{name}: frames not written"));
             return;
         };
         if outputs.iter().any(|other| other != bytes) {
             fail(tally, "the sink kinds write different bytes".into());
         }
         tally.count(format!(
-            "{name}: written, {}",
+            "{name}: frames written, {}",
             if plan.is_lossless() {
                 "lossless"
             } else {
-                "with findings"
+                "with a loss"
             }
         ));
-        let natives: Vec<Native> = images.iter().map(|i| Native::from(&i.samples)).collect();
+        let natives: Vec<Native> = frame
+            .images
+            .iter()
+            .map(|i| Native::from(&i.samples))
+            .collect();
         let reports = plan.report().images();
         let diff = match options.format {
             Format::Fits => diff_fits(plan.document(), reports, bytes, &natives),
@@ -1438,7 +1615,7 @@ mod write {
                 let promised = if d.category.is_samples() {
                     plan.samples_lossless()
                 } else {
-                    plan.metadata_lossless() && d.loss == super::common::roundtrip::Loss::Lost
+                    plan.metadata_lossless() && d.loss == Loss::Lost
                 };
                 if promised {
                     fail(
@@ -1451,60 +1628,158 @@ mod write {
                 }
             }
         }
-    }
-
-    /// The format of a frame, by its extension.
-    fn own(path: &Path) -> Format {
-        let xisf = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("xisf") || e.eq_ignore_ascii_case("xisb"));
-        if xisf { Format::Xisf } else { Format::Fits }
-    }
-
-    pub(super) fn frame(path: &Path) -> Tally {
-        let mut tally = Tally::default();
-        let (document, images) = match describe(path) {
-            Ok(described) => described,
-            Err(label) => {
-                tally.count(format!("frames not written: {label}"));
-                return tally;
+        // *A copied block is lossless*: a block-valued property of the plan's document that no
+        // difference addresses rereads with its identifier, type, format, comment, dimensions,
+        // byte order and bytes.
+        let scopes = std::iter::once((None, plan.document().properties())).chain(
+            plan.document()
+                .images()
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (Some(i), s.properties())),
+        );
+        for (scope, list) in scopes {
+            for (position, p) in list.iter().enumerate() {
+                if p.value().as_bytes().is_none() {
+                    continue;
+                }
+                let differs = diff
+                    .iter()
+                    .any(|d| d.address == Address::Property(scope, position));
+                if differs {
+                    tally.count(format!("{name}: property blocks not carried"));
+                } else {
+                    tally.count(blocks_equal(name));
+                }
             }
+        }
+        // The flip on an XISF target: a signed 16-bit image under its Table 11 pair is stored
+        // unsigned, and the diff has compared the flipped integers. `fitsrs` grades the other
+        // direction.
+        if options.format == Format::Fits {
+            independent(tally, at, name, bytes, &natives);
+        } else {
+            let pair = Some(Scaling::Fits {
+                bscale: 1.0,
+                bzero: 32768.0,
+            });
+            let specs = plan.document().images().iter().zip(&natives).enumerate();
+            for (i, (spec, native)) in specs {
+                let compared = !diff.iter().any(|d| d.address == Address::Samples(i));
+                if native.format() == SampleFormat::I16 && spec.scaling() == pair && compared {
+                    tally.count(flipped(name));
+                }
+            }
+        }
+    }
+
+    /// *Differential FITS check, for writing*, on a corpus frame: `fitsrs` reads every image
+    /// the writer wrote as the stored samples, the flipped integers for an unsigned one.
+    fn independent(tally: &mut Tally, at: usize, name: &str, bytes: &[u8], natives: &[Native]) {
+        let fail = |tally: &mut Tally, what: &str| {
+            tally
+                .failures
+                .push(format!("frame #{at}: {name}: fitsrs {what}"));
         };
-        tally.count("frames described");
+        let seen = match fitsrs_hdus(bytes) {
+            Ok(seen) => seen,
+            Err(_) => return fail(tally, "refuses the file"),
+        };
+        // A data-less primary holds no image of the document.
+        let data: Vec<_> = seen.iter().filter(|s| s.length > 0).collect();
+        if data.len() != natives.len() {
+            return fail(tally, "sees another image count");
+        }
+        for (seen, native) in data.iter().zip(natives) {
+            if seen.samples != stored(native) {
+                return fail(tally, "reads other samples");
+            }
+            if native.format() == SampleFormat::U16 {
+                tally.count(flipped(name));
+            }
+        }
+        tally.count(format!("{name}: fitsrs reads every image as written"));
+    }
+
+    pub(super) fn frame(path: &Path, at: usize) -> Tally {
+        let mut tally = Tally::default();
+        let spread = at.is_multiple_of(SPREAD);
+        let Some(frame) = describe(path, at, &mut tally) else {
+            let above = tally.get(&over_budget());
+            if spread && above > 0 {
+                tally.add(spread_over_budget(), above);
+            }
+            return tally;
+        };
+        tally.count(DESCRIBED);
+        tally.count(format!("{DESCRIBED}: {}", lowercase(frame.source)));
+        let blocks = std::iter::once(frame.document.properties())
+            .chain(frame.document.images().iter().map(|s| s.properties()))
+            .flatten()
+            .filter(|p| p.value().as_bytes().is_some())
+            .count();
+        tally.add(FETCHED, blocks);
         let options = |format, conformance| {
             WriteOptions::new(format)
                 .with_conformance(conformance)
                 .with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         };
+        let compiled = |target| match target {
+            Format::Fits => cfg!(feature = "fits"),
+            _ => cfg!(feature = "xisf"),
+        };
         for target in [Format::Fits, Format::Xisf] {
-            if (target == Format::Fits && !cfg!(feature = "fits"))
-                || (target == Format::Xisf && !cfg!(feature = "xisf"))
-            {
+            if !compiled(target) {
                 continue;
             }
+            let direction = format!("{}->{}", lowercase(frame.source), lowercase(target));
+            // Every frame to both targets uncompressed under `Strict` on both sink kinds, and
+            // under `Lenient` on one, which for its own format is the same-format guarantee.
             let strict = options(target, Conformance::Strict);
+            let name = format!("{direction} strict");
             lane(
                 &mut tally,
-                path,
-                &document,
-                &images,
+                at,
+                &name,
+                &frame,
                 &strict,
                 &[false, true],
+                false,
             );
-            if target == own(path) {
-                let lenient = options(target, Conformance::Lenient);
-                lane(&mut tally, path, &document, &images, &lenient, &[false]);
+            let lenient = options(target, Conformance::Lenient);
+            let name = format!("{direction} lenient");
+            let guarantee = target == frame.source;
+            lane(&mut tally, at, &name, &frame, &lenient, &[false], guarantee);
+        }
+        if spread && compiled(Format::Xisf) {
+            tally.count(SPREAD_FRAMES);
+            let direction = format!("{}->xisf", lowercase(frame.source));
+            for (codec, shuffle) in CODINGS {
+                let coded = options(Format::Xisf, Conformance::Strict)
+                    .with_compression(Compression::new(codec).with_shuffle(shuffle));
+                let shuffled = if shuffle { "+sh" } else { "" };
+                let name = format!("{direction} strict, codec set {codec:?}{shuffled}");
+                lane(&mut tally, at, &name, &frame, &coded, &[true], false);
+            }
+            for digest in DIGESTS {
+                let summed = options(Format::Xisf, Conformance::Strict).with_checksum(digest);
+                let name = format!("{direction} strict, checksum set {digest:?}");
+                lane(&mut tally, at, &name, &frame, &summed, &[true], false);
             }
         }
         tally
     }
 
-    /// *Corpus round trips write to memory* and *Corpus runs print counts, never text*: every
-    /// frame, its property blocks fetched and placed, copied uncompressed to both targets under
-    /// `Strict` on both sink kinds and to its own format under `Lenient`, written in the reader's
-    /// chunks into memory, the verdict asserted against the outcome and the reread compared by
-    /// the comparison rules.
+    /// *Corpus round trips write to memory* and *Corpus runs print counts, never text*, over
+    /// § Local corpus validation's write checks: every frame, its property blocks fetched and
+    /// placed, copied uncompressed to both targets under `Strict` on both sink kinds and under
+    /// `Lenient`, written in the reader's chunks into memory, the verdict asserted against the
+    /// outcome and the reread compared by the comparison rules, written FITS read by `fitsrs`.
+    /// A same-format `Lenient` copy is held to criterion 58, *A same-format copy drops nothing
+    /// but the listed exceptions*. Every block-valued property is copied and reread, grading *A
+    /// copied block is lossless* over the corpus's 2,052. A spread of frames is written under
+    /// the codec and checksum sets, the positions of the spread above the decode bound counted.
+    /// Every tile-compressed file is counted where `push_header` refuses it.
     #[test]
     #[ignore = "needs ASTROFRAME_CORPUS"]
     fn every_frame_copies_as_its_plan_says() {
@@ -1513,9 +1788,18 @@ mod write {
             return;
         };
         let files = frames_under(&root);
-        println!("copying {} files across {} workers", files.len(), workers());
+        println!(
+            "copying {} files across {} workers, the codec sets over one in {SPREAD}",
+            files.len(),
+            workers()
+        );
         let mut tally = Tally::default();
-        for (_, frame) in queue(&files, frame) {
+        let at = |p: &Path| {
+            files
+                .binary_search_by(|f| f.as_path().cmp(p))
+                .expect("walked")
+        };
+        for (_, frame) in queue(&files, |p| frame(p, at(p))) {
             tally.merge(frame);
         }
         for (label, count) in &tally.counts {
@@ -1523,60 +1807,185 @@ mod write {
         }
         assert!(
             tally.failures.is_empty(),
-            "{} failure(s):\n{}",
+            "{} failure(s), by frame index in the sorted walk:\n{}",
             tally.failures.len(),
             tally.failures.join("\n")
         );
         assert!(
-            tally.counts.get("frames described").is_some_and(|&n| n > 0),
+            tally.get(DESCRIBED) > 0,
             "no frame described; is the corpus laid out as expected?"
         );
+        if cfg!(feature = "xisf") {
+            let census = the_documented_census().properties;
+            assert_eq!(tally.get(FETCHED), census, "property blocks fetched");
+            assert_eq!(
+                tally.get(&blocks_equal("xisf->xisf lenient")),
+                census,
+                "property blocks a same-format Lenient copy rereads equal"
+            );
+            assert!(
+                tally.get(SPREAD_FRAMES) > 0,
+                "no frame of the spread written"
+            );
+        }
+        if cfg!(feature = "fits") {
+            let flips: usize = tally
+                .counts
+                .iter()
+                .filter(|(label, _)| label.ends_with(&flipped("")))
+                .map(|(_, n)| n)
+                .sum();
+            assert!(flips > 0, "no image exercises the flip under fitsrs");
+            assert!(tally.get(TILE_FILES) > 0, "no tile-compressed file met");
+        }
     }
 }
 
-/// *Corpus runs print counts, never text*, held to the write sweep over two synthetic frames
-/// whose every value is a sentinel, written to a temporary directory and removed: no label the
-/// sweep counts and no failure it records quotes one, though the findings that would carry them
-/// are there.
+/// *Corpus runs print counts, never text*, held to the write sweep over synthetic frames whose
+/// every value is a sentinel, written to a temporary directory whose path holds one and
+/// removed: no label the sweep counts and no failure it records quotes one, though the findings
+/// that would carry them are there. The frames hold what the sweep counts: a signed 16-bit FITS
+/// image under its Table 11 pair, a tile-compressed one, and XISF units with property blocks in
+/// `Metadata` and on an image.
 #[cfg(all(feature = "write", feature = "fits", feature = "xisf"))]
 #[test]
 fn the_write_sweep_counts_and_quotes_nothing() {
-    let dir = std::env::temp_dir().join(format!("astroframe-corpus-write-{}", std::process::id()));
+    use common::xisf::{PropertyBlock, Stored};
+    let dir = std::env::temp_dir().join(format!(
+        "astroframe-corpus-write-SENTINEL-PATH-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("a temporary directory");
     let fits = common::file(&[common::Hdu::primary()
         .image_2d(16, 2, 1)
         .card("BZERO", "32768")
+        .card("NAXIS3", "2")
         .card("OBJECT", "'SENTINEL-OBJECT'")
         .card("LAT-OBS", "'SENTINEL-SITE'")
         .commentary("HISTORY", "SENTINEL-HISTORY")
         .data_i16(&[-1, 1])]);
-    let template = concat!(
-        r#"<Image geometry="2:1:1" sampleFormat="UInt16" id="SENTINEL-ID" {loc}>"#,
+    let tiled = common::file(&[
+        common::Hdu::primary()
+            .card("BITPIX", "8")
+            .card("NAXIS", "0")
+            .card("OBJECT", "'SENTINEL-OBJECT'"),
+        common::Hdu::extension("BINTABLE")
+            .card("BITPIX", "8")
+            .card("NAXIS", "2")
+            .card("NAXIS1", "12")
+            .card("NAXIS2", "2")
+            .card("PCOUNT", "0")
+            .card("GCOUNT", "1")
+            .card("ZIMAGE", "T")
+            .card("ZBITPIX", "16")
+            .card("ZNAXIS", "2")
+            .card("ZNAXIS1", "6")
+            .card("ZNAXIS2", "4")
+            .data(vec![0u8; 24]),
+    ]);
+    let children = concat!(
         r#"<Property id="Observation:Location:Name" type="String">SENTINEL-PROPERTY</Property>"#,
         r#"<FITSKeyword name="SENTINEL" value="'SENTINEL-KEYWORD'" comment="SENTINEL-COMMENT"/>"#,
-        r#"</Image>"#
     );
     let xisf = common::xisf::Unit::new()
         .xml(concat!(
             r#"<Metadata><Property id="Observation:Site:Name" type="String">SENTINEL-METADATA</Property>"#,
-            r#"<Property id="Sentinel:Count" type="Int32" value="SENTINEL-NUMBER"/></Metadata>"#
+            r#"<Property id="Sentinel:Count" type="Int32" value="SENTINEL-NUMBER"/>"#,
+            r#"<Property id="Sentinel:Solution" type="F64Vector" length="1" location="inline:hex">0000000000000840</Property>"#,
+            r#"</Metadata>"#
         ))
-        .attached(template, [1u16, 2].iter().flat_map(|v| v.to_le_bytes()).collect())
+        .image_with_children(
+            r#"geometry="2:1:1" sampleFormat="UInt16" id="SENTINEL-ID""#,
+            children,
+            [1u16, 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            &[PropertyBlock::new(
+                r#"id="Sentinel:Matrix" type="F64Matrix" rows="1" columns="1""#,
+                b"SENTINEL",
+                Stored::Attachment,
+            )],
+        )
         .build();
-    let paths = [dir.join("a.fits"), dir.join("b.xisf")];
-    std::fs::write(&paths[0], fits).expect("written");
-    std::fs::write(&paths[1], xisf).expect("written");
-    let tallies: Vec<_> = paths.iter().map(|p| write::frame(p)).collect();
+    // A unit `Strict` writes whole: its blocks reread from a copy under either value.
+    let blocks = common::xisf::Unit::new()
+        .image_with_properties(
+            r#"geometry="2:1:1" sampleFormat="UInt16""#,
+            [1u16, 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            &[
+                PropertyBlock::new(
+                    r#"id="Sentinel:Solution" type="F64Vector" length="1""#,
+                    &3f64.to_le_bytes(),
+                    Stored::InlineHex,
+                ),
+                PropertyBlock::new(
+                    r#"id="Sentinel:Matrix" type="F64Matrix" rows="1" columns="1""#,
+                    b"SENTINEL",
+                    Stored::Attachment,
+                ),
+            ],
+        )
+        .build();
+    let frames = [fits, xisf, tiled, blocks];
+    let names = ["a.fits", "b.xisf", "c.fits", "d.xisf"];
+    let paths: Vec<_> = names.iter().map(|n| dir.join(n)).collect();
+    for (path, frame) in paths.iter().zip(frames) {
+        std::fs::write(path, frame).expect("written");
+    }
+    let tallies: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| write::frame(p, i))
+        .collect();
     std::fs::remove_dir_all(&dir).expect("removed");
     for tally in &tallies {
-        assert!(
-            tally.counts.contains_key("frames described"),
-            "{:?}",
-            tally.counts
-        );
-        assert!(tally.counts.keys().any(|k| k.contains("finding")));
+        assert!(tally.failures.is_empty(), "{:?}", tally.failures);
         for text in tally.counts.keys().chain(&tally.failures) {
             assert!(!text.contains("SENTINEL"), "{text}");
         }
     }
+    let [fits, xisf, tiled, blocks] = &tallies[..] else {
+        unreachable!()
+    };
+    // The FITS frame: described, written to both targets with findings counted, the flip
+    // compared on the XISF copies, and, as frame 0, under the codec and checksum sets.
+    assert_eq!(fits.get(write::DESCRIBED), 1, "{:?}", fits.counts);
+    assert!(fits.counts.keys().any(|k| k.contains("finding")));
+    let listed = "fits->fits lenient: listed exception NotWritten WriterOwned on keyword";
+    assert_eq!(fits.get(listed), 1, "{:#?}", fits.counts);
+    assert_eq!(
+        fits.get(&write::flipped("fits->xisf strict")),
+        1,
+        "{:#?}",
+        fits.counts
+    );
+    assert_eq!(fits.get(&write::flipped("fits->xisf lenient")), 1);
+    assert_eq!(fits.get(write::SPREAD_FRAMES), 1);
+    assert_eq!(
+        fits.counts
+            .keys()
+            .filter(|k| k.contains("codec set") && k.contains("frames written"))
+            .count(),
+        4 + 2 * usize::from(cfg!(feature = "libzstd")),
+        "{:?}",
+        fits.counts
+    );
+    // The XISF frames: their two blocks fetched, and each reread equal from a same-format copy
+    // under either value that writes it; FITS has no form for a property. An unsigned image is
+    // read through the flip by `fitsrs` from the FITS copy.
+    assert_eq!(xisf.get(write::DESCRIBED), 1, "{:?}", xisf.counts);
+    assert_eq!(xisf.get(write::FETCHED), 2);
+    assert_eq!(xisf.get(&write::blocks_equal("xisf->xisf lenient")), 2);
+    assert_eq!(xisf.get(&write::blocks_equal("xisf->fits strict")), 0);
+    assert_eq!(xisf.get(write::SPREAD_FRAMES), 0);
+    assert_eq!(xisf.get(&write::flipped("xisf->fits strict")), 1);
+    assert_eq!(blocks.get(write::FETCHED), 2, "{:?}", blocks.counts);
+    assert_eq!(
+        blocks.get(&write::blocks_equal("xisf->xisf strict")),
+        2,
+        "{:#?}",
+        blocks.counts
+    );
+    assert_eq!(blocks.get(&write::blocks_equal("xisf->xisf lenient")), 2);
+    // The tile-compressed frame: its position refused by `push_header`, counted, not written.
+    assert_eq!(tiled.get(write::TILE_FILES), 1, "{:#?}", tiled.counts);
+    assert_eq!(tiled.get(write::DESCRIBED), 0);
 }
