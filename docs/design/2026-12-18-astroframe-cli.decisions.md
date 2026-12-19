@@ -11,3 +11,11 @@
 | 9 | AUR builds from source under the plain name | design | A `-bin` package can be added beside it |
 | 10 | The tap credential is a deploy key on the tap repository | design | Scoped to one repository; `asiair-commander` already uses deploy keys |
 | 11 | No ` (astroframe …)` suffix on the creator application | design | The library always writes its own name and version as `XISF:CreatorModule` |
+| 12 | Wildcards expand through the `glob` crate, on FRAME arguments only, quoted or not; brackets are literal | implement, step 2 | `wild` also expands option values and reads `M31 [1].fits` as a pattern; no Windows name can hold `*` or `?` |
+| 13 | `--version` prints `astroframe 0.1.0 (library 0.5.1)`, the library's read back from a 1-pixel XISF written to memory | implement, step 2 | The library exposes no version |
+| 14 | The tests include the library's fixtures by path, and the published package leaves the tests out | implement, step 2 | No second copy of the fixtures |
+| 15 | `cli/` holds copies of the licence files, compared with the originals in CI | implement, step 2 | A package cannot reach above its manifest |
+| 16 | The `cli` lane lists the package and does not build it | implement, step 2 | Building resolves the library from crates.io, which fails beside an unreleased library change; the release does build it |
+| 17 | `ffi/tools/compare-convert.sh` runs the command without zstd, compares usage errors by status, and takes out the creator's length | implement, step 2 | The C++ build has no zstd encoder, and the wording is clap's |
+| 18 | `-nq` and `-oFILE` are accepted, an empty option value is a usage error, and `-` is refused even after `--` | implement, step 2 | clap's conventions; standard input is never a frame |
+| 19 | A closed standard output stops the run with status 3 | implement, step 3 | It is the operating system failing; the example panicked |
