@@ -541,19 +541,7 @@ jobs:
       # The library, the C interface and the command are released together, and the last two carry a
       # copy of the first. Raising only some of the versions would leave users of the others behind.
       - name: One version for everything that is released
-        run: |
-          set -eu
-          library="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          ffi="$(grep -m1 '^version' ffi/Cargo.toml | cut -d'"' -f2)"
-          cli="$(grep -m1 '^version' cli/Cargo.toml | cut -d'"' -f2)"
-          requires="$(sed -n 's/^astroframe = { version = "\([^"]*\)".*/\1/p' cli/Cargo.toml)"
-          echo "library $library, ffi $ffi, cli $cli, which requires $requires"
-          [ -n "$library" ] && [ "$ffi" = "$library" ] && [ "$cli" = "$library" ] \
-            && [ "$requires" = "=$library" ] || {
-            echo "Cargo.toml, ffi/Cargo.toml and cli/Cargo.toml must have one version, and" >&2
-            echo "cli/Cargo.toml must require exactly that one of the library" >&2
-            exit 1
-          }
+        run: python3 tools/bump-version.py --check
       - name: Criteria that are greps
         run: |
           set -eu

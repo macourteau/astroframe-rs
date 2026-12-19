@@ -44,11 +44,11 @@ breaking. A change to the bytes alone, to `Finding::detail` or any text, or to a
 `Residency::bytes` figure is not.
 
 **The library, the C interface and the command have one version, and every release is of all three.**
-Users then have one number to compare. A bump raises `version` in `Cargo.toml`, `ffi/Cargo.toml` and
-`cli/Cargo.toml`, and the version `cli/Cargo.toml` requires of the library, which is exactly that one
-(`=`). CI's `greps` job fails when one was left out. Four lockfiles record it as well: run
-`cargo update -w` at the root and in `ffi/`, `cli/` and `fuzz/`. The `ffi`, `cli` and `msrv` lanes fail
-on a stale one.
+Users then have one number to compare. Raise it with `tools/bump-version.py VERSION`, which writes the
+three manifests, the version `cli/Cargo.toml` requires of the library (exactly that one, `=`), the
+README's dependency line and the four lockfiles, and dates the changelog's `Unreleased` entry. CI's
+`greps` job runs it with `--check` and fails when a place was left out, and the `ffi`, `cli` and
+`msrv` lanes fail on a stale lockfile.
 
 So a fix to one of the three, or to a dependency that only its packages carry, is a release of all,
 and a breaking change to one is a breaking version of all. `cli/README.md` says what is breaking in
