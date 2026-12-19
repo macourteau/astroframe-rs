@@ -1,27 +1,64 @@
 #!/usr/bin/env bash
 #
-# Run the Rust converter and the C++ one over the same inputs and options, and fail on any
-# difference in exit status, standard output, standard error or written bytes. Only the XISF
-# creation time, read from the clock, is masked.
+# Run `astroframe convert` and the C++ converter over the same inputs and options, and fail on any
+# difference in exit status, standard output, standard error or written bytes, except these:
+#
+#   - the XISF creation time, read from the clock
+#   - the application an XISF file says created it: `astroframe-cli VERSION` from the command,
+#     the library's own `astroframe VERSION` from the C++ one. The two texts differ in length, so
+#     the header's length is taken out of each number that includes it: the positions of the
+#     blocks, the size of the file and the memory needed
+#   - the wording of a usage error, which the command leaves to its argument parser
 #
 #     tools/compare-convert.sh FRAME...
+#
+# Build the command without its zstd encoder, which the C++ build leaves out as well:
+#
+#     cargo build --release --locked --no-default-features --manifest-path cli/Cargo.toml
 #
 # Outputs go to a scratch directory and are deleted as soon as they are compared.
 
 set -euo pipefail
 ffi="$(cd "$(dirname "$0")/.." && pwd)"
-rust="$ffi/../target/release/examples/convert"
+rust="$ffi/../cli/target/release/astroframe"
 cpp="$ffi/build/convert"
+# `astroframe 0.1.0 (library 0.5.1)`
+read -r _ version _ library <<<"$("$rust" --version)"
+rust_creator="astroframe-cli $version"
+cpp_creator="astroframe ${library%)}"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 same=0 differ=0 wrote=0
 statuses=()
 
+# A written file with what may differ taken out. An XISF file that does not name its own side's
+# creator keeps the name it has, and so differs.
 mask() {
-    case "$1" in
-    *.xisf) LC_ALL=C perl -0777 -pe 's/(XISF:CreationTime"[^>]*value=")[^"]*/$1/' "$1" ;;
-    *) cat "$1" ;;
+    local creator="$1" file="$2"
+    case "$file" in
+    *.xisf) LC_ALL=C creator="$creator" perl -0777 -ne '
+        my $length = unpack "V", substr($_, 8, 4);
+        my $blocks = 16 + $length;
+        my $header = substr $_, 16, $length;
+        $header =~ s/(XISF:CreationTime"[^>]*value=")[^"]*/$1/;
+        $header =~ s/(XISF:CreatorApplication" type="String">)\Q$ENV{creator}\E</$1</;
+        $header =~ s/(location="attachment:)(\d+)/$1 . "+" . ($2 - $blocks)/ge;
+        print substr($_, 0, 8), substr($_, 12, 4), $header, substr($_, $blocks)' "$file" ;;
+    *) cat "$file" ;;
     esac
+}
+
+# What one side printed, without the length of the header of the XISF file it wrote. A refused plan
+# for XISF writes none and still prints the memory, which holds the creator's text.
+said() {
+    local side="$1" creator="$2" length=0 file
+    if grep -q ': plan for XISF$' "$scratch/$side.out"; then length="${#creator}"; fi
+    for file in "$scratch/$side/files"/*.xisf; do
+        [ -e "$file" ] && length="$(perl -0777 -ne 'print unpack "V", substr($_, 8, 4)' "$file")"
+    done
+    length="$length" perl -pe '
+        s/(converted, |bytes: |at most )(\d+)(?= bytes| \})/$1 . ($2 - $ENV{length})/ge' \
+        "$scratch/$side.out"
 }
 
 compare() {
@@ -29,26 +66,33 @@ compare() {
     rm -rf "$scratch/out" "$scratch"/{rust,cpp}
     for side in rust cpp; do
         mkdir -p "$scratch/out" "$scratch/$side"
-        local s=0
-        "${!side}" "$@" --out-dir "$scratch/out" >"$scratch/$side.out" 2>"$scratch/$side.err" || s=$?
+        local s=0 command=("$cpp")
+        if [ "$side" = rust ]; then command=("$rust" convert); fi
+        "${command[@]}" "$@" --out-dir "$scratch/out" \
+            >"$scratch/$side.out" 2>"$scratch/$side.err" || s=$?
         status+=("$s")
         mv "$scratch/out" "$scratch/$side/files"
     done
     statuses+=("${status[0]}")
     [ "${status[0]}" = "${status[1]}" ] || ok=0
-    cmp -s "$scratch/rust.out" "$scratch/cpp.out" || ok=0
-    cmp -s "$scratch/rust.err" "$scratch/cpp.err" || ok=0
+    cmp -s <(said rust "$rust_creator") <(said cpp "$cpp_creator") || ok=0
+    if [ "${status[*]}" = "2 2" ]; then
+        [ -s "$scratch/rust.err" ] && [ -s "$scratch/cpp.err" ] || ok=0
+    else
+        cmp -s "$scratch/rust.err" "$scratch/cpp.err" || ok=0
+    fi
     [ "$(ls -A "$scratch/rust/files")" = "$(ls -A "$scratch/cpp/files")" ] || ok=0
     local f
     for f in "$scratch/rust/files"/*; do
         [ -e "$f" ] || continue
         wrote=$((wrote + 1))
-        cmp -s <(mask "$f") <(mask "$scratch/cpp/files/${f##*/}") || ok=0
+        cmp -s <(mask "$rust_creator" "$f") \
+            <(mask "$cpp_creator" "$scratch/cpp/files/${f##*/}") || ok=0
     done
     if [ "$ok" -eq 1 ]; then same=$((same + 1)); else
         differ=$((differ + 1))
         echo "DIFFER (exit ${status[*]}): convert $*" >&2
-        diff "$scratch/rust.out" "$scratch/cpp.out" | head -6 >&2 || true
+        diff <(said rust "$rust_creator") <(said cpp "$cpp_creator") | head -6 >&2 || true
         diff "$scratch/rust.err" "$scratch/cpp.err" | head -6 >&2 || true
     fi
 }

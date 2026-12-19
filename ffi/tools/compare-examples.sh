@@ -2,7 +2,8 @@
 #
 # Run the Rust examples and the C++ ones over the same inputs, and fail on any difference in exit
 # status, standard output or written bytes. Standard error is the wording of a refusal, which the
-# two are free to phrase apart. `compare-convert.sh` does the same for `convert`.
+# two are free to phrase apart. `compare-convert.sh` compares the C++ converter with
+# `astroframe convert`.
 #
 #     tools/compare-examples.sh FRAME...
 #

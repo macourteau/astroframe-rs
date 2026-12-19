@@ -1,0 +1,48 @@
+[package]
+name = "astroframe-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Command-line converter between FITS and XISF astronomical image frames"
+repository = "https://github.com/macourteau/astroframe-rs"
+keywords = ["fits", "xisf", "astronomy", "astrophotography", "cli"]
+categories = ["command-line-utilities", "science"]
+readme = "README.md"
+# The tests build their frames with the library's fixtures, in `../tests/common`, which no package
+# of this crate can hold.
+include = ["/src", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+# Kept out of the library's workspace, so that neither the argument parser nor libzstd's C code
+# enters the library's dependency graph or lockfile.
+[workspace]
+
+[[bin]]
+name = "astroframe"
+path = "src/main.rs"
+
+[features]
+default = ["zstd"]
+# Writing zstd, which compiles libzstd from C. Reading it needs nothing.
+zstd = ["astroframe/libzstd"]
+
+# The version is what a package from crates.io builds against, the path what a checkout does.
+[dependencies]
+astroframe = { version = "0.5.1", path = ".." }
+clap = { version = "4.6", features = ["derive"] }
+
+# Windows shells leave wildcards to the program.
+[target.'cfg(windows)'.dependencies]
+glob = "0.3.4"
+
+[dev-dependencies]
+# The expansion is compiled, and its unit tests run, on every system.
+glob = "0.3.4"
+# What the library's fixtures in `../tests/common` use, at the versions `../Cargo.toml` names.
+fitsrs = "0.4.1"
+flate2 = "1.1"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+sha1 = "0.11"
+sha2 = "0.11"
+sha3 = "0.12"

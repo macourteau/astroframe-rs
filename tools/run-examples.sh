@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Run every example against real frames and check that each one exits cleanly.
+# Run every example, and `astroframe convert`, against real frames and check that each one exits
+# cleanly.
 #
 # CI compiles the examples with `-D warnings`, which is a contract on the public surface and
 # nothing else: an example can compile and still be wrong the moment it meets a file. Running
@@ -15,11 +16,13 @@
 #
 #     tools/run-examples.sh --synthetic
 #
-# The half CI runs, with no variable and no frame: the writing examples that take none, then the
-# converter tool over files they wrote, graded by exit status as below. It builds the default
-# feature set, writes only into a scratch directory removed on exit, and compares no output
-# bytes: the frames are synthetic gradients with invented keywords, and written bytes are not
-# API. The variable is not read in this mode, set or not.
+# The half CI runs, with no variable and no frame: the writing examples that take none, then
+# `astroframe convert` over files they wrote, graded by exit status as below. It builds the
+# default feature sets, writes only into a scratch directory removed on exit, and compares no
+# output bytes: the frames are synthetic gradients with invented keywords, and written bytes are
+# not API. The variable is not read in this mode, set or not.
+#
+# Both modes build the command in `cli/`, whose zstd encoder needs a C compiler.
 #
 # What counts as clean
 # --------------------
@@ -81,11 +84,15 @@ frames=
 # are a few hundred bytes, and the debug profile is the one the `build` job has already compiled.
 if [ "$synthetic" -eq 1 ]; then
     cargo build --locked --examples --manifest-path "$root/Cargo.toml"
-    examples="${CARGO_TARGET_DIR:-$root/target}/debug/examples"
+    cargo build --locked --manifest-path "$root/cli/Cargo.toml"
+    profile=debug
 else
     cargo build --release --locked --examples --manifest-path "$root/Cargo.toml"
-    examples="${CARGO_TARGET_DIR:-$root/target}/release/examples"
+    cargo build --release --locked --manifest-path "$root/cli/Cargo.toml"
+    profile=release
 fi
+examples="${CARGO_TARGET_DIR:-$root/target}/$profile/examples"
+convert=("${CARGO_TARGET_DIR:-$root/cli/target}/$profile/astroframe" convert)
 
 # Where the examples that write put their output, and the list of frames. Removed on any way out.
 scratch="$(mktemp -d)"
@@ -129,15 +136,15 @@ tally() {
     broke=0
 }
 
-# An example that builds what it writes takes no frame, and its first argument is an output
-# stem, which a corpus path must never be: the sweep above would write beside the frame. It runs
-# once, into the scratch directory. A refusal is no pass here, since nothing in it is a frame
-# that could be refused: the row fails unless the exit status is 0.
+# Run one command, once: an example that builds what it writes, or the converter over what those
+# wrote. Such an example takes no frame, and its first argument is an output stem, which a corpus
+# path must never be: the sweep above would write beside the frame. A refusal is no pass here,
+# since nothing in it is a frame that could be refused: the row fails unless the exit status is 0.
 run_alone() {
-    local label="$1" example="$2"
-    shift 2
+    local label="$1"
+    shift
     local status=0 output
-    output="$("$examples/$example" "$@" 2>&1 </dev/null)" || status=$?
+    output="$("$@" 2>&1 </dev/null)" || status=$?
     record "$status" "$label" "$scratch" "$output"
     tally "$label"
 }
@@ -191,7 +198,7 @@ write_signed_fits() {
     head -c "$((2880 - 128))" /dev/zero >>"$path"
 }
 
-# `--synthetic`: the examples that take no frame, then the converter tool over what they wrote.
+# `--synthetic`: the examples that take no frame, then the converter over what they wrote.
 # Every row is graded by exit status. Nothing here reads a real frame or compares a byte against
 # a reference; the test suite owns bit identity.
 run_synthetic() {
@@ -199,28 +206,27 @@ run_synthetic() {
     mkdir -p "$written/08" "$written/12" "$written/13" "$chain"/{xisf,fits,pair,lossy,dry,empty}
 
     # Step 1: the writing examples that take no frame.
-    run_alone "08_write_image" 08_write_image "$written/08/out"
-    run_alone "09_lossless_query" 09_lossless_query
-    run_alone "12_multi_image" 12_multi_image "$written/12/out"
-    run_alone "13_xisf_codecs" 13_xisf_codecs "$written/13/out"
-    run_alone "14_sample_hooks" 14_sample_hooks
+    run_alone "08_write_image" "$examples/08_write_image" "$written/08/out"
+    run_alone "09_lossless_query" "$examples/09_lossless_query"
+    run_alone "12_multi_image" "$examples/12_multi_image" "$written/12/out"
+    run_alone "13_xisf_codecs" "$examples/13_xisf_codecs" "$written/13/out"
+    run_alone "14_sample_hooks" "$examples/14_sample_hooks"
 
-    # Step 2: the converter tool, to the other format and back, over a pair of multi-image files,
+    # Step 2: the converter, to the other format and back, over a pair of multi-image files,
     # and over a signed frame that only `--lossy` can write.
     write_signed_fits "$written/signed.fits"
-    local convert="$examples/convert"
-    run_alone "convert fits -> xisf zlib+sh sha-1" convert "$written/08/out.fits" -q \
+    run_alone "convert fits -> xisf zlib+sh sha-1" "${convert[@]}" "$written/08/out.fits" -q \
         --to xisf --codec zlib --shuffle --checksum sha-1 --out-dir "$chain/xisf"
-    run_alone "convert xisf -> fits" convert "$chain/xisf/out.xisf" -q \
+    run_alone "convert xisf -> fits" "${convert[@]}" "$chain/xisf/out.xisf" -q \
         --to fits --out-dir "$chain/fits"
-    run_alone "convert the multi-image pair" convert "$written/12/out_xisf.xisf" \
+    run_alone "convert the multi-image pair" "${convert[@]}" "$written/12/out_xisf.xisf" \
         "$written/12/out_fits_keywords_Extensions.fits" -q --to fits --out-dir "$chain/pair"
-    run_alone "convert signed 16-bit --lossy float32" convert "$written/signed.fits" -q \
+    run_alone "convert signed 16-bit --lossy float32" "${convert[@]}" "$written/signed.fits" -q \
         --to xisf --lossy float32 --out-dir "$chain/lossy"
 
     # Step 3: the exit statuses, on purpose.
     before="$(cksum <"$chain/xisf/out.xisf")"
-    expect 1 "a repeat without --force" "$convert" "$written/08/out.fits" -q \
+    expect 1 "a repeat without --force" "${convert[@]}" "$written/08/out.fits" -q \
         --to xisf --codec zlib --shuffle --checksum sha-1 --out-dir "$chain/xisf"
     again="$(cksum <"$chain/xisf/out.xisf")"
     if [ "$before" = "$again" ]; then passed=$((passed + 1)); else
@@ -228,21 +234,21 @@ run_synthetic() {
         broke=$((broke + 1))
     fi
     tally "convert repeat, no --force"
-    expect 0 "--dry-run" "$convert" "$written/08/out.fits" -q --dry-run --to xisf \
+    expect 0 "--dry-run" "${convert[@]}" "$written/08/out.fits" -q --dry-run --to xisf \
         --out-dir "$chain/dry"
     expect_empty "--dry-run" "$chain/dry"
     tally "convert --dry-run"
-    expect 1 "--dry-run --strict over a loss" "$convert" "$written/12/out_xisf.xisf" -q \
+    expect 1 "--dry-run --strict over a loss" "${convert[@]}" "$written/12/out_xisf.xisf" -q \
         --dry-run --strict --to fits --out-dir "$chain/dry"
     expect_empty "--dry-run --strict" "$chain/dry"
     tally "convert --dry-run --strict, a loss"
-    expect 2 "--strict --lossy float32" "$convert" "$written/08/out.fits" -q \
+    expect 2 "--strict --lossy float32" "${convert[@]}" "$written/08/out.fits" -q \
         --strict --lossy float32 --to xisf --out-dir "$chain/empty"
-    expect 2 "an unknown target" "$convert" "$written/08/out.fits" -q --to bogus \
+    expect 2 "an unknown target" "${convert[@]}" "$written/08/out.fits" -q --to bogus \
         --out-dir "$chain/empty"
     expect_empty "a usage error" "$chain/empty"
     tally "convert usage errors"
-    expect 1 "an input that maps onto itself" "$convert" "$written/08/out.fits" -q --to fits
+    expect 1 "an input that maps onto itself" "${convert[@]}" "$written/08/out.fits" -q --to fits
     tally "convert onto itself"
 
     # Step 4: everything the chain wrote, read again. An exit of 1 is a failure here, because
@@ -310,13 +316,13 @@ sweep() {
     tally "$label"
 }
 
-# The converter tool, over the whole pool. Its outputs go to a directory of their own under the
+# `astroframe convert`, over the whole pool. Its outputs go to a directory of their own under the
 # scratch directory, never beside a frame, and each output is reread by `01_header` and
 # `03_native_samples` and deleted as soon as it has been: converted corpus frames carry the
 # coordinates their sources do. A reread that exits anything but 0 is fatal, since that is a file
 # this crate wrote and then declined to read. `--dry-run` must leave the directory empty.
 #
-# `@same` stands for the input's own format, read from its signature as the tool reads it. The
+# `@same` stands for the input's own format, read from its signature as the command reads it. The
 # range is a sweep fixture and not advice, and it is an XISF setting, so a FITS input copied to
 # FITS goes without it.
 converted="$scratch/convert"
@@ -338,7 +344,7 @@ sweep_convert() {
                 args+=("$arg")
             fi
         done
-        output="$("$examples/convert" "$frame" --out-dir "$converted" -q "${args[@]}" \
+        output="$("${convert[@]}" "$frame" --out-dir "$converted" -q "${args[@]}" \
             2>&1 </dev/null)" || status=$?
         record "$status" "$label" "$frame" "$output"
         local written
@@ -407,11 +413,11 @@ sweep_convert "convert --to xisf lz4+sh sha-1" \
 sweep_convert "convert --lenient --to <same>" --lenient @same
 sweep_convert "convert --to xisf --lossy float32" --to xisf --lossy float32 --bounds 0:1
 sweep_convert "convert --dry-run --strict --to fits" --dry-run --strict --to fits
-run_alone "08_write_image" 08_write_image "$scratch/08"
-run_alone "09_lossless_query" 09_lossless_query
-run_alone "12_multi_image" 12_multi_image "$scratch/12"
-run_alone "13_xisf_codecs" 13_xisf_codecs "$scratch/13"
-run_alone "14_sample_hooks" 14_sample_hooks
+run_alone "08_write_image" "$examples/08_write_image" "$scratch/08"
+run_alone "09_lossless_query" "$examples/09_lossless_query"
+run_alone "12_multi_image" "$examples/12_multi_image" "$scratch/12"
+run_alone "13_xisf_codecs" "$examples/13_xisf_codecs" "$scratch/13"
+run_alone "14_sample_hooks" "$examples/14_sample_hooks"
 
 echo
 if [ "$failures" -eq 0 ]; then

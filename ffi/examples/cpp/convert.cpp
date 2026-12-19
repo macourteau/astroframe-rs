@@ -1,8 +1,9 @@
-// A converter between FITS and XISF: `examples/write/convert.rs` over the C++ wrapper.
+// A converter between FITS and XISF: `astroframe convert` (`cli/src/convert.rs`) over the C++
+// wrapper.
 //
 //     convert FRAME... --to fits|xisf [options]
 //
-// The options, the nine steps, the output and the exit status are the Rust tool's, whose
+// The options, the nine steps, the output and the exit status are the command's, whose
 // opening comment explains them: 0 when every input converted, 1 when one was skipped, 2 for a
 // wrong command line, 3 when the operating system failed, which stops the run. Nothing is
 // written until the plan has decided everything that needs no pixel, and an output appears

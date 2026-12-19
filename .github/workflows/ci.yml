@@ -85,6 +85,10 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            cli
       # Every subset of the five features, generated from a bit mask so the count cannot drift
       # from the list. The script says why none is pruned and why it is clippy with
       # `--all-targets`.
@@ -158,8 +162,8 @@ jobs:
               || { echo "example $name is declared and was not built" >&2; exit 1; }
           done
           echo "every declared example was built"
-      # The examples that need no frame, then the converter tool over what they wrote, with no
-      # variable set. The script builds the default feature set itself before it runs anything,
+      # The examples that need no frame, then `astroframe convert` over what they wrote, with no
+      # variable set. The script builds the default feature sets itself before it runs anything,
       # so a binary left over from an earlier checkout is never what gets graded. Frames are
       # never committed, so the reading examples run only in the corpus sweep.
       - name: The frameless examples and the synthetic converter chain
@@ -235,6 +239,7 @@ jobs:
       # 1.64, and is not checked on the floor.
       - run: cargo check --locked --all-targets
       - run: cargo check --locked --manifest-path ffi/Cargo.toml
+      - run: cargo check --locked --manifest-path cli/Cargo.toml
 
   targets:
     name: ${{ matrix.target }}
@@ -319,14 +324,66 @@ jobs:
       - run: cargo deny --all-features check licenses
       # `ffi/` is a workspace of its own. `deny.toml` turns every feature on for it too.
       - run: cargo deny --manifest-path ffi/Cargo.toml --config deny.toml check licenses
+      # So is `cli/`.
+      - run: cargo deny --manifest-path cli/Cargo.toml --config deny.toml check licenses
       - name: Both licence files ship, and the manifest declares the pair
         run: |
           set -eu
           test -f LICENSE-MIT    || { echo "LICENSE-MIT is missing" >&2; exit 1; }
           test -f LICENSE-APACHE || { echo "LICENSE-APACHE is missing" >&2; exit 1; }
-          grep -qE '^license[[:space:]]*=[[:space:]]*"MIT OR Apache-2.0"' Cargo.toml \
-            || { echo 'Cargo.toml must declare license = "MIT OR Apache-2.0"' >&2; exit 1; }
+          # The command's package has copies of its own, since a package holds no file from above
+          # its manifest.
+          for license in LICENSE-MIT LICENSE-APACHE; do
+            cmp "$license" "cli/$license"
+          done
+          for manifest in Cargo.toml cli/Cargo.toml; do
+            grep -qE '^license[[:space:]]*=[[:space:]]*"MIT OR Apache-2.0"' "$manifest" \
+              || { echo "$manifest must declare license = \"MIT OR Apache-2.0\"" >&2; exit 1; }
+          done
           echo "both licence files ship and the manifest declares the pair"
+
+  # The `astroframe` command, a crate of its own so that its dependencies stay out of the library's
+  # graph. The tests run the real binary on each system: wildcards are expanded on Windows alone,
+  # where the shells leave that to the program, and only Linux has file names that are not UTF-8.
+  cli:
+    name: Command (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: cli
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+      # On Windows too, for the code compiled there alone.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Without the zstd encoder
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo test --locked --no-default-features
+      # The list and not the package: that one resolves the library from crates.io, so it cannot be
+      # built beside a library change that is not released.
+      - name: The package holds its licences and its README
+        if: runner.os == 'Linux'
+        run: |
+          files="$(cargo package --locked --list)"
+          for file in LICENSE-MIT LICENSE-APACHE README.md src/main.rs; do
+            grep -qxF "$file" <<<"$files" || { echo "$file is not in the package" >&2; exit 1; }
+          done
 
   # The C and C++ interface, a crate of its own because it needs `unsafe`. Each system builds the
   # package a user would download and runs the boundary tests against the unpacked copy; what
@@ -352,6 +409,7 @@ jobs:
           workspaces: |
             .
             ffi
+            cli
       - name: Lint
         if: runner.os == 'Linux'
         env:
@@ -407,6 +465,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           (cd .. && cargo build --release --locked --examples)
+          # Without zstd, which the C++ build leaves out as well.
+          (cd ../cli && cargo build --release --locked --no-default-features)
           frames="$(mktemp -d)"
           build/08_write_image "$frames/08"
           build/12_multi_image "$frames/12"
@@ -444,8 +504,9 @@ jobs:
           # path passes green while the comparison it rests on has already fused one.
           #
           # `examples/` is in scope as well: the write modules are under `src/`, and an example
-          # that rounds a sample by hand is a second arithmetic the guarantee does not cover.
-          hits="$(git ls-files 'src/*.rs' 'tests/*.rs' 'examples/*.rs' \
+          # that rounds a sample by hand is a second arithmetic the guarantee does not cover. So is
+          # `cli/`, for the same reason.
+          hits="$(git ls-files 'src/*.rs' 'tests/*.rs' 'examples/*.rs' 'cli/*.rs' \
                   | xargs grep -nE 'mul_add|algebraic_|\bpowi\b|to_degrees|to_radians|fmuladd' \
                   | sed 's|//.*||' \
                   | grep -E 'mul_add|algebraic_|\bpowi\b|to_degrees|to_radians|fmuladd' || true)"
@@ -469,7 +530,7 @@ jobs:
           # normalized samples. A buffer bound to a variable whose type was declared on an
           # earlier line is past it, which is why the discipline is also stated in
           # `CONTRIBUTING.md` rather than left to this check alone.
-          hits="$(git ls-files 'tests/*.rs' | xargs awk '
+          hits="$(git ls-files 'tests/*.rs' 'cli/*.rs' | xargs awk '
               FNR == 1 { depth = 0 }
               { line = $0; sub(/\/\/.*/, "", line); gsub(/"[^"]*"/, "S", line) }
               depth == 0 {
@@ -538,7 +599,7 @@ jobs:
           # The precision test is the discriminator. A real header carries roughly 10 cm
           # precision — five or more fractional digits — where a synthetic fixture needing a
           # plausible-looking latitude uses two.
-          hits="$(git ls-files 'src/*' 'tests/*' 'examples/*' \
+          hits="$(git ls-files 'src/*' 'tests/*' 'examples/*' 'cli/*' \
                   | xargs grep -nE '(SITELAT|SITELONG|LAT-OBS|LONG-OBS|OBSGEO-[A-Z]|Observation:Location:[A-Za-z]+)' \
                   | grep -E '[0-9]+\.[0-9]{5,}' || true)"
           [ -z "$hits" ] || { echo "$hits"; fail "a committed fixture carries a site coordinate at real precision"; }
@@ -555,7 +616,7 @@ jobs:
           # that matches the line defining it fails on itself, which leaves deleting the check
           # as the only way to make the lane green. The bracket changes what the pattern reads
           # like and nothing about what it matches.
-          hits="$(git ls-files 'src/*' 'tests/*' 'docs/*' 'examples/*' '.github/*' 'tools/*' 'fuzz/*' 'ffi/*' '*.toml' '*.md' \
+          hits="$(git ls-files 'src/*' 'tests/*' 'docs/*' 'examples/*' '.github/*' 'tools/*' 'fuzz/*' 'ffi/*' 'cli/*' '*.toml' '*.md' \
                   | xargs grep -nE '[A-Z]:\\|/[U]sers/|/[h]ome/[a-z]' || true)"
           [ -z "$hits" ] || { echo "$hits"; fail "a machine-local absolute path is committed"; }
 
@@ -572,7 +633,7 @@ jobs:
 
           # The crate is written from the published specifications alone. Descriptive prose
           # naming PixInsight is fine and expected — the rule is about names.
-          hits="$(git ls-files 'src/*' 'tests/*' 'examples/*' \
+          hits="$(git ls-files 'src/*' 'tests/*' 'examples/*' 'cli/*' \
                   | grep -iE '(pixinsight|pcl|pleiades)' || true)"
           [ -z "$hits" ] || { echo "$hits"; fail "a source file name is derived from another implementation"; }
           hits="$(grep -nE '^\s*(pub\s+)?(mod|use)\s+.*(pixinsight|pleiades)' -r src/ || true)"
@@ -851,7 +912,7 @@ jobs:
   ci-ok:
     name: CI
     runs-on: ubuntu-latest
-    needs: [build-test, build, libzstd, msrv, targets, deny, ffi, greps, deps-greps, tag-matches-manifest]
+    needs: [build-test, build, libzstd, msrv, targets, deny, cli, ffi, greps, deps-greps, tag-matches-manifest]
     if: always()
     steps:
       - name: Fail unless every job succeeded or was deliberately skipped

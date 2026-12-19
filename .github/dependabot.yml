@@ -39,6 +39,17 @@ updates:
       prefix: chore
       include: scope
 
+  # So is `cli/`, whose graph holds the argument parser and the libzstd encoder.
+  - package-ecosystem: cargo
+    directory: /cli
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

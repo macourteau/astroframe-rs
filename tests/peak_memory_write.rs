@@ -263,8 +263,8 @@ fn peak_write_memory_meets_the_stated_target() {
     }
 }
 
-/// Every image of `source`, chunk by chunk from a reader to `writer`, as the converter tool
-/// copies it.
+/// Every image of `source`, chunk by chunk from a reader to `writer`, as
+/// `astroframe convert` copies it.
 #[cfg(all(feature = "read", feature = "fits", feature = "xisf"))]
 fn copy<W: std::io::Write>(
     mut writer: astroframe::Writer<W>,
@@ -284,8 +284,8 @@ fn copy<W: std::io::Write>(
 
 /// The two reports compose (§ Streaming and memory → What the writer holds): for each
 /// conversion of its table, the reader's `Header::granularity()` and the writer's residency
-/// class are the ones it states, and a copy, the reader's chunks to `write_at` as the converter
-/// tool runs it, peaks at most at what the reader alone peaks at over the same walk plus the
+/// class are the ones it states, and a copy, the reader's chunks to `write_at` as
+/// `astroframe convert` runs it, peaks at most at what the reader alone peaks at over the same walk plus the
 /// `bytes` of `residency(sink, Supply::Runs)`. The sources are hand-built 2048 × 2048 frames.
 #[cfg(all(feature = "read", feature = "fits", feature = "xisf"))]
 fn a_streamed_copy_holds_what_the_reader_and_the_writer_state() {
