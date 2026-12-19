@@ -1,71 +1,16 @@
 //! `astroframe convert`, run as a user runs it: the real binary over frames built byte by byte in
 //! this file, graded by its exit status, its two streams and the files it leaves.
 
-// The library's fixtures. Its `common` gates the XISF builder on the library's `read` feature, so
-// here that file is a module of its own, beside what it takes from `super`.
-#[allow(unexpected_cfgs)]
-#[path = "../../tests/common/mod.rs"]
-mod common;
-#[allow(unexpected_cfgs)]
-#[path = "../../tests/common/xisf.rs"]
-mod xisf;
-use common::{Streams, assert_same_bits, digest, kind};
+mod support;
 
 use astroframe::{Bounds, ColorSpace, PropertyValue, Reader, SampleFormat, Samples};
 use common::roundtrip::{Native, assert_crossed_samples, assert_same_samples};
 use common::{Hdu, file};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::path::Path;
+use std::process::Stdio;
+use support::*;
 use xisf::{PropertyBlock, Stored, Unit, le_u16};
-
-/// A directory for one test, removed when dropped.
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("convert_{name}"));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("a scratch directory");
-        Dir(path)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    /// A file of these bytes in the directory.
-    fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.join(name);
-        std::fs::write(&path, bytes).expect("writes");
-        path
-    }
-
-    /// The names in the directory, hidden ones included, sorted.
-    fn names(&self) -> Vec<String> {
-        names(&self.0)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .expect("a directory")
-        .map(|e| {
-            e.expect("an entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
-}
 
 /// One options value serves every input: it is built once, before the loop, and each input is
 /// planned with it. The temporary file is created with `create_new` and handed to `seekable`,
@@ -119,39 +64,6 @@ fn the_command_plans_with_one_options_value_and_syncs_before_the_rename() {
     );
 }
 
-/// One run of the command.
-struct Ran {
-    code: Option<i32>,
-    out: String,
-    err: String,
-}
-
-impl std::fmt::Display for Ran {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "exit {:?}\nstdout:\n{}\nstderr:\n{}",
-            self.code, self.out, self.err
-        )
-    }
-}
-
-impl From<Output> for Ran {
-    fn from(run: Output) -> Ran {
-        Ran {
-            code: run.status.code(),
-            out: String::from_utf8_lossy(&run.stdout).into_owned(),
-            err: String::from_utf8_lossy(&run.stderr).into_owned(),
-        }
-    }
-}
-
-fn astroframe() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_astroframe"));
-    command.stdin(Stdio::null());
-    command
-}
-
 fn convert(args: &[&dyn AsRef<OsStr>]) -> Ran {
     convert_in(Path::new(env!("CARGO_TARGET_TMPDIR")), args)
 }
@@ -168,19 +80,6 @@ fn convert_in(dir: &Path, args: &[&dyn AsRef<OsStr>]) -> Ran {
 }
 
 // ---------------------------------------------------------------- frames
-
-fn ramp() -> Vec<u16> {
-    (0..12).map(|i| i * 1000).collect()
-}
-
-/// A 4 by 3 `U16` FITS frame under the unsigned convention.
-fn fits_u16() -> Vec<u8> {
-    let stored: Vec<i16> = ramp().iter().map(|v| (v ^ 0x8000) as i16).collect();
-    file(&[Hdu::primary()
-        .image_2d(16, 4, 3)
-        .unsigned_convention(16)
-        .data_i16(&stored)])
-}
 
 /// A 4 by 3 signed 16-bit FITS frame, which XISF has no form for.
 fn fits_i16() -> Vec<u8> {
@@ -200,37 +99,6 @@ fn fits_cube() -> Vec<u8> {
         .image_3d(8, 4, 3, 3)
         .data_u8(&(0..36).collect::<Vec<u8>>())])
 }
-
-/// A `U16` primary and a float extension.
-fn fits_two_images() -> Vec<u8> {
-    let stored: Vec<i16> = ramp().iter().map(|v| (v ^ 0x8000) as i16).collect();
-    file(&[
-        Hdu::primary()
-            .image_2d(16, 4, 3)
-            .unsigned_convention(16)
-            .card("EXTEND", "T")
-            .data_i16(&stored),
-        Hdu::extension("IMAGE")
-            .image_2d(-32, 4, 3)
-            .card("PCOUNT", "0")
-            .card("GCOUNT", "1")
-            .data_f32(&[0.25; 12]),
-    ])
-}
-
-/// A 4 by 3 `U16` XISF frame with the children given.
-fn xisf_u16(children: &str, blocks: &[PropertyBlock]) -> Vec<u8> {
-    Unit::new()
-        .image_with_children(
-            r#"geometry="4:3:1" sampleFormat="UInt16""#,
-            children,
-            le_u16(&ramp()),
-            blocks,
-        )
-        .build()
-}
-
-const OBJECT: &str = r#"<Property id="Observation:Object:Name" type="String" value="a nebula"/>"#;
 
 fn samples(path: &Path) -> Samples {
     let mut reader = Reader::open(path).expect("opens");
@@ -1035,12 +903,7 @@ fn the_output_is_one_line_per_input_at_the_chosen_verbosity() {
         lines[0].starts_with(&format!(
             "{} -> {}: converted,",
             a.display(),
-            // As the command prints it, which on Windows is the `\\?\` form.
-            out.0
-                .canonicalize()
-                .expect("exists")
-                .join("a.fits")
-                .display()
+            shown(&out.0.canonicalize().expect("exists").join("a.fits"))
         )),
         "{ran}"
     );
@@ -1154,4 +1017,73 @@ fn a_frame_cannot_send_control_characters_to_the_terminal() {
         !printed.contains(|c: char| c.is_control() && c != '\n'),
         "{printed:?}"
     );
+}
+
+// ---------------------------------------------------------------- closed streams
+
+/// `astroframe convert` with these arguments, not yet run.
+fn converting(args: &[&dyn AsRef<OsStr>]) -> std::process::Command {
+    let mut command = astroframe();
+    command.arg("convert").args(args);
+    command
+}
+
+/// A standard output that cannot be written stops the run with 3: before a file is created when
+/// the report comes first, and after the rename when it comes last. Either way there is no
+/// temporary file and no output that is not whole.
+#[test]
+fn a_closed_standard_output_stops_the_run() {
+    let dir = Dir::new("closed_out");
+    let out = Dir::new("closed_out_to");
+    let a = dir.put("a.fits", &fits_u16());
+    let b = dir.put("b.fits", &fits_u16());
+    let stops = |flags: &[&dyn AsRef<OsStr>]| {
+        let mut args: Vec<&dyn AsRef<OsStr>> = vec![&a, &b, &"--to", &"xisf", &"--out-dir", &out.0];
+        args.extend(flags);
+        let ran = with_closed_stdout(converting(&args));
+        assert_eq!(ran.code, Some(3), "{ran}");
+        assert!(
+            ran.err.contains("stopping the run: standard output: "),
+            "{ran}"
+        );
+        assert_eq!(ran.err.lines().count(), 1, "said once: {ran}");
+        out.names()
+    };
+    assert!(stops(&[&"-n"]).is_empty());
+    assert!(stops(&[&"-v", &"-n"]).is_empty());
+    assert!(stops(&[&"-v"]).is_empty(), "the plan is printed first");
+    assert_eq!(
+        stops(&[]),
+        ["a.xisf"],
+        "the input after it is not attempted"
+    );
+    same(&out.join("a.xisf"), &a, "whole");
+    assert_eq!(
+        stops(&[&"-q", &"--force"]),
+        ["a.xisf", "b.xisf"],
+        "only the counts are printed"
+    );
+    same(&out.join("b.xisf"), &b, "whole");
+
+    for flag in ["--version", "--help"] {
+        let mut command = astroframe();
+        command.arg(flag);
+        let ran = with_closed_stdout(command);
+        assert_eq!(ran.code, Some(3), "{flag}: {ran}");
+        assert!(ran.err.contains("standard output: "), "{flag}: {ran}");
+    }
+}
+
+/// A standard error that cannot be written changes nothing: the run goes on and its status says
+/// what happened.
+#[test]
+fn a_closed_standard_error_changes_nothing() {
+    let dir = Dir::new("closed_err");
+    let noise = dir.put("noise.fits", &[0x55; 2880]);
+    let good = dir.put("good.fits", &fits_u16());
+    let ran = with_closed_stderr(converting(&[&noise, &good, &"--to", &"xisf"]));
+    assert_eq!(ran.code, Some(1), "{ran}");
+    assert!(ran.out.ends_with("1 converted, 1 skipped\n"), "{ran}");
+    let ran = with_closed_stderr(converting(&[&good, &"--to", &"fits", &"--rgb"]));
+    assert_eq!(ran.code, Some(2), "{ran}");
 }

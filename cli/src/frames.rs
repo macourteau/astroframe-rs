@@ -5,6 +5,9 @@ use std::path::PathBuf;
 /// The files the FRAME arguments name, with wildcards expanded on Windows, or what is wrong with
 /// the command line. Elsewhere the shell has expanded them, and a name may hold a `*`.
 pub fn resolve(frames: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    if frames.iter().any(|f| f.as_os_str() == "-") {
+        return Err("standard input is not accepted: name a file".to_owned());
+    }
     #[cfg(windows)]
     let frames = expand(frames)?;
     if let Some(frame) = frames.iter().find(|f| !f.is_file()) {

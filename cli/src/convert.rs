@@ -23,7 +23,8 @@
 //! Those names, and the library's errors, hold text from the frame, so both are printed through
 //! [`Escaped`].
 
-use crate::text::Escaped;
+use crate::streams::{self, Unwritable};
+use crate::text::{self, Escaped};
 use crate::{Outcome, frames};
 use astroframe::{Bounds, BoundsUnavailable};
 use astroframe::{
@@ -211,9 +212,6 @@ impl Args {
 
     /// The rules the argument definitions cannot state, and the frames resolved to files.
     fn check(mut self) -> Result<Args, String> {
-        if self.frames.iter().any(|f| f.as_os_str() == "-") {
-            return Err("standard input is not accepted: a frame is read twice".to_owned());
-        }
         // A setting of the other format would refuse every plan; say so once, here.
         let (other, misplaced): (_, &[_]) = match self.to {
             Format::Fits => (
@@ -360,16 +358,22 @@ enum Stop {
     /// Skip this input, for this reason (exit 1).
     Skip(String),
     /// Stop the run (exit 3): the operating system failed, and the next input would too.
-    Abort(Error),
+    Abort(String),
 }
 
 impl From<Error> for Stop {
     fn from(error: Error) -> Stop {
         if error.is_io() {
-            Stop::Abort(error)
+            Stop::Abort(error.to_string())
         } else {
             Stop::Skip(error.to_string())
         }
+    }
+}
+
+impl From<Unwritable> for Stop {
+    fn from(error: Unwritable) -> Stop {
+        Stop::Abort(error.to_string())
     }
 }
 
@@ -394,17 +398,25 @@ pub fn run(args: Args) -> Result<Outcome, String> {
             Ok(()) => run.converted += 1,
             Err(Stop::Skip(reason)) => {
                 run.skipped += 1;
-                eprintln!("{}: skipped: {}", frame.display(), Escaped(reason));
+                streams::err(format_args!(
+                    "{}: skipped: {}",
+                    text::path(frame),
+                    Escaped(reason)
+                ));
             }
             Err(Stop::Abort(error)) => {
-                eprintln!("{}: stopping the run: {}", frame.display(), Escaped(error));
+                streams::err(format_args!(
+                    "{}: stopping the run: {}",
+                    text::path(frame),
+                    Escaped(error)
+                ));
                 aborted = true;
                 break;
             }
         }
     }
     let left = args.frames.len() - run.converted - run.skipped - usize::from(aborted);
-    println!(
+    let counts = streams::out(format_args!(
         "{} {}, {} skipped{}",
         run.converted,
         if args.dry_run {
@@ -418,7 +430,13 @@ pub fn run(args: Args) -> Result<Outcome, String> {
         } else {
             String::new()
         }
-    );
+    ));
+    if let Err(error) = counts
+        && !aborted
+    {
+        streams::err(format_args!("stopping the run: {error}"));
+        aborted = true;
+    }
     Ok(if aborted {
         Outcome::Stopped
     } else if run.skipped > 0 {
@@ -430,13 +448,13 @@ pub fn run(args: Args) -> Result<Outcome, String> {
 
 /// The nine steps, for one input.
 fn convert(args: &Args, options: &WriteOptions, path: &Path, run: &mut Run) -> Result<(), Stop> {
-    let source = path.display();
+    let source = text::path(path);
 
     // 1. The header pass. A declined position skips the whole input: an output without one of
     // its images would claim to be the input in another format, with no finding to say not.
     let mut reader = Reader::open(path)?;
     if reader.format() == Format::Xisf && !run.noted_xisf && args.verbosity() != Verbosity::Quiet {
-        println!("{XISF_NOT_SURFACED}");
+        streams::out(format_args!("{XISF_NOT_SURFACED}"))?;
         run.noted_xisf = true;
     }
     let mut document = Document::new();
@@ -462,7 +480,9 @@ fn convert(args: &Args, options: &WriteOptions, path: &Path, run: &mut Run) -> R
         return Err(Stop::Skip("the input holds no image".to_owned()));
     }
     if stated > 0 && args.verbosity() != Verbosity::Quiet {
-        println!("{source}: --bounds stated on {stated} image(s)");
+        streams::out(format_args!(
+            "{source}: --bounds stated on {stated} image(s)"
+        ))?;
     }
 
     // 2. Block values, one fetch per block, so that every block that can be read is carried.
@@ -475,7 +495,7 @@ fn convert(args: &Args, options: &WriteOptions, path: &Path, run: &mut Run) -> R
     // 3. The plan.
     let plan = options.plan(&document);
     if args.verbosity() == Verbosity::Verbose {
-        verbose(&source, &plan);
+        verbose(&source, &plan)?;
     }
 
     // 4. The verdict, read from the findings.
@@ -510,11 +530,11 @@ fn convert(args: &Args, options: &WriteOptions, path: &Path, run: &mut Run) -> R
     // 6. With --dry-run, every decision that needs no pixel has been made.
     if args.dry_run {
         if args.verbosity() != Verbosity::Quiet {
-            println!(
+            streams::out(format_args!(
                 "{source} -> {}: would convert; {}",
-                output.display(),
+                text::path(&output),
                 counts(plan.report())
-            );
+            ))?;
         }
         run.outputs.insert(output);
         return Ok(());
@@ -536,12 +556,12 @@ fn convert(args: &Args, options: &WriteOptions, path: &Path, run: &mut Run) -> R
     std::fs::rename(&temporary.0, &output).map_err(Error::from)?;
     temporary.keep();
     if args.verbosity() != Verbosity::Quiet {
-        println!(
+        streams::out(format_args!(
             "{source} -> {}: converted, {} bytes; {}",
-            output.display(),
+            text::path(&output),
             report.bytes_written().unwrap_or(0),
             counts(&report)
-        );
+        ))?;
     }
     run.outputs.insert(output);
     Ok(())
@@ -576,11 +596,11 @@ fn fetch_blocks<S: Source>(
         match reader.read_property_block(block) {
             Ok(bytes) => *property = property.clone().with_bytes(bytes),
             Err(error) if error.decline_class().is_some() => {
-                eprintln!(
+                streams::err(format_args!(
                     "{source}: property {} is not carried: {}",
                     Escaped(property.id()),
                     Escaped(error)
-                )
+                ));
             }
             Err(error) => return Err(error.into()),
         }
@@ -625,20 +645,23 @@ fn output(args: &Args, input: &Path, run: &Run) -> Result<PathBuf, String> {
         return Err(if args.output.is_none() && args.out_dir.is_none() {
             format!(
                 "{} would be written over itself; give --out-dir to write it elsewhere",
-                output.display()
+                text::path(&output)
             )
         } else {
-            format!("{} would be written over itself", output.display())
+            format!("{} would be written over itself", text::path(&output))
         });
     }
     if run.outputs.contains(&output) {
         return Err(format!(
             "{} was written earlier in this run, and is never replaced",
-            output.display()
+            text::path(&output)
         ));
     }
     if output.exists() && !args.force {
-        return Err(format!("{} exists; --force replaces it", output.display()));
+        return Err(format!(
+            "{} exists; --force replaces it",
+            text::path(&output)
+        ));
     }
     Ok(output)
 }
@@ -704,7 +727,7 @@ fn is_loss(finding: &Finding) -> bool {
 /// The findings `which` selects, one line each, to standard error.
 fn print_findings(report: &WriteReport, which: impl Fn(&Finding) -> bool) {
     for finding in report.findings().iter().filter(|f| which(f)) {
-        eprintln!("  {}", Escaped(finding));
+        streams::err(format_args!("  {}", Escaped(finding)));
     }
 }
 
@@ -736,13 +759,16 @@ fn counts(report: &WriteReport) -> String {
 }
 
 /// `--verbose`: every finding, a line per image and the residency.
-fn verbose(source: &impl std::fmt::Display, plan: &WritePlan) {
-    println!("{source}: plan for {}", plan.report().target());
+fn verbose(source: &impl std::fmt::Display, plan: &WritePlan) -> Result<(), Unwritable> {
+    streams::out(format_args!(
+        "{source}: plan for {}",
+        plan.report().target()
+    ))?;
     for finding in plan.report().findings() {
-        println!("  {}", Escaped(finding));
+        streams::out(format_args!("  {}", Escaped(finding)))?;
     }
     for (index, image) in plan.report().images().iter().enumerate() {
-        println!(
+        streams::out(format_args!(
             "  image {index}: supplied {:?}, written {:?}, stored {:?}, scaled {}, \
              unsigned offset {}, compression {}, stored bytes {}",
             image.supplied_format(),
@@ -758,11 +784,12 @@ fn verbose(source: &impl std::fmt::Display, plan: &WritePlan) {
             image
                 .stored_bytes()
                 .map_or("unknown".to_owned(), |n| n.to_string()),
-        );
+        ))?;
     }
     let residency = plan.residency(SinkKind::Seekable, Supply::Runs);
-    println!(
+    streams::out(format_args!(
         "  residency: {residency:?}, at most {} bytes",
         residency.bytes()
-    );
+    ))?;
+    Ok(())
 }

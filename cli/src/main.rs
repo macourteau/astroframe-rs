@@ -1,10 +1,14 @@
 //! The `astroframe` command: FITS and XISF frames from the command line.
 //!
 //! Each subcommand is a module with its arguments and a `run`. What they share is here and in
-//! [`frames`] and [`text`].
+//! [`frames`], [`streams`] and [`text`].
+
+// They panic on a closed pipe; `streams` does not.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod convert;
 mod frames;
+mod streams;
 mod text;
 
 use astroframe::{Document, Format, ImageSpec, Reader, SampleFormat, SampleSlice, WriteOptions};
@@ -48,20 +52,33 @@ impl From<Outcome> for ExitCode {
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) if error.kind() == ErrorKind::DisplayVersion => {
-            println!(
-                "astroframe {} (library {})",
-                env!("CARGO_PKG_VERSION"),
-                library_version().as_deref().unwrap_or("unknown")
-            );
-            return ExitCode::SUCCESS;
-        }
-        Err(error) => error.exit(),
+        Err(error) if error.use_stderr() => error.exit(),
+        Err(asked) => return answer(&asked).into(),
     };
     let (name, ran) = match cli.command {
         Command::Convert(args) => ("convert", convert::run(args)),
     };
     ran.map_or_else(|message| wrong(name, message), ExitCode::from)
+}
+
+/// Print the help or the version that was asked for.
+fn answer(asked: &clap::Error) -> Outcome {
+    let printed = if asked.kind() == ErrorKind::DisplayVersion {
+        streams::out(format_args!(
+            "astroframe {} (library {})",
+            env!("CARGO_PKG_VERSION"),
+            library_version().as_deref().unwrap_or("unknown")
+        ))
+    } else {
+        asked.print().map_err(Into::into)
+    };
+    match printed {
+        Ok(()) => Outcome::Done,
+        Err(error) => {
+            streams::err(format_args!("{error}"));
+            Outcome::Stopped
+        }
+    }
 }
 
 /// Report a wrong command line that the argument definitions let through, as clap does.
