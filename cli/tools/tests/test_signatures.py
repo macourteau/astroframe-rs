@@ -232,6 +232,13 @@ class MacSignature(Checks):
              "/usr/bin/codesign")  # fmt: skip
         must("security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k",
              "x", keychain)  # fmt: skip
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # codesign there finds an identity only in the keychains that are searched, which
+            # `sign-macos.sh` sees to for itself. Another machine's list is its user's.
+            listed = must("security", "list-keychains", "-d", "user")
+            searched = [line.strip().strip('"') for line in listed.splitlines()]
+            must("security", "list-keychains", "-d", "user", "-s", keychain, *searched)
+            self.addCleanup(run, "security", "list-keychains", "-d", "user", "-s", *searched)
         identity = must("security", "find-identity", "-p", "codesigning", keychain).split("1) ")[1]
         must("codesign", "--force", *options, "--keychain", keychain, "--sign",
              identity.split()[0], self.program)  # fmt: skip
