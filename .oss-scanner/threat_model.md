@@ -262,9 +262,9 @@ and a reproducer that drives it is welcome alongside the library-level test.
 What it promises, from its module comment:
 
 - The output path comes from the command line and the input's file name only, never from the
-  frame's content. It is never the input, never an output this run already wrote, and never an
-  existing file unless `--force`. The temporary file is opened with `create_new` and removed on
-  any failure after it exists.
+  frame's content. It is never an input of the run, never an output this run already wrote, and
+  never an existing file unless `--force`. The temporary file is opened with `create_new` and
+  removed on any failure after it exists.
 - With `--strict`, any loss skips the input: nothing is written when a finding is `NotWritten`,
   `Altered`, or converts samples.
 - A frame whose second read does not match the header pass (a declined or extra position) is an
@@ -282,8 +282,8 @@ How to rate it: the library's defects found through the command keep the library
 example an output whose reread differs from the source with no finding naming the difference
 (Low, W3), or a structure change in the output (High). For the command's own code: an output or
 temporary path derived from frame content, or any file opened that the command line did not
-name, is Critical. Writing over the input or an existing file without `--force`, a partial file
-left at the output name, or a lossy file written under `--strict`, is Medium. Frame text reaching
+name, is Critical. Writing over an input of the run, or over an existing file without `--force`, a
+partial file left at the output name, or a lossy file written under `--strict`, is Medium. Frame text reaching
 the terminal unescaped (control characters or escape sequences in a keyword or property name) is
 Low. Command-line parsing on the operator's own arguments is not a finding.
 

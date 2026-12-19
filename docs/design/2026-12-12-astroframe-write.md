@@ -3470,7 +3470,7 @@ The temporary name and the rename are the tool's because `WritePlan::create` app
 | --- | --- |
 | The output is the input's stem plus `.fits` or `.xisf`, in `--out-dir` or beside the input | §9.6 requires the `.xisf` suffix for a monolithic file. `-o` with `--to xisf` and another suffix is a usage error |
 | An existing output is kept and the input skipped, unless `--force` | A converter must not destroy a file because two names collided. The check guards against accidents and is not a lock |
-| The output is never the input, compared after canonicalization | A same-format conversion with no `--out-dir` is refused for that input, with a message naming `--out-dir` |
+| The output is never an input of the run, even with `--force`, compared after canonicalization | A same-format conversion with no `--out-dir` is refused for that input, with a message naming `--out-dir`. Converting `b.fits` and `b.xisf` together would replace the second before it is read |
 | An output written earlier in the same run is never replaced, even with `--force` | `a.fit` and `a.fits` map to one output name, and `--force` would leave one output and no word about the other |
 | `--out-dir` must exist | The tool creates files, not directory trees |
 

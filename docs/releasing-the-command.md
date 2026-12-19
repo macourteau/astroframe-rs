@@ -54,9 +54,9 @@ Open the run and choose **Re-run failed jobs**. Every step first looks at whethe
 nothing is uploaded, published or submitted twice. GitHub allows this for 30 days after the run
 started, and the run keeps its files for 45.
 
-Avoid **Re-run all jobs**, which makes GitHub drop the files of the run. It is safe all the same. If
-the crate is not published, everything is built and signed again and the draft is replaced. If it
-is, nothing is built and the run finishes from the draft.
+Avoid **Re-run all jobs**, which makes GitHub drop the files of the run. The release still
+completes: if the crate is not published, everything is built and signed again and the draft is
+replaced; if it is, nothing is built and the run finishes from the draft.
 
 | What the log says | What to do |
 | --- | --- |
@@ -108,7 +108,7 @@ Until a channel has the package, and until its secret below exists, step 8 leave
 
 ## Credentials
 
-They are secrets of the environment `release`, which only `main` can use. The jobs that name that
+The environment `release`, which only `main` can use, holds them as secrets. The jobs that name that
 environment compile nothing. Set one with `gh secret set NAME --env release`, which asks for the
 value or reads it from standard input, and then run the trial.
 

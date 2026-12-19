@@ -1,6 +1,6 @@
 # astroframe-cli
 
-`astroframe` converts astronomical image frames between **FITS** and **XISF** from the command
+`astroframe` converts astronomical image frames between FITS and XISF from the command
 line, and shows what they hold. It is built on the [`astroframe`](https://crates.io/crates/astroframe) library.
 
 ```sh

@@ -24,7 +24,8 @@ beyond a version bump, except where a channel's own review requires it.
 - The macOS and Windows binaries carry a verified signature and timestamp, and Apple has notarized
   the macOS ones.
 - `astroframe convert` writes what the example writes for the same input and options, except that
-  an XISF file names `astroframe-cli` and its version as the application that created it.
+  an XISF file names `astroframe-cli` and its version as the application that created it, and that
+  `--force` never replaces an input of the run.
 
 ## Approach
 
@@ -175,7 +176,7 @@ from winget, AUR and conda-forge once each has accepted the package.
 
 ## Out of scope
 
-- **homebrew-core, Scoop's main bucket, Debian, nixpkgs:** they ask for an established user base, or
-  for every dependency to be packaged separately.
-- **The C and C++ library:** its interface is unstable. It gets packages of its own later.
-- **Hosted apt and dnf repositories:** a service to run and a key to guard, before anyone has asked.
+- homebrew-core, Scoop's main bucket, Debian and nixpkgs ask for an established user base, or for
+  every dependency to be packaged separately.
+- The C and C++ library has an unstable interface. It gets packages of its own later.
+- Hosted apt and dnf repositories are a service to run and a key to guard, and nobody has asked.
