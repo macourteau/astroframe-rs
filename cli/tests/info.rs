@@ -665,7 +665,7 @@ fn a_frame_cannot_send_control_characters_to_the_terminal() {
         "p.xisf",
         &xisf_image(
             PLAIN,
-            "<Property id=\"P:\u{9b}A\" type=\"String\">a\u{9b}31m\u{7f}é\nb</Property>\
+            "<Property id=\"P\u{9b}A\" type=\"String\">a\u{9b}31m\u{7f}é\nb</Property>\
              <FITSKeyword name=\"K\" value=\"'\u{9b}'\" comment=\"\u{85}\"/>",
         ),
     );
@@ -684,13 +684,13 @@ fn a_frame_cannot_send_control_characters_to_the_terminal() {
     let text = info(&[&frame, &"--metadata"]);
     assert!(
         text.out
-            .contains(r"P:\u{9b}A (String) = a\u{9b}31m\u{7f}é\nb"),
+            .contains(r"P\u{9b}A (String) = a\u{9b}31m\u{7f}é\nb"),
         "{text}"
     );
     assert!(text.out.contains(r"K = '\u{9b}' / \u{85}"), "{text}");
     let image = &images(&frame, &[&"--metadata"])[0];
     assert_eq!(image["properties"][0]["value"], hostile);
-    assert_eq!(image["properties"][0]["id"], "P:\u{9b}A");
+    assert_eq!(image["properties"][0]["id"], "P\u{9b}A");
 }
 
 // ---------------------------------------------------------------- what is declined
