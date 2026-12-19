@@ -249,7 +249,7 @@ Out of scope: `tools/`, `reference/` (a gitignored specification copy), `.github
 RustCrypto hashes or libzstd (through `zstd`) are in scope only when astroframe hands the dependency
 input it was supposed to bound first (a window, an output length, a header) or misuses its API.
 
-## The converter
+## The command
 
 `astroframe convert FRAME... --to fits|xisf [options]` is a command users install. Its crate is
 `cli/`, a workspace of its own (`cargo run --release --manifest-path cli/Cargo.toml -- convert ...`),
@@ -272,6 +272,11 @@ What it promises, from its module comment:
 - What a frame says about itself is never printed. Findings name keywords and properties, and
   those names come from the frame. Control characters in them, and in the library's errors, are
   escaped (`cli/src/text.rs`).
+
+`astroframe info FRAME... [--metadata] [--json]` (`cli/src/info.rs`) walks the headers and decodes
+no pixel. It prints values from the frame under `--metadata` alone, so without it a value reaching
+either stream, a quotation in a decline reason included, is Low. Control characters are escaped in
+its JSON too, and the JSON is one well-formed document whatever the frames hold.
 
 How to rate it: the library's defects found through the command keep the library's rating, for
 example an output whose reread differs from the source with no finding naming the difference

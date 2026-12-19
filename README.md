@@ -4,7 +4,7 @@
 
 A Rust library that reads and writes **FITS** and **XISF** astronomical image frames.
 
-To convert frames from the command line, see
+To convert frames from the command line, or see what they hold, see
 [`cli/`](https://github.com/macourteau/astroframe-rs/tree/main/cli), which holds the
 `astroframe` command.
 

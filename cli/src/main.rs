@@ -8,6 +8,7 @@
 
 mod convert;
 mod frames;
+mod info;
 mod streams;
 mod text;
 
@@ -27,6 +28,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Convert(convert::Args),
+    Info(info::Args),
 }
 
 /// How a run over frames ended. A wrong command line is clap's error, with status 2.
@@ -37,6 +39,17 @@ enum Outcome {
     Skipped,
     /// The operating system failed, and the run stopped.
     Stopped,
+}
+
+impl Outcome {
+    /// The outcome of a run so far and of what came next.
+    fn then(self, next: Outcome) -> Outcome {
+        match (self, next) {
+            (Outcome::Stopped, _) | (_, Outcome::Stopped) => Outcome::Stopped,
+            (Outcome::Skipped, _) | (_, Outcome::Skipped) => Outcome::Skipped,
+            _ => Outcome::Done,
+        }
+    }
 }
 
 impl From<Outcome> for ExitCode {
@@ -57,6 +70,7 @@ fn main() -> ExitCode {
     };
     let (name, ran) = match cli.command {
         Command::Convert(args) => ("convert", convert::run(args)),
+        Command::Info(args) => ("info", info::run(args)),
     };
     ran.map_or_else(|message| wrong(name, message), ExitCode::from)
 }
