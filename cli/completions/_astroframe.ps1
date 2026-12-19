@@ -40,7 +40,7 @@ Register-ArgumentCompleter -Native -CommandName 'astroframe' -ScriptBlock {
             [CompletionResult]::new('--bounds', '--bounds', [CompletionResultType]::ParameterName, 'XISF: range of the images that state no usable one, as two numbers')
             [CompletionResult]::new('--map', '--map', [CompletionResultType]::ParameterName, 'FITS: write the property ID as the keyword KEYWORD (repeatable)')
             [CompletionResult]::new('--lossy', '--lossy', [CompletionResultType]::ParameterName, 'XISF: convert samples the format cannot hold to physical values of this type')
-            [CompletionResult]::new('--force', '--force', [CompletionResultType]::ParameterName, 'Replace outputs that exist')
+            [CompletionResult]::new('--force', '--force', [CompletionResultType]::ParameterName, 'Replace outputs that exist, but never a frame given to this run')
             [CompletionResult]::new('-n', '-n', [CompletionResultType]::ParameterName, 'Print each report and write nothing')
             [CompletionResult]::new('--dry-run', '--dry-run', [CompletionResultType]::ParameterName, 'Print each report and write nothing')
             [CompletionResult]::new('--shuffle', '--shuffle', [CompletionResultType]::ParameterName, 'XISF: shuffle bytes before compressing them, which usually helps')

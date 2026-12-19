@@ -45,7 +45,7 @@ complete -c astroframe -n "__fish_astroframe_using_subcommand convert" -l bounds
 complete -c astroframe -n "__fish_astroframe_using_subcommand convert" -l map -d 'FITS: write the property ID as the keyword KEYWORD (repeatable)' -r
 complete -c astroframe -n "__fish_astroframe_using_subcommand convert" -l lossy -d 'XISF: convert samples the format cannot hold to physical values of this type' -r -f -a "float32\t''
 float64\t''"
-complete -c astroframe -n "__fish_astroframe_using_subcommand convert" -l force -d 'Replace outputs that exist'
+complete -c astroframe -n "__fish_astroframe_using_subcommand convert" -l force -d 'Replace outputs that exist, but never a frame given to this run'
 complete -c astroframe -n "__fish_astroframe_using_subcommand convert" -s n -l dry-run -d 'Print each report and write nothing'
 complete -c astroframe -n "__fish_astroframe_using_subcommand convert" -l shuffle -d 'XISF: shuffle bytes before compressing them, which usually helps'
 complete -c astroframe -n "__fish_astroframe_using_subcommand convert" -l rgb -d 'XISF: mark images of three or more channels that state no colour space as RGB'

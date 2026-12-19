@@ -23,7 +23,8 @@ Samples are written exactly as they were read unless you pass `--lossy`. Every i
 carried, with its keywords and properties. What the target format cannot hold is counted on the
 input's line of output, and `--verbose` lists each item with the reason.
 
-An output that exists is kept unless you pass `--force`, and a frame is never written over itself.
+An output that exists is kept unless you pass `--force`. A frame given to the run is never replaced,
+even with `--force`: the input whose output would have that name is skipped.
 An output gets its name only once it is complete, so an interrupted run leaves no half-written
 frame under it.
 
@@ -67,12 +68,43 @@ what a reason quotes from the frame.
 ### JSON
 
 `--json` prints one JSON document for the run, and nothing else, on standard output. Why an input
-could not be read is also said on standard error.
+could not be read is also said on standard error. The document is compact, with each input on a line
+of its own; `astroframe info --json light.fits | jq` prints it like this:
 
 ```json
-{"format_version":1,"inputs":[
-{"path":"light.fits","format":"fits","error":null,"images":[{"geometry":{"width":4,"height":3,"channels":1},"sample_type":"int16","range":{"low":"0","high":"65535","source":"format_default"},"color_space":null,"cfa":null,"pixel_storage":"planar","keyword_count":9,"property_count":0,"declined":null,"keywords":null,"properties":null}]}
-]}
+{
+  "format_version": 1,
+  "inputs": [
+    {
+      "path": "light.fits",
+      "format": "fits",
+      "error": null,
+      "images": [
+        {
+          "geometry": {
+            "width": 4,
+            "height": 3,
+            "channels": 1
+          },
+          "sample_type": "int16",
+          "range": {
+            "low": "0",
+            "high": "65535",
+            "source": "format_default"
+          },
+          "color_space": null,
+          "cfa": null,
+          "pixel_storage": "planar",
+          "keyword_count": 9,
+          "property_count": 0,
+          "declined": null,
+          "keywords": null,
+          "properties": null
+        }
+      ]
+    }
+  ]
+}
 ```
 
 Every field is always present, and `null` when there is nothing to say. JSON numbers are whole and

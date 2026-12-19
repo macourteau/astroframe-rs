@@ -446,6 +446,58 @@ fn the_output_rules_skip_the_input_and_keep_what_exists() {
     assert_eq!(dir.names(), ["a.fit", "a.fits", "a.xisf"]);
 }
 
+/// An output that is also an input of the run is never written, `--force` or not, whichever of the
+/// two comes first and however the file is named.
+#[test]
+fn an_input_of_the_run_is_never_replaced() {
+    let dir = Dir::new("inputs");
+    let fits = dir.put("b.fits", &fits_u16());
+    let other = dir.put("a.fits", &fits_i16());
+    let xisf = dir.join("b.xisf");
+    let made = convert(&[
+        &other, &"--to", &"xisf", &"--lossy", &"float32", &"-o", &xisf,
+    ]);
+    assert_eq!(made.code, Some(0), "{made}");
+    let before = std::fs::read(&xisf).expect("the input");
+    let out = Dir::new("inputs_out");
+
+    for frames in [[&fits, &xisf], [&xisf, &fits]] {
+        for force in [&["--force"][..], &[], &["--force", "--dry-run"]] {
+            let mut args: Vec<&dyn AsRef<OsStr>> = vec![&frames[0], &frames[1], &"--to", &"xisf"];
+            args.extend(force.iter().map(|f| f as &dyn AsRef<OsStr>));
+            let ran = convert(&args);
+            assert_eq!(ran.code, Some(1), "{ran}");
+            assert!(ran.err.contains("is an input of this run"), "{ran}");
+            assert_eq!(std::fs::read(&xisf).expect("kept"), before, "{ran}");
+        }
+    }
+
+    // Where the file system ignores case, another spelling is the same file.
+    let upper = dir.join("B.FITS");
+    if upper.exists() {
+        let ran = convert(&[&upper, &"--to", &"fits", &"--force"]);
+        assert_eq!(ran.code, Some(1), "{ran}");
+        assert!(ran.err.contains("written over itself"), "{ran}");
+        let ran = convert(&[&fits, &dir.join("B.XISF"), &"--to", &"xisf", &"--force"]);
+        assert!(ran.err.contains("is an input of this run"), "{ran}");
+        assert_eq!(std::fs::read(&xisf).expect("kept"), before, "{ran}");
+    }
+
+    // Through a link, the input is the file the link names.
+    #[cfg(unix)]
+    {
+        let link = dir.join("c.xisf");
+        std::os::unix::fs::symlink(&xisf, &link).expect("links");
+        let same_name = dir.put("c.fits", &fits_u16());
+        let ran = convert(&[&same_name, &link, &"--to", &"xisf", &"--force"]);
+        assert!(ran.err.contains("is an input of this run"), "{ran}");
+        assert!(link.is_symlink(), "{ran}");
+    }
+
+    let elsewhere = convert(&[&fits, &"--to", &"xisf", &"--out-dir", &out.0, &"--force"]);
+    assert_eq!(elsewhere.code, Some(0), "{elsewhere}");
+}
+
 /// `--dry-run` prints each report and creates nothing; with `--strict` it answers which
 /// inputs convert without loss.
 #[test]

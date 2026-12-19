@@ -9,8 +9,8 @@
 //!    unreadable block leaves the rest carried. The plan reports the unreadable one.
 //! 3. `options.plan(&document)`, with one options value built before the loop for every input.
 //! 4. A refused plan skips the input; with `--strict`, so does any loss.
-//! 5. The output path is resolved and checked: never the input, never an output this run
-//!    already wrote, never an existing file unless `--force`.
+//! 5. The output path is resolved and checked: never an input of the run, never an output this
+//!    run already wrote, never an existing file unless `--force`.
 //! 6. With `--dry-run`, stop: nothing has been created.
 //! 7. A temporary file beside the output, created with `create_new`, goes to `plan.seekable`.
 //! 8. A second reader, whose chunks go to `write_at`.
@@ -96,7 +96,7 @@ pub struct Args {
     )]
     output: Option<PathBuf>,
 
-    /// Replace outputs that exist
+    /// Replace outputs that exist, but never a frame given to this run
     #[arg(long)]
     force: bool,
 
@@ -381,6 +381,8 @@ impl From<Unwritable> for Stop {
 /// What a run has done so far.
 #[derive(Default)]
 struct Run {
+    /// Every frame given, canonical.
+    inputs: HashSet<PathBuf>,
     converted: usize,
     skipped: usize,
     /// Every output this run wrote, or would write, canonical.
@@ -392,7 +394,14 @@ struct Run {
 pub fn run(args: Args) -> Result<Outcome, String> {
     let args = args.check()?;
     let options = options(&args);
-    let mut run = Run::default();
+    let mut run = Run {
+        inputs: args
+            .frames
+            .iter()
+            .filter_map(|frame| frame.canonicalize().ok())
+            .collect(),
+        ..Run::default()
+    };
     let mut aborted = false;
     for frame in &args.frames {
         match convert(&args, &options, frame, &mut run) {
@@ -641,8 +650,9 @@ fn output(args: &Args, input: &Path, run: &Run) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|e| format!("the output directory {}: {e}", dir.display()))?;
     let output = dir.join(name);
-    let same = input.canonicalize().is_ok_and(|input| input == output);
-    if same {
+    // The file that has this name, if any, which a link or another case can spell differently.
+    let existing = output.canonicalize().unwrap_or_else(|_| output.clone());
+    if input.canonicalize().is_ok_and(|input| input == existing) {
         return Err(if args.output.is_none() && args.out_dir.is_none() {
             format!(
                 "{} would be written over itself; give --out-dir to write it elsewhere",
@@ -652,7 +662,13 @@ fn output(args: &Args, input: &Path, run: &Run) -> Result<PathBuf, String> {
             format!("{} would be written over itself", text::path(&output))
         });
     }
-    if run.outputs.contains(&output) {
+    if run.inputs.contains(&existing) {
+        return Err(format!(
+            "{} is an input of this run, and is never replaced; give --out-dir to write elsewhere",
+            text::path(&output)
+        ));
+    }
+    if run.outputs.contains(&existing) {
         return Err(format!(
             "{} was written earlier in this run, and is never replaced",
             text::path(&output)

@@ -41,3 +41,4 @@
 | 39 | A resumed release never takes a channel back to an earlier version | implement, step 5 | A later release may be out by then |
 | 40 | Run files are kept for 45 days, since GitHub allows re-runs for 30 | implement, step 5 | A resumed run needs them |
 | 41 | jsign is pinned by checksum (7.7), which Dependabot cannot update | implement, step 5 | It is listed under what to update by hand in `docs/releasing-the-command.md` |
+| 42 | `convert --force` never replaces a file that is also an input of the run; the input that would is skipped | user | It destroyed an original before it was read. The C++ example converter still allows it |

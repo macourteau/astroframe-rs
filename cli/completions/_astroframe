@@ -39,7 +39,7 @@ _arguments "${_arguments_options[@]}" : \
 '--bounds=[XISF\: range of the images that state no usable one, as two numbers]:LO:HI:_default' \
 '*--map=[FITS\: write the property ID as the keyword KEYWORD (repeatable)]:ID=KEYWORD:_default' \
 '(--strict)--lossy=[XISF\: convert samples the format cannot hold to physical values of this type]:TYPE:(float32 float64)' \
-'--force[Replace outputs that exist]' \
+'--force[Replace outputs that exist, but never a frame given to this run]' \
 '-n[Print each report and write nothing]' \
 '--dry-run[Print each report and write nothing]' \
 '--shuffle[XISF\: shuffle bytes before compressing them, which usually helps]' \
