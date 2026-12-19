@@ -6,8 +6,7 @@
 #     verify-macos.sh [--not-notarized-yet] PROGRAM...
 set -euo pipefail
 
-# Whom the certificate names. The tests check programs of others.
-signer=${SIGNER:-Marc-Antoine Courteau}
+signer="Marc-Antoine Courteau"
 
 notarized=true
 if [ "${1:-}" = --not-notarized-yet ]; then
@@ -23,11 +22,11 @@ fail() {
 
 # An Apple root, the Developer ID intermediate, a Developer ID Application leaf, and the name in it.
 # Without this, `codesign --verify` accepts any certificate, one that somebody made with our name
-# included.
-requirement="anchor apple generic\
+# included. The tests put another requirement in its place, to reach the checks after it.
+requirement=${REQUIREMENT:-"anchor apple generic\
  and certificate 1[field.1.2.840.113635.100.6.2.6] exists\
  and certificate leaf[field.1.2.840.113635.100.6.1.13] exists\
- and certificate leaf[subject.O] = \"$signer\""
+ and certificate leaf[subject.O] = \"$signer\""}
 
 for program in "$@"; do
   codesign --verify --strict --verbose=2 "$program" \

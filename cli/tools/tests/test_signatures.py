@@ -191,8 +191,9 @@ class MacSignature(Checks):
         shutil.copyfile("/bin/ls", self.program)
         self.program.chmod(0o755)
 
-    def verify(self):
-        return run("/bin/bash", TOOLS / "verify-macos.sh", self.program)
+    def verify(self, *options, **changed):
+        script = ["/bin/bash", TOOLS / "verify-macos.sh", *options, self.program]
+        return run(*script, env={**os.environ, **changed})
 
     def test_unsigned(self):
         must("codesign", "--remove-signature", self.program)
@@ -221,8 +222,9 @@ class MacSignature(Checks):
         )  # fmt: skip
         return self.scratch / "certificate.p12"
 
-    def test_a_self_made_certificate_with_our_name(self):
-        certificate, keychain = self.self_made(), self.scratch / "test.keychain-db"
+    def sign_with_it(self, *options):
+        certificate = self.self_made()
+        keychain = self.scratch / f"{len(list(self.scratch.iterdir()))}-{len(options)}.keychain-db"
         self.addCleanup(run, "security", "delete-keychain", keychain)
         must("security", "create-keychain", "-p", "x", keychain)
         must("security", "import", certificate, "-k", keychain, "-P", 'a "b" \\c $d', "-T",
@@ -230,11 +232,26 @@ class MacSignature(Checks):
         must("security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k",
              "x", keychain)  # fmt: skip
         identity = must("security", "find-identity", "-p", "codesigning", keychain).split("1) ")[1]
-        must("codesign", "--force", "--options", "runtime", "--keychain", keychain, "--sign",
+        must("codesign", "--force", *options, "--keychain", keychain, "--sign",
              identity.split()[0], self.program)  # fmt: skip
+
+    def test_a_self_made_certificate_with_our_name(self):
+        self.sign_with_it("--options", "runtime")
         # It is whole, so nothing but whom it names can refuse it.
         must("codesign", "--verify", "--strict", self.program)
         self.refused(self.verify(), "it is not signed with the Developer ID")
+
+    def test_what_else_a_signature_needs(self):
+        """With any signer let through."""
+        anybody = {"REQUIREMENT": 'identifier "astroframe"'}
+        self.sign_with_it()
+        self.refused(self.verify(**anybody), "the hardened runtime is off")
+        self.sign_with_it("--options", "runtime")
+        self.refused(self.verify(**anybody), "it has no secure timestamp")
+        self.sign_with_it("--options", "runtime", "--timestamp")
+        signed = self.verify("--not-notarized-yet", **anybody)
+        self.assertEqual(signed.returncode, 0, signed.stdout)
+        self.refused(self.verify(**anybody), "Gatekeeper rejects it")
 
     def sign(self, **changed):
         certificate = subprocess.run(

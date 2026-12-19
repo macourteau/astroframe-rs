@@ -228,7 +228,9 @@ script calls `ImageWindow.open` and `ImageWindow.saveAs` on each file.
 Bumping the version is what makes a release: the release workflow tags `v$version` from
 `Cargo.toml`, and no commit-message prefix decides the version. Update the dependency line in
 `README.md` in the same change when the major or minor version moves; `tests/write_docs.rs` fails
-until it matches, and the release workflow runs the tests before it tags.
+until it matches, and the release workflow runs the tests before it tags. The command in `cli/` has a
+version and a release of its own; see
+[`docs/releasing-the-command.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/releasing-the-command.md).
 
 **The decoded bits are part of the public API.** A change that can alter a decoded sample for any
 input that decoded before is a minor bump at `0.x` and a major one after `1.0`. The exhaustive

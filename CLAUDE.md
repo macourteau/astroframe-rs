@@ -55,6 +55,12 @@ Those packages carry a copy of this crate, so a bump here raises the version in 
 too, and the `ffi` lane fails without it. Nothing checks the same for a fix in a dependency:
 raise the `ffi` version by hand when C and C++ callers need one.
 
+`cli/` releases the same way: raising the version in `cli/Cargo.toml` has `release-cli.yml` build, sign
+and publish the `astroframe` command, tagged `cli-v$version`, once the repository variable
+`CLI_RELEASE_ENABLED` is `true`. `docs/releasing-the-command.md` has the procedure, the credentials
+and how to resume a release that failed. Unlike the other two workflows, an existing tag does not
+stop that one, whose last step comes after the tag.
+
 Conventional-commit prefixes (`feat:`, `fix:`, `chore:`, `docs:`) are still house style for
 readability. They carry no release semantics here.
 
@@ -204,6 +210,12 @@ cargo deny --manifest-path cli/Cargo.toml --config deny.toml check licenses
 # After a change to its arguments, the same tests fail until this has written the man pages and the
 # completions again. They are committed, and the crate's package holds them.
 (cd cli && ASTROFRAME_GENERATE=1 cargo test --locked generated)
+
+# What `release-cli.yml` runs: the signature checks against unsigned, altered and forged programs,
+# and a release that stops anywhere and is resumed, against stand-ins. The checks of Windows programs
+# need osslsigncode 2.9 or later, and are skipped without it.
+(cd cli && python3 -m unittest discover tools/tests && shellcheck tools/*.sh)
+actionlint .github/workflows/release-cli.yml
 
 # The `cli-packages` lane, which runs when `cli/` changes: the program with what its packages hold,
 # then the packages, then each one unpacked or installed, and run. Signing a program comes between
