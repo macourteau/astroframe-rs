@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+PackageIdentifier: macourteau.astroframe
+PackageVersion: @VERSION@
+InstallerType: zip
+NestedInstallerType: portable
+Commands:
+- astroframe
+Installers:
+- Architecture: x64
+  NestedInstallerFiles:
+  - RelativeFilePath: astroframe-@VERSION@-x86_64-pc-windows-msvc\astroframe.exe
+    PortableCommandAlias: astroframe
+  InstallerUrl: @RELEASE@/astroframe-@VERSION@-x86_64-pc-windows-msvc.zip
+  InstallerSha256: @SHA256:astroframe-@VERSION@-x86_64-pc-windows-msvc.zip@
+- Architecture: arm64
+  NestedInstallerFiles:
+  - RelativeFilePath: astroframe-@VERSION@-aarch64-pc-windows-msvc\astroframe.exe
+    PortableCommandAlias: astroframe
+  InstallerUrl: @RELEASE@/astroframe-@VERSION@-aarch64-pc-windows-msvc.zip
+  InstallerSha256: @SHA256:astroframe-@VERSION@-aarch64-pc-windows-msvc.zip@
+ManifestType: installer
+ManifestVersion: 1.28.0
