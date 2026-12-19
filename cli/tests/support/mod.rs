@@ -15,6 +15,7 @@ use common::{Hdu, file};
 #[allow(unused_imports)] // for `xisf`
 use common::{Streams, assert_same_bits, digest, kind};
 
+use std::io::{PipeWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use xisf::{PropertyBlock, Unit, le_u16};
@@ -101,19 +102,28 @@ pub fn astroframe() -> Command {
     command
 }
 
-/// A run whose standard output nobody reads: the other end of the pipe is closed, as `| true`
-/// leaves it.
-pub fn with_closed_stdout(mut command: Command) -> Ran {
-    let (reader, writer) = std::io::pipe().expect("a pipe");
+/// The end of a pipe that nobody reads, as `| true` leaves it.
+///
+/// Dropping the other end is not enough on macOS, which cannot open a pipe that a new process does
+/// not inherit: one that another test starts in between holds that end until it exits. So this
+/// waits until a write fails.
+fn unread() -> PipeWriter {
+    let (reader, mut writer) = std::io::pipe().expect("a pipe");
     drop(reader);
-    command.stdout(writer).output().expect("runs").into()
+    while writer.write(b" ").is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    writer
 }
 
-/// The same for standard error.
+/// A run whose standard output nobody reads.
+pub fn with_closed_stdout(mut command: Command) -> Ran {
+    command.stdout(unread()).output().expect("runs").into()
+}
+
+/// A run whose standard error nobody reads.
 pub fn with_closed_stderr(mut command: Command) -> Ran {
-    let (reader, writer) = std::io::pipe().expect("a pipe");
-    drop(reader);
-    command.stderr(writer).output().expect("runs").into()
+    command.stderr(unread()).output().expect("runs").into()
 }
 
 pub fn ramp() -> Vec<u16> {
