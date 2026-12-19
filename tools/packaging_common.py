@@ -17,6 +17,13 @@ def output(*command, **options):
     ).stdout
 
 
+def command_target():
+    """What `astroframe` is built for on this machine: on Linux musl, so that it is static."""
+    version = output("rustc", "-vV").splitlines()
+    host = next(line.split()[1] for line in version if line.startswith("host:"))
+    return host.replace("-linux-gnu", "-linux-musl")
+
+
 def source_paths(sources):
     """The directories source files are compiled from, each with the name that stands for it.
 

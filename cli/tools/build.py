@@ -33,9 +33,7 @@ def main():
     )  # fmt: skip
     source = parser.parse_args().source.resolve()
 
-    version_info = common.output("rustc", "-vV").splitlines()
-    host = next(line.split()[1] for line in version_info if line.startswith("host:"))
-    target = host.replace("-linux-gnu", "-linux-musl")
+    target = common.command_target()
     metadata = json.loads(
         common.output("cargo", "metadata", "--locked", "--format-version", "1", cwd=source)
     )
