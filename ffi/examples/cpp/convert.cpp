@@ -282,6 +282,7 @@ af::options options(const arguments& a) {
 
 struct run_state {
     std::size_t converted = 0, skipped = 0;
+    std::set<fs::path> inputs;   // Every frame given, canonical.
     std::set<fs::path> outputs;  // Every output this run wrote, or would write, canonical.
     bool noted_xisf = false;
 };
@@ -379,10 +380,17 @@ fs::path output_path(const arguments& a, const fs::path& input, const run_state&
     const fs::path canonical = fs::canonical(dir, failed);
     if (failed) throw skip{"the output directory " + dir.string() + ": " + failed.message()};
     const fs::path output = canonical / wanted.filename();
-    if (fs::canonical(input, failed) == output && !failed)
+    // The file that has this name, if any, which a link or another case can spell differently.
+    fs::path existing = fs::canonical(output, failed);
+    if (failed) existing = output;
+    if (fs::canonical(input, failed) == existing && !failed)
         throw skip{output.string() + " would be written over itself" +
                    (a.output || a.out_dir ? "" : "; give --out-dir to write it elsewhere")};
-    if (run.outputs.count(output))
+    if (run.inputs.count(existing))
+        throw skip{output.string() +
+                   " is an input of this run, and is never replaced; give --out-dir to write "
+                   "elsewhere"};
+    if (run.outputs.count(existing))
         throw skip{output.string() + " was written earlier in this run, and is never replaced"};
     if (fs::exists(output) && !a.force)
         throw skip{output.string() + " exists; --force replaces it"};
@@ -526,6 +534,11 @@ int main(int argc, char** argv) {
 
     const af::options planned = options(*args);
     run_state run;
+    for (const auto& frame : args->frames) {
+        std::error_code failed;
+        const fs::path canonical = fs::canonical(frame, failed);
+        if (!failed) run.inputs.insert(canonical);
+    }
     bool aborted = false;
     const auto skipped = [&](const fs::path& frame, const string& reason) {
         ++run.skipped;

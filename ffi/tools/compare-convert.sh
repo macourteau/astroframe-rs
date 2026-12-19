@@ -98,7 +98,29 @@ compare() {
     fi
 }
 
+# One frame under two names that lead to the same output, which is the second of them. Neither
+# converter may write it, even with `--force`.
+collide() {
+    local side pair="$scratch/pair" ok=1
+    for side in rust cpp; do
+        local command=("$cpp")
+        if [ "$side" = rust ]; then command=("$rust" convert); fi
+        rm -rf "$pair" && mkdir "$pair"
+        cp "$1" "$pair/frame.fit" && cp "$1" "$pair/frame.xisf"
+        "${command[@]}" "$pair"/frame.* --to xisf --lossy float32 --force \
+            >/dev/null 2>"$scratch/$side.err" && ok=0
+        cmp -s "$1" "$pair/frame.xisf" || ok=0
+    done
+    cmp -s "$scratch/rust.err" "$scratch/cpp.err" || ok=0
+    if [ "$ok" -eq 1 ]; then same=$((same + 1)); else
+        differ=$((differ + 1))
+        echo "DIFFER, or an input was replaced: convert frame.fit frame.xisf --force, from $1" >&2
+        diff "$scratch/rust.err" "$scratch/cpp.err" | head -6 >&2 || true
+    fi
+}
+
 for frame in "$@"; do
+    collide "$frame"
     compare "$frame" -v --to fits
     compare "$frame" -v --to xisf
     compare "$frame" --to xisf --codec zlib --shuffle --checksum sha-1 --rgb --bounds 0:1
