@@ -6,9 +6,15 @@ continue the numbering at `08`. Two of those take a frame: `10_streamed_copy` co
 `11_converters` plans writes of it. The rest build what they write and need no frame;
 `09_lossless_query` writes nothing at all.
 
-For a complete program built from these pieces, see `astroframe convert` in
-[`cli/`](https://github.com/macourteau/astroframe-rs/tree/main/cli). It converts any number of
-frames to the other format.
+`astroframe convert`, in [`cli/`](https://github.com/macourteau/astroframe-rs/tree/main/cli), is a
+complete program built from these pieces, and the last row below. It is a command that users
+install, so it is a crate of its own and not a cargo example:
+
+```sh
+cargo run --release --manifest-path cli/Cargo.toml -- convert /path/to/frame.fits --to xisf
+```
+
+The others run by name:
 
 ```sh
 cargo run --release --example 01_header -- /path/to/frame.fits
@@ -33,6 +39,7 @@ slowly enough to be misleading about this crate's speed.
 | `12_multi_image` | Images of different geometry and sample format in one `Document`, with keywords and properties of its own. `Writer::image_index` and `remaining` drive the loop. The FITS layout that follows from the document, and the same document under `FitsLayout::Extensions`. |
 | `13_xisf_codecs` | The XISF options as a table: each codec with and without shuffling, a level, a subblock size, a checksum, big-endian, `Normal` storage and an embedded block. Prints `ImageReport::compression()` and `stored_bytes()` for a smooth image and for noise that no codec shortens. With `libzstd` off the zstd rows print the `Cause::Build` refusal. |
 | `14_sample_hooks` | `SampleConverter::normalize()` on a synthetic image, with a `SampleObserver` that reports the extent of the samples before and after and is read once `finish` has returned. The report shows the image as converted and not sample-lossless. |
+| [`cli/src/convert.rs`](https://github.com/macourteau/astroframe-rs/blob/main/cli/src/convert.rs) | Reading and writing together: frames from FITS to XISF and back. A header pass into a `Document`, each property block fetched on its own, so that one unreadable block leaves the rest carried, and one `WriteOptions` that plans every input. Then a temporary file, a second reader whose chunks go to `write_at`, a sync and a rename. The comment at the top of the file lists the steps. |
 
 ## What they are trying to teach
 
