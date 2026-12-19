@@ -11,7 +11,7 @@ categories = ["command-line-utilities", "science"]
 readme = "README.md"
 # The tests build their frames with the library's fixtures, in `../tests/common`, which no package
 # of this crate can hold.
-include = ["/src", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src", "/man", "/completions", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 # Kept out of the library's workspace, so that neither the argument parser nor libzstd's C code
 # enters the library's dependency graph or lockfile.
@@ -38,6 +38,9 @@ serde_json = "1.0.157"
 glob = "0.3.4"
 
 [dev-dependencies]
+# They write `man/` and `completions/` from the argument definitions.
+clap_complete = "4.6.12"
+clap_mangen = "0.3.4"
 # The expansion is compiled, and its unit tests run, on every system.
 glob = "0.3.4"
 # What the library's fixtures in `../tests/common` use, at the versions `../Cargo.toml` names.

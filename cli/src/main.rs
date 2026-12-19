@@ -8,6 +8,8 @@
 
 mod convert;
 mod frames;
+#[cfg(test)]
+mod generated;
 mod info;
 mod streams;
 mod text;

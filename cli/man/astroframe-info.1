@@ -1,0 +1,37 @@
+.TH "astroframe-info" 1 "" astroframe
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+astroframe\-info \- Show what frames hold, without reading their pixels
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH SYNOPSIS
+\fBastroframe info\fR [OPTIONS] <FRAME>...
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Show what frames hold, without reading their pixels
+.PP
+For each image of a frame: its geometry, sample type, range, colour and storage, and how many keywords and properties it has, or why it cannot be read. Values from the frame, which can include where it was taken, are printed only with \-\-metadata.
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-metadata\fR
+Print every keyword and property, with its value
+.TP
+\fB\-\-json\fR
+Print one JSON document
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+<\fIFRAME\fR>
+Frames to describe
+.SH "EXIT STATUS"
+.nf
+  0  every image of every input can be read
+  1  at least one input or image was declined
+  2  the command line is wrong, and nothing was opened
+  3  the operating system failed, and the run stopped
+.fi
