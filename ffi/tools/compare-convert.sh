@@ -22,10 +22,10 @@ set -euo pipefail
 ffi="$(cd "$(dirname "$0")/.." && pwd)"
 rust="$ffi/../cli/target/release/astroframe"
 cpp="$ffi/build/convert"
-# `astroframe 0.1.0 (library 0.5.1)`
-read -r _ version _ library <<<"$("$rust" --version)"
+# The command, the library and the C interface have one version.
+read -r _ version <<<"$("$rust" --version)"
 rust_creator="astroframe-cli $version"
-cpp_creator="astroframe ${library%)}"
+cpp_creator="astroframe $version"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 same=0 differ=0 wrote=0

@@ -5,7 +5,7 @@ FITS and XISF image frames, with a C++17 wrapper. It covers both reading and wri
 metadata and sample converters.
 
 **It is unstable.** Any version may rename or remove anything, or change its layout. Build against
-one version and link that same version.
+one version and link that same version. It is the version of the Rust library inside.
 
 ```cpp
 #include <astroframe.hpp>

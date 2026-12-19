@@ -39,7 +39,7 @@ dependency graph or lockfile. It uses only the library's public API.
 | --- | --- |
 | `astroframe convert FRAME... --to fits\|xisf [options]` | What the example does today, with the same options, rules and exit statuses |
 | `astroframe info FRAME... [--metadata] [--json]` | Per image: geometry, sample type, range, colour, storage, and how many keywords and properties it has, or why the library declines it. `--metadata` adds their names and values. `--json` prints the same facts as JSON |
-| `astroframe --version`, `--help` | The command's version and the library's; usage |
+| `astroframe --version`, `--help` | The version; usage |
 
 - Exit statuses are shared: 0 success, 1 at least one input was skipped or declined, 2 a wrong
   command line, 3 the operating system failed and the run stopped.
@@ -60,12 +60,12 @@ argument definitions. Every published binary can write zstd.
 
 ### Versions and tags
 
-The crate has its own version, starting at 0.1.0. Raising it in `cli/Cargo.toml` on `main` is the
-release action, as for the library and `ffi/`, and the tag is `cli-v$version`. A change is breaking
-when it alters or removes an option, an exit status or a JSON field, or when it alters what a written file decodes
-to or which inputs are refused or lose metadata. The second half is the library's own rule, so
-taking up a breaking library release is a breaking release of the command. The wording of messages
-is not covered.
+The command, the library and `ffi/` share one version, raised together, and the command requires that
+exact library. Raising it in `cli/Cargo.toml` on `main` releases the command, tagged `cli-v$version`.
+A change to the command is breaking when it alters or removes an option, an exit status or a JSON
+field, or when it alters what a written file decodes to or which inputs are refused or lose metadata.
+A breaking change to any of the three is a breaking version of all. The wording of messages is not
+covered.
 
 ### Release artifacts
 
@@ -96,9 +96,8 @@ SmartScreen can still warn about a signed file it has not seen often.
 **Release order.** It protects two properties: nothing public exists until every artifact has
 passed, and no channel points at something missing.
 
-1. Package the crate as crates.io will receive it, with the library resolved from crates.io. Build
-   every artifact from that package, so that a library change not yet released stops the release
-   here rather than shipping in some channels.
+1. Package the crate as crates.io will receive it, once the library of the same
+   version is there. Build every artifact from that package.
 2. Build and test on each target platform.
 3. Sign, notarize and verify. A missing credential or a failed check stops the release; there is no
    unsigned fallback.

@@ -1,6 +1,6 @@
 [package]
 name = "astroframe-cli"
-version = "0.1.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -40,9 +40,10 @@ default = ["zstd"]
 # Writing zstd, which compiles libzstd from C. Reading it needs nothing.
 zstd = ["astroframe/libzstd"]
 
-# The version is what a package from crates.io builds against, the path what a checkout does.
+# The version is what a package from crates.io builds against, the path what a checkout does. Both are
+# the library of the same version: the two are released together.
 [dependencies]
-astroframe = { version = "0.5.1", path = ".." }
+astroframe = { version = "=0.5.1", path = ".." }
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

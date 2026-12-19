@@ -43,23 +43,27 @@ added or removed, `Note`s included, their order, a refusal's class, a `Subject` 
 breaking. A change to the bytes alone, to `Finding::detail` or any text, or to a
 `Residency::bytes` figure is not.
 
-`ffi/Cargo.lock`, `cli/Cargo.lock` and `fuzz/Cargo.lock` record this crate's version, so a bump
-updates all three: `cargo update -w` in each directory. The `ffi`, `cli` and `msrv` lanes fail on a
-stale one. A breaking bump also moves the version `cli/Cargo.toml` requires.
+**The library, the C interface and the command have one version, and every release is of all three.**
+Users then have one number to compare. A bump raises `version` in `Cargo.toml`, `ffi/Cargo.toml` and
+`cli/Cargo.toml`, and the version `cli/Cargo.toml` requires of the library, which is exactly that one
+(`=`). CI's `greps` job fails when one was left out. Four lockfiles record it as well: run
+`cargo update -w` at the root and in `ffi/`, `cli/` and `fuzz/`. The `ffi`, `cli` and `msrv` lanes fail
+on a stale one.
 
-`ffi/` releases the same way under a version of its own: raising it in `ffi/Cargo.toml` has
-`release-ffi.yml` attach the prebuilt packages to a GitHub release tagged `ffi-v$version`. It is
-not published to crates.io.
+So a fix to one of the three, or to a dependency that only its packages carry, is a release of all,
+and a breaking change to one is a breaking version of all. `cli/README.md` says what is breaking in
+the command. The changelog entry says which of the three changed.
 
-Those packages carry a copy of this crate, so a bump here raises the version in `ffi/Cargo.toml`
-too, and the `ffi` lane fails without it. Nothing checks the same for a fix in a dependency:
-raise the `ffi` version by hand when C and C++ callers need one.
+The three are released by a workflow each, which the same push starts:
 
-`cli/` releases the same way: raising the version in `cli/Cargo.toml` has `release-cli.yml` build, sign
-and publish the `astroframe` command, tagged `cli-v$version`, once the repository variable
-`CLI_RELEASE_ENABLED` is `true`. `docs/releasing-the-command.md` has the procedure, the credentials
-and how to resume a release that failed. Unlike the other two workflows, an existing tag does not
-stop that one, whose last step comes after the tag.
+- `release.yml` publishes the library to crates.io and tags `v$version`.
+- `release-ffi.yml` attaches the prebuilt packages to a GitHub release tagged `ffi-v$version`. They are
+  not published to crates.io.
+- `release-cli.yml` waits for the library, then builds, signs and publishes the `astroframe` command,
+  tagged `cli-v$version`, once the repository variable `CLI_RELEASE_ENABLED` is `true`.
+  `docs/releasing-the-command.md` has the procedure, the credentials and how to resume a release that
+  failed. Unlike the other two, an existing tag does not stop it, since its last step comes after the
+  tag.
 
 Conventional-commit prefixes (`feat:`, `fix:`, `chore:`, `docs:`) are still house style for
 readability. They carry no release semantics here.

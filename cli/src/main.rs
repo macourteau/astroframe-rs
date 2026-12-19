@@ -14,7 +14,6 @@ mod info;
 mod streams;
 mod text;
 
-use astroframe::{Document, Format, ImageSpec, Reader, SampleFormat, SampleSlice, WriteOptions};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
 use std::process::ExitCode;
@@ -79,16 +78,7 @@ fn main() -> ExitCode {
 
 /// Print the help or the version that was asked for.
 fn answer(asked: &clap::Error) -> Outcome {
-    let printed = if asked.kind() == ErrorKind::DisplayVersion {
-        streams::out(format_args!(
-            "astroframe {} (library {})",
-            env!("CARGO_PKG_VERSION"),
-            library_version().as_deref().unwrap_or("unknown")
-        ))
-    } else {
-        asked.print().map_err(Into::into)
-    };
-    match printed {
+    match asked.print().map_err(streams::Unwritable::from) {
         Ok(()) => Outcome::Done,
         Err(error) => {
             streams::err(format_args!("{error}"));
@@ -107,25 +97,6 @@ fn wrong(subcommand: &str, message: String) -> ! {
         .expect("a subcommand that ran")
         .error(ErrorKind::ValueValidation, message)
         .exit()
-}
-
-/// The version of the library this command is linked with. The library has no item that says it,
-/// but writes it in every XISF file, so one is written to memory and read back.
-fn library_version() -> Option<String> {
-    let document = Document::from(ImageSpec::new(1, 1, 1, SampleFormat::U8).ok()?);
-    let plan = WriteOptions::new(Format::Xisf).plan(&document);
-    let mut writer = plan.sequential(Vec::new()).ok()?;
-    writer.write_image(SampleSlice::U8(&[0])).ok()?;
-    let (file, _) = writer.finish().ok()?;
-    let mut reader = Reader::sequential(file.as_slice()).ok()?;
-    reader.next_image().ok()?;
-    let header = reader.current_header().ok()?;
-    let module = header
-        .properties()
-        .iter()
-        .find(|p| p.id() == "XISF:CreatorModule")?;
-    let version = module.value().as_str()?.strip_prefix("astroframe ")?;
-    Some(version.to_owned())
 }
 
 #[cfg(test)]

@@ -217,26 +217,17 @@ fn a_wrong_command_line_exits_2_with_nothing_written() {
     assert_eq!(dir.names(), ["a.fits", "b.fits"], "nothing was written");
 }
 
-/// No subcommand is a wrong command line, and `--version` names the command's version and the
-/// version of the library it is linked with.
+/// No subcommand is a wrong command line, and `--version` names the one version that the command and
+/// the library have.
 #[test]
-fn the_command_says_its_version_and_the_librarys() {
+fn the_command_says_its_version() {
     let bare: Ran = astroframe().output().expect("runs").into();
     assert_eq!(bare.code, Some(2), "{bare}");
     assert!(bare.out.is_empty(), "{bare}");
-    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml"))
-        .expect("the library's manifest");
-    let library = manifest
-        .lines()
-        .find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"'))
-        .expect("a version");
     for flag in ["--version", "-V"] {
         let ran: Ran = astroframe().arg(flag).output().expect("runs").into();
         assert_eq!(ran.code, Some(0), "{ran}");
-        let want = format!(
-            "astroframe {} (library {library})\n",
-            env!("CARGO_PKG_VERSION")
-        );
+        let want = concat!("astroframe ", env!("CARGO_PKG_VERSION"), "\n");
         assert_eq!(ran.out, want, "{ran}");
     }
 }

@@ -5,6 +5,10 @@ Every published version is recorded here, newest first. The format follows
 
 ## How this crate versions
 
+**The library, the C interface in `ffi/` and the `astroframe` command in `cli/` have one version**,
+from 0.5.1 on, and are released together. A version that breaks one of them is a breaking version of
+all three, and its entry says which one broke.
+
 **The decoded bits are part of the public API.** A release that changes one ULP of output for
 an input a previous release decoded is a breaking change, which below `1.0` means `0.1 → 0.2`
 and never `0.1.0 → 0.1.1`. Whether a change moves a bit is a judgement about arithmetic rather
@@ -29,6 +33,11 @@ form, an error's text, a variant added to a `#[non_exhaustive]` enum and a `Resi
 figure are not part of it. `tests/write_matrix.rs` and `tests/write_validation.rs` are what
 settle it, so **every entry from 0.5.0 on also states whether a reread of written output moved
 and whether a plan's verdict moved.**
+
+## [Unreleased]
+
+- The example `convert` is the `astroframe` command's `convert`, which installs without Rust. It is a
+  crate of its own, `astroframe-cli`, so the package of this library no longer holds the example.
 
 ## [0.5.1] — 2026-12-18
 
