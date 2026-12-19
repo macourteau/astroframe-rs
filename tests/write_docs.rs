@@ -274,3 +274,26 @@ fn the_readme_describes_a_reader_and_a_writer() {
         ],
     );
 }
+
+/// The dependency line in the README names the version being built, as `major.minor`. The release
+/// workflow runs the tests before it tags, so a bump that leaves the README behind is not tagged.
+#[test]
+fn the_readme_depends_on_the_version_being_built() {
+    let line = concat!(
+        "astroframe = \"",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR"),
+        "\""
+    );
+    let readme = include_str!("../README.md");
+    let found: Vec<&str> = readme
+        .lines()
+        .filter(|l| l.starts_with("astroframe = "))
+        .collect();
+    assert_eq!(
+        found,
+        [line],
+        "README.md's dependency line does not match the version in Cargo.toml"
+    );
+}
