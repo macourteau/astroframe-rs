@@ -273,6 +273,13 @@ class MacSignature(Checks):
             "/bin/bash", TOOLS / "sign-macos.sh", self.program, env={**environment, **secrets}
         )
 
+    def test_the_signing_machine_never_runs_the_program(self):
+        script = (TOOLS / "sign-macos.sh").read_text()
+        calls = [line for line in script.splitlines() if line.startswith('"$tools/verify-macos.sh"')]
+        self.assertEqual(
+            [call.split()[1] for call in calls], ["--not-notarized-yet", "--without-running"]
+        )
+
     def test_signing_without_a_credential(self):
         for name in ("MACOS_CERTIFICATE_P12_BASE64", "APPLE_API_KEY_P8_BASE64", "APPLE_TEAM_ID"):
             with self.subTest(name):

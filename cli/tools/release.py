@@ -47,7 +47,8 @@ How to use the command: https://github.com/{repository}/tree/{tag}/cli
 
 `SHA256SUMS` has the checksum of every file. To check that a file was built from this repository:
 
-    gh attestation verify FILE --repo {repository}
+    gh attestation verify FILE --repo {repository} \\
+      --signer-workflow {repository}/.github/workflows/release-cli.yml
 """
 
 

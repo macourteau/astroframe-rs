@@ -29,7 +29,8 @@ on:
 permissions:
   contents: read
 
-# Releases wait for each other, and are never cancelled half way. A trial stands in nobody's way.
+# Releases wait for each other, and one that has started is never cancelled. GitHub keeps one waiting
+# run and cancels it when another arrives. A trial stands in nobody's way.
 concurrency:
   group: ${{ (github.event_name == 'push' || inputs.publish) && 'release-cli' || github.run_id }}
   cancel-in-progress: false
@@ -42,8 +43,8 @@ env:
 # Every action is pinned by commit: what is built here is signed, and some jobs hold a credential.
 # Dependabot updates the pins, with the versions beside them.
 #
-# The jobs that name the environment `release` hold a credential. They compile nothing, and no other
-# job names it.
+# The jobs that name the environment `release` hold a credential. They compile nothing and never run
+# the program, and no other job names it.
 #
 # A run can be resumed for 30 days, so the files that its jobs hand on are kept for longer.
 jobs:

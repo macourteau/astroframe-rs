@@ -42,4 +42,5 @@ for program in "$@"; do
     --storepass env:AZ_TOKEN --alias "$SIGN_ALIAS" --alg SHA-256 \
     --tsaurl "$timestamps" --tsmode RFC3161 "$program"
 done
+unset AZ_TOKEN
 "$tools/verify-windows.sh" "$@"

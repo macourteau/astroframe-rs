@@ -141,4 +141,5 @@ submission="$(answer id)"
 [ -z "$submission" ] || notary log "$submission" || true
 [ "$(answer status)" = Accepted ] || fail "Apple did not accept the programs"
 
-"$tools/verify-macos.sh" "$@"
+# The credentials are still on this machine. The job that makes the packages runs the program.
+"$tools/verify-macos.sh" --without-running "$@"

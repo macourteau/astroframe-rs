@@ -13,6 +13,10 @@ Nothing is released unless the repository variable `CLI_RELEASE_ENABLED` is `tru
 gh variable set CLI_RELEASE_ENABLED --body true
 ```
 
+While it is `true`, every push to `main` that changes `cli/Cargo.toml` releases the version in it if
+crates.io does not have it, whatever the change was. Clearing the variable does not stop a run that
+has started, or one that is resumed: cancel the run.
+
 A version that was merged while the variable was not set is released by hand, from `main`:
 
 ```sh
@@ -23,7 +27,7 @@ gh workflow run release-cli.yml --ref main -f publish=true
 
 | Step | Job | Leaves behind |
 | --- | --- | --- |
-| 1 | Package the crate, with the library from crates.io | Nothing public |
+| 1 | Package the crate, with the library from crates.io | The files of the run |
 | 2 | Build and test that package on six platforms | |
 | 3 | Sign and notarize the macOS programs, sign the Windows ones, verify both | |
 | 4 | Make the archives and packages, run the command from each, verify the signatures in the archives, compute `SHA256SUMS`, attest | Attestations, which are public |
@@ -31,6 +35,9 @@ gh workflow run release-cli.yml --ref main -f publish=true
 | 6 | Publish the crate | **Cannot be undone** |
 | 7 | Publish the draft | The release and its tag |
 | 8 | Update the Homebrew tap, winget and the AUR, each in a job of its own | |
+
+Anyone signed in to GitHub can download the files of a run for the 45 days it keeps them, the signed
+programs of a trial included.
 
 If step 1 fails because crates.io has no such version of the library, release the library first.
 
@@ -65,6 +72,7 @@ replaced; if it is, nothing is built and the run finishes from the draft.
 | `is not the package this release was built from`, or `was not published from the files of this run` | Another package took this version. Nothing of the run became public. Delete the draft and raise the version |
 | `cli-v... is on ...` | The tag exists on another commit. Find out who made it before deleting it |
 | `cargo published the crate and the index does not have it yet` | Wait a few minutes and re-run the failed job |
+| The run was cancelled while it waited | A release was running, and a later run took its place. That one releases the version on `main`, so there is nothing to do. If the version was raised twice, the first of the two is never released |
 | A notice that a channel was not updated | The notice says why. It is not a failure |
 
 After 30 days, a run whose crate is not published is replaced by a new one. If the crate is
@@ -109,7 +117,7 @@ Until a channel has the package, and until its secret below exists, step 8 leave
 ## Credentials
 
 The environment `release`, which only `main` can use, holds them as secrets. The jobs that name that
-environment compile nothing. Set one with `gh secret set NAME --env release`, which asks for the
+environment compile nothing and never run the program. Set one with `gh secret set NAME --env release`, which asks for the
 value or reads it from standard input, and then run the trial.
 
 | Secret | What it is | To replace it |

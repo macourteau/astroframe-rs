@@ -42,3 +42,5 @@
 | 40 | Run files are kept for 45 days, since GitHub allows re-runs for 30 | implement, step 5 | A resumed run needs them |
 | 41 | jsign is pinned by checksum (7.7), which Dependabot cannot update | implement, step 5 | It is listed under what to update by hand in `docs/releasing-the-command.md` |
 | 42 | `convert --force` never replaces a file that is also an input of the run; the input that would is skipped | user | It destroyed an original before it was read. The C++ example converter has the same rule |
+| 43 | The macOS signing job checks the signed program without running it; the packaging job, which has no credential, runs it | review | A compromised dependency could read the Apple keys from the machine that signs |
+| 44 | The macOS check requires the team as well as the name | review | Another developer can have the same name |
