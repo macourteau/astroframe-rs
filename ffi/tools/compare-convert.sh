@@ -6,8 +6,8 @@
 #   - the XISF creation time, read from the clock
 #   - the application an XISF file says created it: `astroframe-cli VERSION` from the command,
 #     the library's own `astroframe VERSION` from the C++ one. The two texts differ in length, so
-#     the header's length is taken out of each number that includes it: the positions of the
-#     blocks, the size of the file and the memory needed
+#     what that moves is taken out of the numbers it moves: the header's length, the positions of
+#     the blocks, the size of the file and the memory needed
 #   - the wording of a usage error, which the command leaves to its argument parser
 #
 #     tools/compare-convert.sh FRAME...
@@ -48,16 +48,17 @@ mask() {
     esac
 }
 
-# What one side printed, without the length of the header of the XISF file it wrote. A refused plan
-# for XISF writes none and still prints the memory, which holds the creator's text.
+# What one side printed, without what its creator's text adds: to the size of an XISF file it wrote,
+# by the length of the header, and to the memory of a plan for XISF, by the length of the text.
 said() {
-    local side="$1" creator="$2" length=0 file
-    if grep -q ': plan for XISF$' "$scratch/$side.out"; then length="${#creator}"; fi
+    local side="$1" creator="$2" header=0 text=0 file
     for file in "$scratch/$side/files"/*.xisf; do
-        [ -e "$file" ] && length="$(perl -0777 -ne 'print unpack "V", substr($_, 8, 4)' "$file")"
+        [ -e "$file" ] && header="$(perl -0777 -ne 'print unpack "V", substr($_, 8, 4)' "$file")"
     done
-    length="$length" perl -pe '
-        s/(converted, |bytes: |at most )(\d+)(?= bytes| \})/$1 . ($2 - $ENV{length})/ge' \
+    if grep -q ': plan for XISF$' "$scratch/$side.out"; then text="${#creator}"; fi
+    header="$header" text="$text" perl -pe '
+        s/(converted, )(\d+)(?= bytes)/$1 . ($2 - $ENV{header})/e;
+        s/(bytes: |at most )(\d+)/$1 . ($2 - $ENV{text})/ge if /^  residency: /' \
         "$scratch/$side.out"
 }
 
