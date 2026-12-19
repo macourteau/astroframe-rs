@@ -43,8 +43,9 @@ env:
 # Every action is pinned by commit: what is built here is signed, and some jobs hold a credential.
 # Dependabot updates the pins, with the versions beside them.
 #
-# The jobs that name the environment `release` hold a credential. They compile nothing and never run
-# the program, and no other job names it.
+# The jobs that name an environment hold a credential. They compile nothing and never run the program.
+# The environments keep the credentials of Apple, of Azure and crates.io, and of the package managers
+# from each other.
 #
 # A run can be resumed for 30 days, so the files that its jobs hand on are kept for longer.
 jobs:
@@ -140,7 +141,7 @@ jobs:
     name: 3. Sign and notarize (macOS)
     needs: build
     runs-on: macos-latest
-    environment: release
+    environment: release-macos
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -359,7 +360,7 @@ jobs:
     needs: [plan, publish]
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
-    environment: release
+    environment: release-channels
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -374,7 +375,7 @@ jobs:
     needs: [plan, publish]
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
-    environment: release
+    environment: release-channels
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -389,7 +390,7 @@ jobs:
     needs: [plan, publish]
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
-    environment: release
+    environment: release-channels
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

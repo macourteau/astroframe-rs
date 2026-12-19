@@ -116,9 +116,15 @@ Until a channel has the package, and until its secret below exists, step 8 leave
 
 ## Credentials
 
-The environment `release`, which only `main` can use, holds them as secrets. The jobs that name that
-environment compile nothing and never run the program. Set one with `gh secret set NAME --env release`, which asks for the
-value or reads it from standard input, and then run the trial.
+They are secrets of three environments, which only `main` can use. The jobs that name one compile
+nothing and never run the program. Set one with `gh secret set NAME --env ENVIRONMENT`, which asks for
+the value or reads it from standard input, and then run the trial.
+
+| Environment | Holds |
+| --- | --- |
+| `release-macos` | `MACOS_*` and `APPLE_*` |
+| `release` | `AZURE_*`. Azure and crates.io trust this name |
+| `release-channels` | `TAP_DEPLOY_KEY`, `WINGET_TOKEN` and `AUR_SSH_KEY` |
 
 | Secret | What it is | To replace it |
 | --- | --- | --- |
@@ -127,7 +133,7 @@ value or reads it from standard input, and then run the trial.
 | `APPLE_API_KEY_P8_BASE64` | The App Store Connect API key that submits programs for notarization | Create a key with the *Developer* role at <https://appstoreconnect.apple.com/access/integrations/api>, and revoke the earlier one |
 | `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID` | The names of that key and of its issuer | They are shown beside the key |
 | `APPLE_TEAM_ID` | The team that the certificate must be of | Only with the Apple account |
-| `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | The Entra identity that can sign with one certificate profile. They are not secret: the identity trusts this environment of this repository, and there is no password | Create another app registration with a federated credential for the same subject and the role *Artifact Signing Certificate Profile Signer* on the profile, then delete the earlier one |
+| `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | The Entra identity that can sign with one certificate profile. They are not secret: the identity trusts the environment `release` of this repository, and there is no password | Create another app registration with a federated credential for the same subject and the role *Artifact Signing Certificate Profile Signer* on the profile, then delete the earlier one |
 | `TAP_DEPLOY_KEY` | The private half of a deploy key of `macourteau/homebrew-tap` that can write | `ssh-keygen -t ed25519 -N '' -f tap`, then `gh repo deploy-key add tap.pub --repo macourteau/homebrew-tap --allow-write`, and delete the earlier key |
 | `WINGET_TOKEN` | A classic token with the scope `public_repo`, of a GitHub account that owns a fork of `microsoft/winget-pkgs` and nothing else. Never the maintainer's own: it could write to this repository | Create one as that account, and delete the earlier one |
 | `AUR_SSH_KEY` | The private half of a key that is used for the AUR alone | `ssh-keygen -t ed25519 -N '' -f aur`, and put `aur.pub` in the AUR account in place of the earlier one |

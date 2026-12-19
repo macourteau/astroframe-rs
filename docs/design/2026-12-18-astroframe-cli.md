@@ -116,8 +116,8 @@ existing tag does not skip step 8. A different commit whose version is already o
 releases nothing.
 
 **Credential isolation.** It protects the signing identity, since the repository is public. All
-release credentials live in a GitHub environment that only `main` can use. Only the jobs that sign
-or publish name it, and those jobs compile nothing. Windows signing uses a short-lived token under
+release credentials live in GitHub environments that only `main` can use. Only the jobs that sign or
+publish name one, and those jobs compile nothing and never run the program. Windows signing uses a short-lived token under
 an Entra identity of this repository's own. The tap credential can write to the tap and nothing else. winget needs a
 classic GitHub token, which can write to every public repository of its account, so it belongs to a
 separate GitHub account that owns only a fork of `winget-pkgs`. The AUR key is used for nothing

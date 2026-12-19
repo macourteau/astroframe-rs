@@ -11,7 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     if: github.actor == 'dependabot[bot]'
     steps:
-      - uses: dependabot/fetch-metadata@v3
+      # Pinned by commit: this job can write to the repository, and decides what merges.
+      - uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         id: meta
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

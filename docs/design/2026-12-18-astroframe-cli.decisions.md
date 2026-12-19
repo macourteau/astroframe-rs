@@ -44,3 +44,5 @@
 | 42 | `convert --force` never replaces a file that is also an input of the run; the input that would is skipped | user | It destroyed an original before it was read. The C++ example converter has the same rule |
 | 43 | The macOS signing job checks the signed program without running it; the packaging job, which has no credential, runs it | review | A compromised dependency could read the Apple keys from the machine that signs |
 | 44 | The macOS check requires the team as well as the name | review | Another developer can have the same name |
+| 45 | Three environments, for Apple, for Azure with crates.io, and for the package managers | user | No job can be given a credential it does not use |
+| 46 | Updates of actions and of the nFPM image still merge by themselves, seven days after their release | user | A person reading them would add work and find little; a tampered version is usually found within days |
