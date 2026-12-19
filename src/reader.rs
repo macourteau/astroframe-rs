@@ -12,7 +12,7 @@ use crate::header::{Bounds, BoundsUnavailable, DeclineReason, Format, Geometry, 
 use crate::image::Image;
 use crate::limits::{Limits, narrow};
 use crate::metadata::{BlockBytes, Property, PropertyBlock, PropertyValue};
-use crate::normalize::{Normalizer, SampleRange};
+use crate::normalize::{Normalizer, Sample, SampleRange};
 use crate::options::DecodeOptions;
 use crate::samples::{SampleSlice, Samples};
 use crate::source::{Seekable, Sequential, Source};
@@ -1035,14 +1035,42 @@ impl<S: Source> Reader<S> {
     /// [`Error::LimitExceeded`] for the total-samples and decoded-output-byte caps. Then
     /// whatever [`Chunks::next_chunk`] raises for the rest of the decode.
     pub fn read_samples_into(&mut self, dst: &mut Samples) -> Result<()> {
+        samples_dispatch!(Samples, dst, v => self.read_samples_into_slice(v))
+    }
+
+    /// Decode native samples into memory the caller owns, such as part of a larger allocation
+    /// or a buffer another language allocated.
+    ///
+    /// As [`Reader::read_samples_into`], which calls it, with the sample type stated by `T`
+    /// rather than by a [`Samples`] variant.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::read_samples_into`], a `T` that is not the header's sample format being the
+    /// variant that does not match.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn f(reader: &mut astroframe::Reader<impl astroframe::Source>) -> astroframe::Result<()> {
+    /// // Two frames of one shape, side by side in one allocation.
+    /// let len = reader.destination_len()?;
+    /// let mut frames = vec![0u16; 2 * len];
+    /// for frame in frames.chunks_exact_mut(len) {
+    ///     reader.read_samples_into_slice(frame)?;
+    ///     reader.next_image()?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn read_samples_into_slice<T: Sample>(&mut self, dst: &mut [T]) -> Result<()> {
         let header = self.current_header_for_pixels()?;
         let format = header.sample_format().ok_or_else(|| {
             Error::invalid_request("read_samples_into: this position reports no sample format")
         })?;
-        if dst.format() != format {
+        if T::FORMAT != format {
             return Err(Error::invalid_request(format!(
                 "read_samples_into: destination is {:?}, the file stores {format:?}",
-                dst.format()
+                T::FORMAT
             )));
         }
         let expected = self.destination_len_of(&header)?;
@@ -1056,7 +1084,7 @@ impl<S: Source> Reader<S> {
 
         let mut chunks = self.chunks();
         while let Some(chunk) = chunks.next_chunk()? {
-            copy_samples(&chunk, dst)?;
+            copy_samples(&chunk, dst);
         }
         Ok(())
     }
@@ -1448,42 +1476,24 @@ fn output_bytes(samples: usize, width: u64) -> Result<u64> {
 }
 
 /// Copy one chunk into its slice of a native-sample destination.
-fn copy_samples(chunk: &Chunk<'_>, dst: &mut Samples) -> Result<()> {
-    macro_rules! arm {
-        ($src:expr, $variant:ident) => {{
-            // `read_samples_into` has already required the destination's variant to match
-            // the header's sample format, the chunk's variant comes from scratch built from
-            // that same format, and `dst` is borrowed mutably for the whole loop, so it
-            // cannot change underneath. A mismatch is this crate contradicting itself, not a
-            // caller mistake -- and `InvalidRequest` would have told the caller to fix
-            // something they did nothing wrong in.
-            let Samples::$variant(out) = dst else {
-                unreachable!(
-                    "internal invariant violated: the destination's sample variant changed \
-                     mid-decode, after `read_samples_into` matched it against the header"
-                );
-            };
-            let range = chunk.range();
-            // See the matching comment in `read_image_into`: this is the same decoder-internal
-            // invariant, not a file defect, so it panics rather than misreporting `Malformed`.
-            let target = out.get_mut(range.clone()).unwrap_or_else(|| {
-                panic!("internal invariant violated: chunk covers destination range {range:?}, beyond it")
-            });
-            target.copy_from_slice($src);
-            Ok(())
-        }};
-    }
-    match chunk.samples() {
-        SampleSlice::U8(s) => arm!(s, U8),
-        SampleSlice::U16(s) => arm!(s, U16),
-        SampleSlice::U32(s) => arm!(s, U32),
-        SampleSlice::U64(s) => arm!(s, U64),
-        SampleSlice::I16(s) => arm!(s, I16),
-        SampleSlice::I32(s) => arm!(s, I32),
-        SampleSlice::I64(s) => arm!(s, I64),
-        SampleSlice::F32(s) => arm!(s, F32),
-        SampleSlice::F64(s) => arm!(s, F64),
-    }
+///
+/// Both panics are this crate contradicting itself, not a caller mistake or a file defect, so
+/// neither is an error: the caller has matched `T` against the header's sample format, which
+/// the chunk's scratch is built from, and the length against the header's geometry, which the
+/// chunk's range comes from. See the matching comment in `read_image_into`.
+fn copy_samples<T: Sample>(chunk: &Chunk<'_>, dst: &mut [T]) {
+    let samples = chunk.samples().try_as::<T>().unwrap_or_else(|| {
+        panic!(
+            "internal invariant violated: a chunk of {:?} samples for a destination of {:?}",
+            chunk.samples().format(),
+            T::FORMAT
+        )
+    });
+    let range = chunk.range();
+    let target = dst.get_mut(range.clone()).unwrap_or_else(|| {
+        panic!("internal invariant violated: chunk covers destination range {range:?}, beyond it")
+    });
+    target.copy_from_slice(samples);
 }
 
 #[cfg(test)]
@@ -1516,8 +1526,7 @@ mod tests {
             range: 0..4,
             samples: SampleSlice::U8(&[1, 2, 3, 4]),
         };
-        let mut dst = Samples::U8(vec![0u8; 2]);
-        let _ = copy_samples(&chunk, &mut dst);
+        copy_samples(&chunk, &mut [0u8; 2]);
     }
 
     /// At `images_per_source = u32::MAX`, a `u32` advance counter's

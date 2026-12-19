@@ -515,6 +515,7 @@ exist under `write`, and a keyword's `ValueKind` chooses its serialization on wr
         │    · chunks() -> Chunks                 [tier 3] │
         │    · for_each_chunk(|chunk| ..)         [tier 3] │
         │    · read_samples_into(&mut Samples)    [tier 2] │
+        │    · read_samples_into_slice(&mut [T])  [tier 2] │
         │    · read_samples() -> Samples          [tier 2] │
         │    · read_image_into(&mut [f32])        [tier 2] │
         │    · read_image() -> Image              [tier 2] │
@@ -559,7 +560,8 @@ night's frames for pixel scale and timestamps pays only this.
 
 **Tier 2 — whole-image decode into a destination.** `read_image_into(&mut [f32])` fills
 a caller-owned buffer, so a batch consumer allocates once and reuses across frames.
-`read_samples_into` does the same at layer 1, in the file's own sample type.
+`read_samples_into` does the same at layer 1, in the file's own sample type, and
+`read_samples_into_slice` does it for memory a `Samples` cannot own.
 `read_image()` is the allocating convenience wrapper. **Tier 2 is implemented on top of
 tier 3**, which makes "streamed and whole-buffer decode produce bit-identical buffers"
 true by construction rather than by two code paths agreeing. No separate optimized
@@ -820,6 +822,11 @@ seekable source; on a sequential one it is `Unsupported`.
 - `Samples` owns its buffers, and `read_samples_into` fills the buffer already inside the
   variant the caller passes — which is what makes "allocate once and reuse across frames"
   true at layer 1 as well as layer 2.
+- `read_samples_into_slice::<T>` is the same decode into a `&mut [T]`, for a destination that is
+  part of a larger allocation or was allocated by another language. `T` states what the variant
+  states, and a `T` that is not the header's `sample_format` is `InvalidRequest` in the same
+  way. `read_samples_into` is a dispatch onto it, so there is one copy loop and one order of
+  checks.
 - `for_each_chunk`'s `ControlFlow` carries no break payload: the callback keeps whatever it
   produced in its own captured state, which is also how it returns an error of its own.
 - `select_channel` may be called again before the pixel phase begins, and the last call
@@ -3252,7 +3259,7 @@ Questions considered during design and explicitly not answered. Each entry is a 
    _Reason: The Problem section names a preview consumer, and this version gives it nothing a full decode does not — so this is recorded rather than left as an inference. ROI and decimated decode interact with every layer at once: granularity stops describing delivery, the normalization primitive gains a stride, and the chunk contract changes shape, so it is a second decode path rather than an addition to this one. Reading `Thumbnail` is far cheaper and is the natural first step if a preview consumer materializes, since the element is already parsed and skipped; it was left out only because no consumer needs it yet. Nothing here forecloses either. A `Thumbnail` does not survive a conversion: the reader skips it, so the writer is never handed one and writes none._
 10. **Out of scope** — Should v1 decode `CIELab` images, converting them to RGB?
     _Reason: Requires the full RGB-working-space conversion machinery (XISF §8.5.4.1-§8.5.4.2 and Annex B), which is colour science rather than container decoding. This design declines colour-space conversion generally. A baseline XISF decoder needs only Gray and RGB (§7.2)._
-11. **Out of scope** — Should v1 expose a C ABI so non-Rust consumers can link the crate?
-    _Reason: No consumer needs one. It would also be a second API design rather than a wrapper, flattening the borrowed-chunk API, the error enum and the sample-format enum into handles and out-parameters with ownership rules across the boundary. Nothing here blocks adding one later: the layering already separates the pure primitive from the I/O, which is the part such a surface would wrap._
+11. **Specified elsewhere** — Should non-Rust consumers be able to link the crate?
+    _Reason: `ffi/` is a separate crate, `astroframe-ffi`, with a C ABI and a C++ wrapper over this one's public API. It is separate because an exported C function needs `unsafe`, which this crate forbids, and because it is a second API design rather than a wrapper: borrowed chunks, the error enum and the sample formats become handles, status codes and out-parameters with ownership rules across the boundary. Those rules are at the top of its `src/lib.rs`. It is unstable, its version is its own, and nothing in this crate depends on it. Where the boundary needs something a Rust caller could use too, it is added here: `read_samples_into_slice` is the one such method._
 12. **Specified elsewhere** — Should XISF `Property` elements whose values live in a data block (vectors, matrices, long strings) be decoded into typed values?
     _Reason: Reading them is settled: [the property-blocks design](2026-12-12-astroframe-property-blocks.md) reports each as `Block`, with its declared type, dimensions and byte order, and returns its bytes on request, raw, after the checksum, decompression and unshuffling the file declares. On real PixInsight output those bytes are the complete astrometric solution — control points, the linear transformation matrix and the spline grids, some inline-base64 and some in attached blocks — which is what a plate-solving consumer needs. What remains open is decoding those bytes into numbers, and that question is that design's deferred entry 1._

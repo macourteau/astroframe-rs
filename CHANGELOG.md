@@ -30,6 +30,22 @@ figure are not part of it. `tests/write_matrix.rs` and `tests/write_validation.r
 settle it, so **every entry from 0.5.0 on also states whether a reread of written output moved
 and whether a plan's verdict moved.**
 
+## [0.5.1] — 2026-12-18
+
+- `Reader::read_samples_into_slice` decodes native samples into a `&mut [T]` the caller owns,
+  such as part of a larger allocation. `read_samples_into` is a dispatch onto it.
+- The example `10_streamed_copy` refuses an output file that exists. Given its input as the
+  output, it truncated the frame it was reading.
+- `ffi/` holds `astroframe-ffi`, an unstable C and C++ interface with a version of its own. It is
+  not part of this crate's package.
+
+**Decoded output does not move.** `tests/corpus_digests.rs`, run over the corpus at 0.5.0 and at
+this revision, wrote 5,910 lines each for 1,566 files, and the diff of the two is empty. The one
+change to decoding is the copy of decoded samples into a caller's buffer, which that test takes.
+
+**No reread of written output moves and no plan's verdict moves.** No writing code changed, and
+`tests/write_matrix.rs` and `tests/write_validation.rs` pass as they stood at 0.5.0.
+
 ## [0.5.0] — 2026-12-14
 
 The release that ships the writer: FITS image HDUs and monolithic XISF units from native
@@ -885,6 +901,8 @@ documented cap, a frame the crate cannot decode under its stated rules is an err
 best guess, and a position this version does not handle is *declined* with a class and a reason
 while the walk continues.
 
+[0.5.1]: https://github.com/macourteau/astroframe-rs/releases/tag/v0.5.1
+[0.5.0]: https://github.com/macourteau/astroframe-rs/releases/tag/v0.5.0
 [0.4.1]: https://github.com/macourteau/astroframe-rs/releases/tag/v0.4.1
 [0.4.0]: https://github.com/macourteau/astroframe-rs/releases/tag/v0.4.0
 [0.3.1]: https://github.com/macourteau/astroframe-rs/releases/tag/v0.3.1

@@ -300,6 +300,8 @@ sweep() {
     while IFS= read -r frame; do
         [ -n "$frame" ] || continue
         local status=0 output
+        # `10_streamed_copy` refuses an output that exists, so each frame starts without one.
+        rm -f "$scratch/copy"
         # stdin is closed rather than inherited: `05_streaming` reads a frame from it when
         # given no path, and one stray invocation would sit waiting on the terminal.
         output="$("$examples/$example" "$frame" "$@" 2>&1 </dev/null)" || status=$?

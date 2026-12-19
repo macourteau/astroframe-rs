@@ -236,6 +236,10 @@ Worth probing:
   and the XML escaper under both `Conformance` values, and the plan's upper bounds against what
   the writer then emits.
 
+- `ffi/`, the C interface, is the one place this repository uses `unsafe`. Memory unsafety or a
+  panic that crosses the boundary is in scope when the caller keeps the rules at the top of
+  `ffi/src/lib.rs`; breaking those rules is the caller's defect.
+
 Lower priority: the empty and partial feature sets, and 32-bit `usize` narrowing (CI runs `i686`;
 the target may not be installed here, so reason about it from `limits::narrow`).
 

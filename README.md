@@ -405,6 +405,12 @@ a breaking change rather than a cleanup. See
 [`docs/intentional-patterns.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/intentional-patterns.md)
 before touching it.
 
+## From C and C++
+
+[`ffi/`](https://github.com/macourteau/astroframe-rs/tree/main/ffi) holds a C interface and a
+C++17 wrapper over the whole API, reading and writing, built from source with cargo and CMake.
+It is unstable: any version may change it.
+
 ## Features
 
 | Feature | Default | What it adds |

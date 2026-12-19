@@ -1,0 +1,12 @@
+# For the headers, examples and tests written by hand. `include/astroframe.h` is cbindgen's.
+BasedOnStyle: Google
+IndentWidth: 4
+ColumnLimit: 100
+AccessModifierOffset: -4
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+BreakTemplateDeclarations: Leave
+DerivePointerAlignment: false
+IndentCaseLabels: false
+SortIncludes: Never
+IncludeBlocks: Preserve

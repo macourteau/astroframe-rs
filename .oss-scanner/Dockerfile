@@ -21,9 +21,11 @@ RUN rustup toolchain install nightly --profile minimal \
 COPY . /src
 WORKDIR /src
 
-# `fuzz/` is its own workspace with its own lockfile, so the root fetch does not reach it.
+# `fuzz/` and `ffi/` are workspaces with lockfiles of their own, so the root fetch does not reach
+# them.
 RUN cargo fetch --locked \
-    && cargo fetch --locked --manifest-path fuzz/Cargo.toml
+    && cargo fetch --locked --manifest-path fuzz/Cargo.toml \
+    && cargo fetch --locked --manifest-path ffi/Cargo.toml
 
 # The two feature configurations whose test sets differ. `--features libzstd` is the default set
 # with the zstd encoder, every feature, and builds every target, examples included, compiling

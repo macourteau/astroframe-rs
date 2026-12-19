@@ -16,7 +16,7 @@ difference is a breaking change, not a cleanup.
 ## Run this before opening a pull request
 
 Every one of these runs locally, and CI runs the same things, lane for lane: the `build-test`,
-`build`, `libzstd`, `msrv`, `targets`, `deny` and `fuzz` lanes are the commands below. CI is
+`build`, `libzstd`, `msrv`, `targets`, `deny`, `ffi` and `fuzz` lanes are the commands below. CI is
 confirmation, not discovery. Only the `libzstd` commands need a C compiler.
 
 ```sh
@@ -111,6 +111,7 @@ cargo tree --locked -e features,no-dev -i lz4_flex --no-default-features --featu
 rustup toolchain install 1.88 --profile minimal
 RT=~/.rustup/toolchains/1.88-$(rustc -vV | sed -n 's/^host: //p')/bin
 RUSTC=$RT/rustc $RT/cargo check --locked --all-targets
+RUSTC=$RT/rustc $RT/cargo check --locked --manifest-path ffi/Cargo.toml
 
 # The `targets` lane: the exhaustive numeric tests and the in-memory round trips on the
 # architectures nothing else runs. `wasm32-unknown-unknown` has no clock and no runner, so it is
@@ -135,6 +136,20 @@ NT=~/.rustup/toolchains/nightly-$(rustc -vV | sed -n 's/^host: //p')/bin
 PATH=$NT:$PATH cargo fuzz run <target>
 
 cargo deny --all-features check licenses
+cargo deny --manifest-path ffi/Cargo.toml --config deny.toml check licenses
+
+# The `ffi` lane, for the C and C++ interface. It needs a C++17 compiler, CMake and Python 3.
+# `check_coverage.py` fails when the crate has a public item the C interface has no place for:
+# carry it in `ffi/src`, or say in `ffi/core-map.txt` why it does not cross. `package.py`
+# builds the archive a user would download and runs the C++ tests against the unpacked copy.
+# `compare-examples.sh` and `compare-convert.sh` run the Rust and C++ examples side by side,
+# over any frames they are given.
+(cd ffi && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings \
+  && cargo clippy --locked --features libzstd -- -D warnings \
+  && RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps \
+  && python3 tools/check_coverage.py && python3 tools/package.py \
+  && cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure)
+cargo build --release --locked --examples && ffi/tools/compare-examples.sh
 cargo package --locked
 ```
 
