@@ -201,6 +201,19 @@ cargo deny --manifest-path cli/Cargo.toml --config deny.toml check licenses
   && cargo clippy --locked --all-targets --no-default-features -- -D warnings \
   && cargo test --locked && cargo test --locked --no-default-features)
 
+# After a change to its arguments, the same tests fail until this has written the man pages and the
+# completions again. They are committed, and the crate's package holds them.
+(cd cli && ASTROFRAME_GENERATE=1 cargo test --locked generated)
+
+# The `cli-packages` lane, which runs when `cli/` changes: the program with what its packages hold,
+# then the packages, then each one unpacked or installed, and run. Signing a program comes between
+# the first two. On Linux it needs Rust's musl target, `musl-gcc` and Docker, and there the second
+# command writes a `.deb` and an `.rpm` as well. `build.py --source` builds an unpacked package of
+# the crate instead of the checkout.
+python3 cli/tools/build.py
+python3 cli/tools/package.py cli/dist/astroframe-VERSION-TARGET
+python3 cli/tools/check.py cli/dist/astroframe-VERSION-TARGET.tar.gz
+
 # The `ffi` lane, for the C and C++ interface. It needs a C++17 compiler, CMake and Python 3.
 # `check_coverage.py` fails when the crate has a public item the C interface has no place for:
 # carry it in `ffi/src`, or say in `ffi/core-map.txt` why it does not cross. `package.py`

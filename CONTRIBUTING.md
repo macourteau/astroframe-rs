@@ -16,9 +16,9 @@ change, however much it looks like a cleanup.
 ## Run this before opening a pull request
 
 Every command below runs locally, and CI runs the same ones in its `build-test`, `build`,
-`libzstd`, `msrv`, `targets`, `deny`, `cli`, `ffi` and `fuzz` lanes. Find failures here before CI
-does. The `libzstd` commands need a C compiler, and so does everything that builds the command in
-`cli/`; the `ffi` lane needs a C++17 one.
+`libzstd`, `msrv`, `targets`, `deny`, `cli`, `cli-packages`, `ffi` and `fuzz` lanes. Find failures
+here before CI does. The `libzstd` commands need a C compiler, and so does everything that builds
+the command in `cli/`; the `ffi` lane needs a C++17 one.
 
 ```sh
 # The default set is every feature but `libzstd`, the one that compiles C, so these commands
@@ -147,6 +147,19 @@ cargo deny --manifest-path cli/Cargo.toml --config deny.toml check licenses
 (cd cli && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings \
   && cargo clippy --locked --all-targets --no-default-features -- -D warnings \
   && cargo test --locked && cargo test --locked --no-default-features)
+
+# After a change to its arguments, the same tests fail until this has written the man pages and the
+# completions again. They are committed, and the crate's package holds them.
+(cd cli && ASTROFRAME_GENERATE=1 cargo test --locked generated)
+
+# The `cli-packages` lane, which runs when `cli/` changes: the program with what its packages hold,
+# then the packages, then each one unpacked or installed, and run. Signing a program comes between
+# the first two. On Linux it needs Rust's musl target, `musl-gcc` and Docker, and there the second
+# command writes a `.deb` and an `.rpm` as well. `build.py --source` builds an unpacked package of
+# the crate instead of the checkout.
+python3 cli/tools/build.py
+python3 cli/tools/package.py cli/dist/astroframe-VERSION-TARGET
+python3 cli/tools/check.py cli/dist/astroframe-VERSION-TARGET.tar.gz
 
 # The `ffi` lane, for the C and C++ interface. It needs a C++17 compiler, CMake and Python 3.
 # `check_coverage.py` fails when the crate has a public item the C interface has no place for:

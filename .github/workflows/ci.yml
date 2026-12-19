@@ -377,13 +377,85 @@ jobs:
           cargo test --locked --no-default-features
       # The list and not the package: that one resolves the library from crates.io, so it cannot be
       # built beside a library change that is not released.
-      - name: The package holds its licences and its README
+      - name: The package holds its licences, its README, its man pages and its completions
         if: runner.os == 'Linux'
         run: |
           files="$(cargo package --locked --list)"
-          for file in LICENSE-MIT LICENSE-APACHE README.md src/main.rs; do
+          for file in LICENSE-MIT LICENSE-APACHE README.md src/main.rs man/* completions/*; do
             grep -qxF "$file" <<<"$files" || { echo "$file is not in the package" >&2; exit 1; }
           done
+
+  # Whether `cli-packages` runs: six builds are too many for a pull request that does not touch what
+  # makes the packages. A change to the library does not count, since the `cli` lane tests the command
+  # against it.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    outputs:
+      cli-packages: ${{ steps.changed.outputs.cli-packages }}
+    steps:
+      # The merge commit, whose first parent is the base branch.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: changed
+        run: |
+          set -eu
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          if grep -E '^(cli/|tools/packaging_common\.py$|\.github/workflows/ci\.yml$)' <<<"$changed"; then
+            echo "cli-packages=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "nothing here changes the packages of the command"
+          fi
+
+  # What a user of the command downloads, unsigned: built on its own platform, then checked there. The
+  # Linux programs are linked with musl and the packages installed in containers, so the version of
+  # Ubuntu does not matter.
+  cli-packages:
+    name: Command packages (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.cli-packages == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - macos-15-intel
+          - windows-latest
+          - windows-11-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98
+      - name: Rust's musl target, and a C compiler for it
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build
+        run: python3 cli/tools/build.py
+      - name: Package
+        run: python3 cli/tools/package.py cli/dist/astroframe-*
+      - name: Check each package
+        run: |
+          shopt -s nullglob
+          python3 cli/tools/check.py cli/dist/*.{tar.gz,zip,deb,rpm}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: astroframe-${{ matrix.os }}
+          path: |
+            cli/dist/*.tar.gz
+            cli/dist/*.zip
+            cli/dist/*.deb
+            cli/dist/*.rpm
+          if-no-files-found: error
 
   # The C and C++ interface, a crate of its own because it needs `unsafe`. Each system builds the
   # package a user would download and runs the boundary tests against the unpacked copy; what
@@ -912,7 +984,7 @@ jobs:
   ci-ok:
     name: CI
     runs-on: ubuntu-latest
-    needs: [build-test, build, libzstd, msrv, targets, deny, cli, ffi, greps, deps-greps, tag-matches-manifest]
+    needs: [build-test, build, libzstd, msrv, targets, deny, cli, changes, cli-packages, ffi, greps, deps-greps, tag-matches-manifest]
     if: always()
     steps:
       - name: Fail unless every job succeeded or was deliberately skipped

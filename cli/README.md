@@ -145,6 +145,9 @@ cargo install --locked --path cli
 That needs a C compiler, for the encoder that writes zstd. `--no-default-features` leaves it out;
 zstd is still read.
 
+`cargo install` installs the program alone. The man pages are in `man/`, and the completions for bash,
+zsh, fish and PowerShell in `completions/`, here and in the package on crates.io.
+
 ## Versions
 
 A change is breaking when it alters or removes an option, an exit status or a JSON field, or when it

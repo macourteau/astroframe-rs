@@ -50,6 +50,16 @@ updates:
       prefix: chore
       include: scope
 
+  # The image of nFPM, which writes the `.deb` and the `.rpm` of the command.
+  - package-ecosystem: docker
+    directory: /cli/packaging
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: chore
+      include: scope
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
