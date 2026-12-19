@@ -24,3 +24,10 @@
 | 22 | In the JSON every field is always present, and range ends, block sizes and all metadata values are strings | implement, step 3 | Scripts need no existence checks, and no reader rounds a value |
 | 23 | After an operating system failure, the JSON lists the remaining inputs as `not_read` | implement, step 3 | The document stays valid and covers every input |
 | 24 | File names are printed with control characters escaped, and Windows paths without `\\?\` | implement, step 3 | Whoever made a file chose its name |
+| 25 | musl's allocator stays, with no replacement (settles 1) | implement, step 4 | Pixel work runs at glibc's speed (0.99 to 1.01). Frames heavy in metadata take 0.05 to 0.35 ms longer each, which does not pay for another C dependency |
+| 26 | The man pages and completions are committed, shipped in the crate, and compared with the argument definitions by a test | implement, step 4 | AUR and conda-forge can install them, and the signing jobs compile nothing |
+| 27 | nFPM writes the `.deb` and the `.rpm`, as a container image pinned by digest in a Dockerfile | implement, step 4 | Dependabot can update it there |
+| 28 | `build.py` compiles, `package.py` assembles, `check.py` grades the result; the licence collector is shared with `ffi/` in `tools/packaging_common.py` | implement, step 4 | Signing goes between the first two. The `ffi` archive is byte-identical after the move |
+| 29 | CI builds the packages on pull requests that touch `cli/` or the packaging, and not on `main` | implement, step 4 | Six builds are too many for every change |
+| 30 | The packages name `security@macourteau.dev` as their maintainer | implement, step 4 | `SECURITY.md` already publishes it |
+| 31 | The command's releases have a switch of their own, not `RELEASE_ENABLED` | implement, step 5 | That one is on for the library, so merging `cli/` would start a release |
