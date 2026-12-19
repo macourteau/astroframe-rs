@@ -1,10 +1,10 @@
 # astroframe-ffi
 
 A C interface to [astroframe](https://github.com/macourteau/astroframe-rs), which reads and writes
-FITS and XISF image frames, with a C++17 wrapper. It covers reading and writing, metadata and
-sample converters included.
+FITS and XISF image frames, with a C++17 wrapper. It covers both reading and writing, including
+metadata and sample converters.
 
-**It is unstable.** Any version may rename, remove or lay out anything differently. Build against
+**It is unstable.** Any version may rename or remove anything, or change its layout. Build against
 one version and link that same version.
 
 ```cpp
@@ -39,35 +39,41 @@ writer.write_image(pixels);
 writer.finish();  // Without this the file is incomplete.
 ```
 
-The library's errors are exceptions of type `astroframe::error`. An index past the end of a list
-is `std::out_of_range`, and the wrong library `std::runtime_error`. In C, include `astroframe.h`; the rules for
-ownership, borrowing, errors, callbacks and threads are at its top.
+In C++, the library's errors are exceptions of type `astroframe::error`. An index past the end of
+a list throws `std::out_of_range`, and loading the wrong version of the library throws
+`std::runtime_error`.
+
+In C, include `astroframe.h`. The rules for ownership, borrowing, errors, callbacks and threads
+are at the top of that file.
 
 ## Building
 
-It needs cargo and CMake 3.20, and builds for the machine it runs on. Add the directory to a
-CMake project and link a target, `astroframe::astroframe` for the static library or `astroframe::shared` for the shared one:
+Building from source needs cargo and CMake 3.20, and builds for the machine it runs on. Add the
+directory to a CMake project and link a target, `astroframe::astroframe` for the static library
+or `astroframe::shared` for the shared one:
 
 ```cmake
 add_subdirectory(astroframe-rs/ffi)
 target_link_libraries(app PRIVATE astroframe::astroframe)
 ```
 
-A prebuilt package needs no Rust: unpack it, add the directory to `CMAKE_PREFIX_PATH`, call
+A prebuilt package needs no Rust. Unpack it, add the directory to `CMAKE_PREFIX_PATH`, call
 `find_package(astroframe REQUIRED)` and link the same targets. Packages for Linux (glibc 2.35 or
 later), macOS and Windows, each for x86-64 and arm64, are attached to the
-[releases](https://github.com/macourteau/astroframe-rs/releases) tagged `ffi-v…`, and
-`python3 tools/package.py` builds one for the machine it runs on. They read zstd and do not write
-it; that needs a source build with `-DASTROFRAME_LIBZSTD=ON` and a C compiler.
-`gh attestation verify FILE --repo macourteau/astroframe-rs` checks that a package was built by
-this repository's workflow.
+[releases](https://github.com/macourteau/astroframe-rs/releases) tagged `ffi-v…`. To check that
+this repository's workflow built a package, run
+`gh attestation verify FILE --repo macourteau/astroframe-rs`. To build one yourself, for the
+machine you are on, run `python3 tools/package.py`.
+
+The packages read zstd but do not write it. Writing it needs a source build with
+`-DASTROFRAME_LIBZSTD=ON` and a C compiler.
 
 ## The ABI version
 
-A program that loads a library built from another version could read structs of another layout.
-`AF_ABI_VERSION` in the header and `af_abi_version()` in the library must therefore be equal. The
-C++ wrapper checks it before anything else and refuses to go on. A C program does it itself,
-before any other call:
+A program that loads a library built from another version could read structs with the wrong
+layout, so `AF_ABI_VERSION` in the header and `af_abi_version()` in the library must be equal. The
+C++ wrapper checks this before anything else and refuses to go on if they differ. A C program has
+to check it itself, before any other call:
 
 ```c
 if (af_abi_version() != AF_ABI_VERSION) { /* wrong library */ }
@@ -75,8 +81,8 @@ if (af_abi_version() != AF_ABI_VERSION) { /* wrong library */ }
 
 ## Sample converters
 
-A converter's function is called once per sample. From C++ that costs little. For 8- and 16-bit
-input `conversion::map_table` calls it once per possible value instead, and
+A converter's function is called once per sample, which costs little from C++. For 8- and 16-bit
+input, `conversion::map_table` calls it once per possible value instead. In C,
 `af_conversion_map_table` takes the finished table, which suits a language whose calls are slow.
 
 ## What is here

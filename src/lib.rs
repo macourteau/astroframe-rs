@@ -1,22 +1,25 @@
 //! `astroframe` reads and writes FITS and XISF astronomical image frames.
 //!
-//! Reading a frame produces two things: the header metadata a tool needs — geometry, exposure,
-//! gain, pixel scale, pointing, timestamps — and the pixels themselves, either in the file's own
-//! sample type or normalized to `f32` in `[0,1]`, row-major and channel-planar. Writing produces
-//! FITS image HDUs or a monolithic XISF unit from native samples and a description of each
-//! image, to any `std::io::Write` sink, and says before the first byte whether the file will
-//! reread as described.
+//! Reading a frame gives you its header metadata (geometry, exposure, gain, pixel scale, pointing,
+//! timestamps) and its pixels. The pixels come either in the file's own sample type or normalized
+//! to `f32` in `[0,1]`, row-major and channel-planar.
+//!
+//! Writing takes native samples and a description of each image, and produces FITS image HDUs or a
+//! monolithic XISF unit on any `std::io::Write` sink. Before the first byte is written, the library
+//! tells you whether the file will reread as described.
 //!
 //! The default feature set is pure Rust end to end: no C library, no `-sys` crate, and no
-//! build-time toolchain beyond `cargo`. The compression and hashing dependencies are Rust
-//! implementations, and the crate sets `#![forbid(unsafe_code)]`. The one exception is named and
-//! off by default: the `libzstd` feature, which compiles libzstd from C to write zstd.
+//! build-time toolchain beyond `cargo`. The one exception is the `libzstd` feature, off by default,
+//! which compiles libzstd from C to write zstd. The crate itself sets `#![forbid(unsafe_code)]`.
+//!
+//! The [README](https://github.com/macourteau/astroframe-rs#what-it-supports) lists the formats,
+//! sample types, codecs and metadata that are supported in each direction.
 //!
 //! # Report, don't interpret
 //!
-//! `astroframe` reports what the file says. It applies exactly one transformation — the
-//! sample-to-`[0,1]` normalization the format specifications define — and it applies no
-//! other. Policy belongs to the consumer.
+//! `astroframe` reports what the file says. The only transformation it applies is the
+//! sample-to-`[0,1]` normalization that the format specifications define. Every other choice
+//! belongs to your code.
 //!
 //! | Thing the file says | What `astroframe` does |
 //! | --- | --- |
@@ -25,14 +28,14 @@
 //! | FITS `PEDESTAL`, XISF `offset` | Reports it; subtracts nothing |
 //! | A keyword a consumer cares about | Reports the value as text, verbatim |
 //!
-//! The rule cuts the other way too: a frame it cannot decode under its documented rules is an
-//! error, never a best guess. The writer keeps the same rule from the other side: it writes what
-//! the caller states, and converts no sample the caller did not attach a converter for.
+//! The same rule means the crate never guesses: a frame it cannot decode under its documented rules
+//! is an error. The writer follows it too. It writes what you state, and converts no sample unless
+//! you attach a converter.
 //!
 //! # Normalization is pinned bit-for-bit
 //!
-//! One primitive, shared by every container, so the two formats cannot drift apart. Three
-//! steps, in this order and no other:
+//! Every container shares one normalization primitive, so the two formats cannot drift apart. It
+//! has three steps, in this order:
 //!
 //! ```text
 //! k = 1.0f32 / ((hi - lo) as f32)     // the reciprocal, rounded once, computed per range
@@ -40,32 +43,37 @@
 //! y = t * k                           // the multiply -- never a divide
 //! ```
 //!
-//! It is deliberately **not** the idiomatic `x as f32 / 65535.0`: division is correctly
-//! rounded, one rounding, where the pinned form has two, and the two disagree on 512 of
-//! 65 536 `UInt16` levels and on 126 of 256 `UInt8` levels. Which is *more* accurate is not
-//! the point — the point is that one of them has to be chosen and written down, because a
-//! consumer comparing this crate's output against another decoder's needs to know which.
-//! See [`Normalizer`] and [`docs/intentional-patterns.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/intentional-patterns.md).
+//! It is deliberately **not** the idiomatic `x as f32 / 65535.0`. Division rounds once and the
+//! pinned form rounds twice, so the two disagree on 512 of 65 536 `UInt16` levels and on 126 of 256
+//! `UInt8` levels. Either form would do, but one has to be chosen and written down, so that anyone
+//! comparing this crate's output with another decoder's knows which one it uses. See [`Normalizer`]
+//! and [`docs/intentional-patterns.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/intentional-patterns.md).
 //!
-//! **The decoded bits are part of the public API.** A release that changes one ULP of output
-//! for an input it previously decoded is a breaking change. For written output the contract is
-//! what a file decodes to and what the plan says, never the bytes: a release that changes what a
-//! reread reports, or a plan's verdict, is breaking, and one that changes only the bytes written
-//! is not.
+//! # Versioning
+//!
+//! **The decoded bits are part of the public API.** A release that changes one ULP of output for an
+//! input it previously decoded is a breaking change.
+//!
+//! For written output the contract is what a file decodes to and what the plan says, never the
+//! bytes. A release that changes what a reread reports, or a plan's verdict, is breaking. One that
+//! changes only the bytes written is not.
 //!
 //! # Features
 //!
-//! `fits` and `xisf` say which formats are compiled, `read` and `write` which directions, and
-//! `checksum` adds XISF block checksums in whichever directions are on. All five are on by
-//! default. A direction gates its public items: the reading API described below exists under
-//! `read` and the writing API under `write`, each in its own chapter. A format gates none: a
-//! file in a format this build lacks is refused with [`Error::Unsupported`] when it is met, and
-//! a plan to write one is refused for the build. With no direction a build is the shared types
-//! and the normalization primitive.
+//! Five features are on by default:
 //!
-//! `libzstd`, off by default, supplies the writer's zstd encoder, libzstd through the `zstd`
-//! crate. It is the one feature that compiles C. It gates no public item: without it a plan
-//! asking for zstd is refused for the build. Every build with `xisf` reads zstd.
+//! - `read` and `write` choose the directions. Each gates its public items, which are described in
+//!   their own chapters below.
+//! - `fits` and `xisf` choose the formats. They gate no public item: without one, a file in that
+//!   format is refused with [`Error::Unsupported`] when it is met, and a plan to write one is
+//!   refused for the build.
+//! - `checksum` adds XISF block checksums in whichever directions are on.
+//!
+//! With neither `read` nor `write`, a build is the shared types and the normalization primitive.
+//!
+//! `libzstd`, off by default, supplies the writer's zstd encoder through the `zstd` crate. It is the
+//! one feature that compiles C. It gates no public item: without it, a plan asking for zstd is
+//! refused for the build. Every build with `xisf` and `read` can read zstd.
 //!
 // The reading chapter: it links to the reading API, which exists under `read` alone, and
 // rustdoc fails on a link to an item that is not compiled.

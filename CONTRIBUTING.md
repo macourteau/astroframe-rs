@@ -1,23 +1,24 @@
 # Contributing to astroframe
 
-Thanks for looking at this. The crate is small and deliberately opinionated, so the most useful
-thing you can read before changing behaviour is
-[the design document](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-08-18-astroframe-library.md) — it is a decision record
-rather than an interface listing, and it says why each rule is what it is.
+Thanks for looking at this. The crate is small and deliberately opinionated. Before changing
+behaviour, read
+[the design document](https://github.com/macourteau/astroframe-rs/blob/main/docs/design/2026-08-18-astroframe-library.md),
+a decision record that says why each rule is what it is.
 
 ## Read this first if you are about to simplify the arithmetic
 
 [`docs/intentional-patterns.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/intentional-patterns.md) exists because parts of
-`src/normalize.rs` look wrong and are not. The normalization form is
-multiply-by-rounded-`f32`-reciprocal rather than the idiomatic division, and the two disagree
-on 0.78% of 16-bit levels by one ULP. **The decoded bits are part of the public API**, so that
-difference is a breaking change, not a cleanup.
+`src/normalize.rs` look wrong and are not. Normalization multiplies by a rounded `f32`
+reciprocal. The idiomatic division gives a result one ULP different on 0.78% of 16-bit levels.
+**The decoded bits are part of the public API**, so replacing one with the other is a breaking
+change, however much it looks like a cleanup.
 
 ## Run this before opening a pull request
 
-Every one of these runs locally, and CI runs the same things, lane for lane: the `build-test`,
-`build`, `libzstd`, `msrv`, `targets`, `deny`, `ffi` and `fuzz` lanes are the commands below. CI is
-confirmation, not discovery. Only the `libzstd` commands need a C compiler.
+Every command below runs locally, and CI runs the same ones in its `build-test`, `build`,
+`libzstd`, `msrv`, `targets`, `deny`, `ffi` and `fuzz` lanes. Find failures here before CI does.
+Among the commands for the Rust crate, only the `libzstd` ones need a C compiler; the `ffi` lane
+needs a C++17 one.
 
 ```sh
 # The default set is every feature but `libzstd`, the one that compiles C, so these commands
@@ -153,15 +154,15 @@ cargo build --release --locked --examples && ffi/tools/compare-examples.sh
 cargo package --locked
 ```
 
-The `greps` and `deps-greps` jobs in `.github/workflows/ci.yml` are plain shell: read them there
+The `greps` and `deps-greps` jobs in `.github/workflows/ci.yml` are plain shell. Read them there,
 and run them directly if you touched fixtures, the normalization module, the write modules,
 `examples/` or `reference/`.
 
-For anything touching what the reader or the writer holds, also run the resident-memory forms
-of the two peak-memory criteria. They read `/proc`, so they run on Linux only, and off Linux they
-skip and still report `ok`: `--nocapture` prints the figures that tell a measurement from a
-skip. Off Linux, run them in a container (`CLAUDE.md` has the `docker` recipe). The allocation
-forms run on every push under `cargo test`.
+If your change affects how much memory the reader or the writer holds, also run the
+resident-memory forms of the two peak-memory criteria. They read `/proc`, so they measure on
+Linux only. Elsewhere they skip and still report `ok`, so pass `--nocapture` and look for the
+printed figures. Off Linux, run them in a container (`CLAUDE.md` has the `docker` recipe). The
+allocation forms run on every push under `cargo test`.
 
 ```sh
 cargo test --release --test peak_memory_resident -- --ignored --nocapture
@@ -170,12 +171,12 @@ cargo test --release --test peak_memory_resident -- --ignored --nocapture
 cargo test --release --features libzstd --test peak_memory_resident_write -- --ignored --nocapture
 ```
 
-Before a release, the maintainer runs the five validators that cannot be CI criteria, once each
-on `Strict` output, and records the date and result in the write design's § Local corpus
-validation. Each is an installed tool used as a black box on output: its source is never
-consulted, and none is a dependency of any lane. The units are synthetic and written to a
-temporary directory; none is committed. The `#[ignore]`d tests of `local_validators` in
-`tests/conformance_write.rs` write them.
+Five validators cannot be CI criteria. Before a release, the maintainer runs each once on
+`Strict` output and records the date and result in the write design's § Local corpus validation.
+Each is an installed tool used as a black box on output: its source is never consulted, and no
+CI lane depends on it. The `#[ignore]`d tests of `local_validators` in
+`tests/conformance_write.rs` write synthetic units for them to a temporary directory, and none
+is committed.
 
 ```sh
 # Schema validation: fetches the published XISF 1.0 schema into the gitignored `reference/`
@@ -192,60 +193,67 @@ python3 tools/independent-decode.py "$d"/decoders
 rm -rf "$d"
 ```
 
-The fifth is PixInsight: open the XISF units `12_multi_image` and `13_xisf_codecs` write
+The fifth is PixInsight. Open the XISF units that `12_multi_image` and `13_xisf_codecs` write
 (`cargo run --example 12_multi_image -- DIR/multi`, and the same for `13_xisf_codecs` with
-`--features libzstd` so that its zstd rows are written), and in the stronger form have
-PixInsight save each image as FITS and compare the two with this crate's reader, native samples
-bit for bit. PixInsight runs unattended with
+`--features libzstd` so that its zstd rows are written). For a stronger check, have PixInsight
+save each image as FITS, then compare the two with this crate's reader, native samples bit for
+bit. PixInsight runs unattended with
 `PixInsight -n --automation-mode --no-startup-scripts -r=SCRIPT.js --force-exit`, where the
 script calls `ImageWindow.open` and `ImageWindow.saveAs` on each file.
 
 ## Versioning
 
-A version bump is the release: the release workflow tags `v$version` from `Cargo.toml`, and no
-commit-message prefix decides the version. **The decoded bits are part of the public API**, so a
-change that can alter a decoded sample for any input that decoded before is a minor bump at
-`0.x` and a major one after `1.0`; the exhaustive tests in `tests/normalization.rs` are what
-tell you. Written output has the same rule with a different subject: its contract is what a file
-decodes to and what the plan says, never the bytes, so a change to what a reread reports or to a
-plan's verdict is breaking, and a change to the bytes alone, to any text or to a
-`Residency::bytes` figure is not. Every entry in `CHANGELOG.md` states whether decoded output
-moved and what was compared to establish it, and whether a reread of written output moved and
-whether a plan's verdict moved; `tests/write_matrix.rs` and `tests/write_validation.rs` are what
-answer those two.
+Bumping the version is what makes a release: the release workflow tags `v$version` from
+`Cargo.toml`, and no commit-message prefix decides the version. Update the dependency line in
+`README.md` in the same change when the major or minor version moves; `tests/write_docs.rs` fails
+until it matches, and the release workflow runs the tests before it tags.
+
+**The decoded bits are part of the public API.** A change that can alter a decoded sample for any
+input that decoded before is a minor bump at `0.x` and a major one after `1.0`. The exhaustive
+tests in `tests/normalization.rs` tell you whether yours does.
+
+For written output, the contract is what a file decodes to and what the plan says, never the
+bytes. A change to what a reread reports or to a plan's verdict is breaking. A change to the
+bytes alone, to any text or to a `Residency::bytes` figure is not.
+
+Every entry in `CHANGELOG.md` states:
+
+- whether decoded output moved, and what was compared to establish it
+- whether a reread of written output moved, and whether a plan's verdict moved, which
+  `tests/write_matrix.rs` and `tests/write_validation.rs` answer
 
 ## Tests and fixtures
 
-Fixtures are built **byte by byte in the test source**, never checked in as opaque blobs. Two
-reasons, and the second is the one that matters: a fixture nobody can read cannot be reasoned
-about when an exhaustive bit-comparison fails, and a committed frame is how real observatory
-coordinates and timestamps get published by accident. `test-data/` stays gitignored, and so
-does anything derived from a real frame — a fuzz seed, a fixture, an issue report, a pasted
+Build fixtures **byte by byte in the test source**, and never check them in as opaque blobs. The
+main reason is privacy: a committed frame is how real observatory coordinates and timestamps get
+published by accident. A fixture nobody can read also cannot be reasoned about when an
+exhaustive bit-comparison fails. `test-data/` stays gitignored, and nothing derived from a real
+frame may be committed either, whether a fuzz seed, a fixture, an issue report or a pasted
 header.
 
 Compare pixel buffers with `f32::to_bits()`, never `==`. `==` silently accepts sign-of-zero
-differences, which is exactly the class of defect the endpoint tests exist to catch.
+differences, which the endpoint tests exist to catch.
 `tests/common/mod.rs::assert_same_bits` is the one copy of that comparison, and the `greps`
 job fails the build on an `assert_eq!` over a float sample buffer anywhere under `tests/`.
 
 Some tests are `#[ignore]`d and read a corpus of real frames through `ASTROFRAME_CORPUS`.
-That corpus is not distributable — the frames carry observatory coordinates at full precision
-— so those tests are maintainer-only and no CI lane may set the variable. Everything CI
-grades is fixture-borne.
+The frames carry observatory coordinates at full precision, so the corpus cannot be distributed.
+Those tests are maintainer-only, and no CI lane may set the variable. Everything CI grades comes
+from fixtures.
 
 ## Licensing
 
 The crate is written from FITS Standard 4.0 and the XISF 1.0 specification alone, and verified
 against real files. That is what keeps it permissively licensable, so please do not introduce
-material derived from any other implementation. The XISF specification embeds a C++ reference
-implementation of the byte-shuffling transform; a specification that ships sample code is
-still someone's copyrighted code, and every algorithm here is written from the *described*
+material derived from any other implementation. This includes the C++ reference implementation of
+the byte-shuffling transform embedded in the XISF specification: sample code in a specification
+is still someone's copyrighted code. Every algorithm here is written from the *described*
 transform.
 
 Contributions are taken under `MIT OR Apache-2.0`, matching the crate.
 
 ## Prose conventions
 
-Documentation is written as if the code had always been this way — no "new" or "now" language.
-Where history matters it belongs in a changelog section, not in the sentence describing the
-behaviour. This is the convention most easily broken by accident.
+Write documentation as if the code had always been this way, with no "new" or "now" language.
+Where history matters, put it in a changelog section and keep it out of the sentence describing
+the behaviour. This convention is easy to break by accident.
