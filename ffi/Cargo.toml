@@ -1,6 +1,6 @@
 [package]
 name = "astroframe-ffi"
-version = "0.1.0"
+version = "0.5.1"
 # Not on crates.io, which gives a C or C++ program neither the headers nor the libraries. A release
 # is the prebuilt packages of `.github/workflows/release-ffi.yml`.
 publish = false

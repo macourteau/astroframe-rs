@@ -1,7 +1,7 @@
 name: Release C interface
 
 # The prebuilt packages of `ffi/`, attached to a GitHub release. As in `release.yml` the version in
-# the manifest is the trigger, and its tag is `ffi-v$version`. Run by hand, or before
+# the manifest is the trigger, and its tag is `ffi-v$version`; it is the version of the library. Run by hand, or before
 # FFI_RELEASE_ENABLED is set, it builds and tests the packages, keeps them as workflow artifacts
 # and releases nothing.
 on:

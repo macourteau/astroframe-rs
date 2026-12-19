@@ -46,3 +46,6 @@
 | 44 | The macOS check requires the team as well as the name | review | Another developer can have the same name |
 | 45 | Three environments, for Apple, for Azure with crates.io, and for the package managers | user | No job can be given a credential it does not use |
 | 46 | Updates of actions and of the nFPM image still merge by themselves, seven days after their release | user | A person reading them would add work and find little; a tampered version is usually found within days |
+| 47 | The command, the library and `ffi/` have one version, checked by CI. The command starts at 0.5.1, where the library is, and requires that exact library | user | Three numbers confuse users. The cost is that a breaking change to one of them is a breaking version of all |
+| 48 | `--version` prints `astroframe 0.5.1` alone; replaces 13 | implement, step 6 | The library's version is the same |
+| 49 | Step 1 waits up to 45 minutes for crates.io to have the library of the same version | implement, step 6 | One push starts both workflows, and the library's takes about 7 minutes |

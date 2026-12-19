@@ -182,7 +182,11 @@ zsh, fish and PowerShell in `completions/`, here and in the package on crates.io
 
 ## Versions
 
-A change is breaking when it alters or removes an option, an exit status or a JSON field, or when it
+The command has the version of the library it is built with, and both are released together with the
+C interface. A version that breaks any of the three counts as breaking for all of them, so the
+[changelog](https://github.com/macourteau/astroframe-rs/blob/main/CHANGELOG.md) says which one it was.
+
+A change to the command is breaking when it alters or removes an option, an exit status or a JSON field, or when it
 alters what a written file decodes to or which inputs are refused or lose metadata. The wording of messages can
 change in any version.
 

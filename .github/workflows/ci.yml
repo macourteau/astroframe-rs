@@ -501,28 +501,6 @@ jobs:
       - name: Every public item of the crate has its place in the C interface
         if: runner.os == 'Linux'
         run: python3 tools/check_coverage.py
-      # The packages carry a copy of the crate and release only under a version of their own, so
-      # without this a fix released to Rust callers would not reach C and C++ ones.
-      - name: A release of the crate comes with one of the C interface
-        if: runner.os == 'Linux'
-        run: |
-          core() { grep -A1 '^name = "astroframe"$' | sed -n 's/^version = "\(.*\)"$/\1/p'; }
-          tag="ffi-v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          status=0
-          git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null || status=$?
-          # 2 is `ls-remote` finding no such tag; anything else is a failure to look.
-          if [ "$status" = 2 ]; then echo "$tag is not released yet"; exit 0; fi
-          [ "$status" = 0 ] || exit "$status"
-          git fetch --quiet --depth 1 origin "refs/tags/$tag"
-          released="$(git show FETCH_HEAD:ffi/Cargo.lock | core)"
-          current="$(core < Cargo.lock)"
-          [ -n "$released" ] && [ -n "$current" ] || { echo "no astroframe version in ffi/Cargo.lock" >&2; exit 1; }
-          if [ "$released" != "$current" ]; then
-            echo "$tag was released with astroframe $released, and this tree has $current:" >&2
-            echo "raise the version in ffi/Cargo.toml" >&2
-            exit 1
-          fi
-          echo "$tag carries astroframe $current"
       # It checks that the header matches the source before anything else.
       - name: Package, and test the package
         run: python3 tools/package.py
@@ -560,6 +538,22 @@ jobs:
     # in the file.
     steps:
       - uses: actions/checkout@v7
+      # The library, the C interface and the command are released together, and the last two carry a
+      # copy of the first. Raising only some of the versions would leave users of the others behind.
+      - name: One version for everything that is released
+        run: |
+          set -eu
+          library="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          ffi="$(grep -m1 '^version' ffi/Cargo.toml | cut -d'"' -f2)"
+          cli="$(grep -m1 '^version' cli/Cargo.toml | cut -d'"' -f2)"
+          requires="$(sed -n 's/^astroframe = { version = "\([^"]*\)".*/\1/p' cli/Cargo.toml)"
+          echo "library $library, ffi $ffi, cli $cli, which requires $requires"
+          [ -n "$library" ] && [ "$ffi" = "$library" ] && [ "$cli" = "$library" ] \
+            && [ "$requires" = "=$library" ] || {
+            echo "Cargo.toml, ffi/Cargo.toml and cli/Cargo.toml must have one version, and" >&2
+            echo "cli/Cargo.toml must require exactly that one of the library" >&2
+            exit 1
+          }
       - name: Criteria that are greps
         run: |
           set -eu

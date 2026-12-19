@@ -1,11 +1,13 @@
 # Releasing the `astroframe` command
 
-For the maintainer. The library and the C interface have release workflows of their own, described in
-[`CLAUDE.md`](https://github.com/macourteau/astroframe-rs/blob/main/CLAUDE.md).
+For the maintainer. The library, the C interface and the command have one version and are released
+together, each by a workflow of its own.
+[`CLAUDE.md`](https://github.com/macourteau/astroframe-rs/blob/main/CLAUDE.md) says what to change to
+raise it, and CI fails when one was left out. `cli/README.md` says which changes to the command are
+breaking.
 
 Raising `version` in `cli/Cargo.toml` on `main` releases the command, through
-`.github/workflows/release-cli.yml`. The tag is `cli-v$version`. Update `cli/Cargo.lock` in the same
-change (`cargo update -w` in `cli/`). `cli/README.md` says which changes are breaking.
+`.github/workflows/release-cli.yml`. The tag is `cli-v$version`.
 
 Nothing is released unless the repository variable `CLI_RELEASE_ENABLED` is `true`:
 
@@ -27,7 +29,7 @@ gh workflow run release-cli.yml --ref main -f publish=true
 
 | Step | Job | Leaves behind |
 | --- | --- | --- |
-| 1 | Package the crate, with the library from crates.io | The files of the run |
+| 1 | Wait until crates.io has the library of the same version, then package the crate with it | The files of the run |
 | 2 | Build and test that package on six platforms | |
 | 3 | Sign and notarize the macOS programs, sign the Windows ones, verify both | |
 | 4 | Make the archives and packages, run the command from each, verify the signatures in the archives, compute `SHA256SUMS`, attest | Attestations, which are public |
@@ -39,7 +41,8 @@ gh workflow run release-cli.yml --ref main -f publish=true
 Anyone signed in to GitHub can download the files of a run for the 45 days it keeps them, the signed
 programs of a trial included.
 
-If step 1 fails because crates.io has no such version of the library, release the library first.
+If step 1 fails because crates.io does not have the library, look at why `release.yml` did not
+publish it. Once it has, re-run the failed job.
 
 ## The trial
 
@@ -68,7 +71,7 @@ replaced; if it is, nothing is built and the run finishes from the draft.
 | What the log says | What to do |
 | --- | --- |
 | `crates.io has no crate astroframe-cli` | It is the first release: see below |
-| `packaging this commit does not give ... again` | The library had a release after the run started. Start a new run; the draft is replaced |
+| `packaging this commit does not give ... again` | The file is of another commit, or another version of Rust packaged it. Start a new run; the draft is replaced |
 | `is not the package this release was built from`, or `was not published from the files of this run` | Another package took this version. Nothing of the run became public. Delete the draft and raise the version |
 | `cli-v... is on ...` | The tag exists on another commit. Find out who made it before deleting it |
 | `cargo published the crate and the index does not have it yet` | Wait a few minutes and re-run the failed job |

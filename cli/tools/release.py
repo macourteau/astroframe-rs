@@ -5,6 +5,7 @@ Each command finds out by itself whether its step is done already, so a release 
 resumed by running the same commands again. `docs/releasing-the-command.md` has the procedure.
 
     release.py plan                 what this run is to do
+    release.py library              wait until crates.io has the library of this version
     release.py sums DIR             check that every file of the release is in DIR, write SHA256SUMS
     release.py draft [DIR]          the draft GitHub release holds exactly the files in DIR
     release.py crate-wanted [FILE]  does FILE have to be published?
@@ -113,6 +114,22 @@ def plan():
     )
     notice(f"{CRATE} {version}. {why}")
     output(version=version, build=build, publish=publish)
+
+
+def library(attempts=90):
+    """The package is built with the library from crates.io. One push releases both, and the library's
+    own workflow tests it before it publishes."""
+    version = manifest_version()
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(30)
+        if Registry("astroframe").checksum(version):
+            return say(f"astroframe {version} is on crates.io")
+        say(f"waiting for astroframe {version} on crates.io")
+    fail(
+        f"crates.io does not have astroframe {version}, which `release.yml` publishes. Once it does, "
+        "re-run the failed job."
+    )
 
 
 # ---------------------------------------------------------------- the files
@@ -320,7 +337,7 @@ def crate(file):
         if sha256(packaged.read_bytes()) != wanted:
             fail(
                 f"packaging this commit does not give {Path(file).name} again. Is this the commit "
-                "of that file, and has the library had a release since? If it has, start a new run."
+                "of that file, and is this the Rust version that packaged it? If so, start a new run."
             )
         subprocess.run(["cargo", "publish", *options], cwd=CLI, check=True)
     for _ in range(30):
@@ -332,6 +349,7 @@ def crate(file):
 
 COMMANDS = {
     "plan": (plan, 0, 0),
+    "library": (library, 0, 0),
     "sums": (sums, 1, 1),
     "draft": (draft, 0, 1),
     "crate-wanted": (crate_wanted, 0, 1),

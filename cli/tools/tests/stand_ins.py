@@ -46,6 +46,7 @@ class World:
         self.releases = []
         self.tags = {}
         self.crates = {}
+        self.library = []  # the versions of the library on crates.io
         self.winget_versions = None  # `None` until a first submission was accepted
         self.refs = {f"{UPSTREAM}/heads/master": "base"}
         self.objects = {"base": {"sha": "base", "tree": {"sha": "base tree"}}}
@@ -128,6 +129,9 @@ class World:
         match [method, *parts]:
             case ["GET", "index", "config.json"]:
                 return {"dl": f"{self.url}/crates"}
+            case ["GET", "index", "as", "tr", "astroframe"]:
+                lines = (json.dumps({"vers": v, "cksum": "of the library"}) for v in self.library)
+                return "\n".join(lines).encode()
             case ["GET", "index", _, _, _]:
                 if not self.crates:
                     return None

@@ -3,7 +3,8 @@
 name: Release the command
 
 # The `astroframe` command, from the version in `cli/Cargo.toml` to every place that installs it. As in
-# `release.yml` raising that version on `main` is the release, and its tag is `cli-v$version`.
+# `release.yml` raising that version on `main` is the release, and its tag is `cli-v$version`. The
+# library has the same version, and this waits for `release.yml` to publish it.
 #
 # Nothing is released while the variable CLI_RELEASE_ENABLED is not `true`. Run by hand, it is a trial:
 # it builds, signs and checks everything, and stops before anything leaves the run.
@@ -78,6 +79,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
+      - name: Wait for the library
+        run: python3 cli/tools/release.py library
       - run: cargo package --locked
         working-directory: cli
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

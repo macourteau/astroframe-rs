@@ -358,6 +358,28 @@ class Plan(Case):
             self.decides("false", expected)
 
 
+    def test_the_library_comes_first(self):
+        """It is published by another workflow, which starts at the same time."""
+        def asked():
+            return self.said.count("waiting for")
+
+        serve = self.world.serve
+        questions = []
+
+        def published_at_the_third_question(method, path, *rest):
+            questions.append(path)
+            self.world.library = ["0.0.1"] + [VERSION] * (len(questions) >= 3)
+            return serve(method, path, *rest)
+
+        with mock.patch.object(self.world, "serve", published_at_the_third_question):
+            self.does(release.library)
+            self.assertEqual(asked(), 2)
+            self.does(release.library)
+            self.assertEqual(asked(), 0)
+        self.world.library = ["0.0.1"]
+        self.refuses("does not have astroframe", release.library, 2)
+
+
 class Steps(Case):
     """Each step refuses what does not belong together."""
 
