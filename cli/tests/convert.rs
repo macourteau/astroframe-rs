@@ -8,7 +8,7 @@ use common::roundtrip::{Native, assert_crossed_samples, assert_same_samples};
 use common::{Hdu, file};
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::Command;
 use support::*;
 use xisf::{PropertyBlock, Stored, Unit, le_u16};
 
@@ -793,6 +793,7 @@ fn a_pixel_read_that_fails_mid_copy_leaves_nothing_behind() {
 #[test]
 fn an_input_changed_between_the_passes_is_skipped_as_changed() {
     use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
     let dir = Dir::new("changed");
     let out = Dir::new("changed_out");
     let properties: String = (0..4000)
@@ -1022,7 +1023,7 @@ fn a_frame_cannot_send_control_characters_to_the_terminal() {
 // ---------------------------------------------------------------- closed streams
 
 /// `astroframe convert` with these arguments, not yet run.
-fn converting(args: &[&dyn AsRef<OsStr>]) -> std::process::Command {
+fn converting(args: &[&dyn AsRef<OsStr>]) -> Command {
     let mut command = astroframe();
     command.arg("convert").args(args);
     command
