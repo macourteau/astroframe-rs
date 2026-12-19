@@ -18,8 +18,9 @@
 //!    policy and `finish` flushes without syncing, so both are the command's. On any failure after
 //!    step 7 the temporary file is removed.
 //!
-//! Reports go to standard output, refusals and errors to standard error. What a frame says about
-//! itself is never printed: findings name keywords and properties, and the counts say the rest.
+//! Reports go to standard output, refusals and errors to standard error. Values are not
+//! reported: findings name keywords and properties, and the counts say the rest. The one exception
+//! is the reason an input is skipped or a property not carried, which can quote what is wrong.
 //! Those names, and the library's errors, hold text from the frame, so both are printed through
 //! [`Escaped`].
 

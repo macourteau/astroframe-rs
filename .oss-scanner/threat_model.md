@@ -269,9 +269,9 @@ What it promises, from its module comment:
   `Altered`, or converts samples.
 - A frame whose second read does not match the header pass (a declined or extra position) is an
   error, never a file written from a plan made for different bytes.
-- What a frame says about itself is never printed. Findings name keywords and properties, and
-  those names come from the frame. Control characters in them, and in the library's errors, are
-  escaped (`cli/src/text.rs`).
+- Values from the frame are not reported, except that the reason an input is skipped or a property
+  not carried can quote what is wrong. Findings name keywords and properties, and those names come
+  from the frame. Control characters in either are escaped (`cli/src/text.rs`).
 
 `astroframe info FRAME... [--metadata] [--json]` (`cli/src/info.rs`) walks the headers and decodes
 no pixel. It prints values from the frame under `--metadata` alone, so without it a value reaching

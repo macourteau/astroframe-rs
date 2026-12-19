@@ -19,3 +19,8 @@
 | 17 | `ffi/tools/compare-convert.sh` runs the command without zstd, compares usage errors by status, and takes out the creator's length | implement, step 2 | The C++ build has no zstd encoder, and the wording is clap's |
 | 18 | `-nq` and `-oFILE` are accepted, an empty option value is a usage error, and `-` is refused even after `--` | implement, step 2 | clap's conventions; standard input is never a frame |
 | 19 | A closed standard output stops the run with status 3 | implement, step 3 | It is the operating system failing; the example panicked |
+| 20 | Without `--metadata`, `info` replaces what a decline reason quotes from the frame with `…`; `convert` prints its reasons whole | implement, step 3 | The library's reasons quote header values. The design's promise is `info`'s, and a user fixing a conversion needs the value |
+| 21 | `info` exits 1 when any image is declined, and 0 for a frame that holds no image | implement, step 3 | Nothing was declined in the second case |
+| 22 | In the JSON every field is always present, and range ends, block sizes and all metadata values are strings | implement, step 3 | Scripts need no existence checks, and no reader rounds a value |
+| 23 | After an operating system failure, the JSON lists the remaining inputs as `not_read` | implement, step 3 | The document stays valid and covers every input |
+| 24 | File names are printed with control characters escaped, and Windows paths without `\\?\` | implement, step 3 | Whoever made a file chose its name |
