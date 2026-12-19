@@ -1,0 +1,54 @@
+# The `.deb` and the `.rpm`. `cli/tools/package.py` runs nFPM where the files of the archive are, with
+# the man pages compressed and `copyright` added. It sets VERSION and ARCH, and the time of the
+# files with SOURCE_DATE_EPOCH.
+name: astroframe
+version: ${VERSION}
+arch: ${ARCH}
+release: "1"
+section: science
+maintainer: Marc-Antoine Courteau <security@macourteau.dev>
+homepage: https://github.com/macourteau/astroframe-rs
+license: MIT OR Apache-2.0
+description: |-
+  Convert FITS and XISF astronomical image frames, and show what they hold
+  The astroframe command converts frames between FITS and XISF with their
+  keywords and properties, and describes what a frame holds without reading
+  its pixels.
+rpm:
+  # The name of the machine otherwise, which would differ from build to build.
+  buildhost: localhost
+contents:
+  - src: astroframe
+    dst: /usr/bin/astroframe
+  - src: man/*.gz
+    dst: /usr/share/man/man1/
+  - src: completions/astroframe.bash
+    dst: /usr/share/bash-completion/completions/astroframe
+  - src: completions/astroframe.fish
+    dst: /usr/share/fish/vendor_completions.d/astroframe.fish
+  - src: completions/_astroframe
+    dst: /usr/share/zsh/vendor-completions/_astroframe
+    packager: deb
+  - src: completions/_astroframe
+    dst: /usr/share/zsh/site-functions/_astroframe
+    packager: rpm
+  # PowerShell looks for completions nowhere, so a profile has to name this one.
+  - src: completions/_astroframe.ps1
+    dst: /usr/share/astroframe/_astroframe.ps1
+  - src: README.md
+    dst: /usr/share/doc/astroframe/README.md
+  - src: copyright
+    dst: /usr/share/doc/astroframe/copyright
+    packager: deb
+  - src: licenses/
+    dst: /usr/share/doc/astroframe/licenses
+    packager: deb
+  - src: licenses/
+    dst: /usr/share/licenses/astroframe
+    type: tree
+    packager: rpm
+  # An rpm leaves behind the directories it does not own. The `tree` above owns its own.
+  - dst: /usr/share/astroframe
+    type: dir
+  - dst: /usr/share/doc/astroframe
+    type: dir
