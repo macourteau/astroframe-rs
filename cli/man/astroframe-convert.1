@@ -1,0 +1,127 @@
+.TH "astroframe-convert" 1 "" astroframe
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+astroframe\-convert \- Convert frames between FITS and XISF
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH SYNOPSIS
+\fBastroframe convert\fR [OPTIONS] \-\-to <FORMAT> <FRAME>...
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Convert frames between FITS and XISF
+.PP
+Each output is named after its input, with the suffix of the target format, and is written beside it. Every image of a frame is carried, with its keywords and properties, and each thing the target format cannot hold is counted in the report. An input that cannot be converted is skipped and the run goes on.
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-to\fR \fI<FORMAT>\fR
+Format to convert to
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+fits
+.IP \(bu 2
+xisf
+.RE
+.TP
+\fB\-\-out\-dir\fR \fI<DIR>\fR
+Put the outputs in this directory, which must exist
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fI<FILE>\fR
+Name the output of a single input
+.TP
+\fB\-\-force\fR
+Replace outputs that exist, but never a frame given to this run
+.TP
+\fB\-n\fR, \fB\-\-dry\-run\fR
+Print each report and write nothing
+.TP
+\fB\-\-codec\fR \fI<CODEC>\fR
+XISF: compress data blocks
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+zlib
+.IP \(bu 2
+lz4
+.IP \(bu 2
+zstd
+.RE
+.TP
+\fB\-\-shuffle\fR
+XISF: shuffle bytes before compressing them, which usually helps
+.TP
+\fB\-\-checksum\fR \fI<NAME>\fR
+XISF: store a checksum of each data block
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+sha\-1
+.IP \(bu 2
+sha\-256
+.IP \(bu 2
+sha\-512
+.IP \(bu 2
+sha3\-256
+.IP \(bu 2
+sha3\-512
+.RE
+.TP
+\fB\-\-bounds\fR \fI<LO:HI>\fR
+XISF: range of the images that state no usable one, as two numbers
+.TP
+\fB\-\-rgb\fR
+XISF: mark images of three or more channels that state no colour space as RGB
+.TP
+\fB\-\-map\fR \fI<ID=KEYWORD>\fR
+FITS: write the property ID as the keyword KEYWORD (repeatable)
+.TP
+\fB\-\-strict\fR
+Skip an input that would lose anything
+.TP
+\fB\-\-lenient\fR
+Write items the format\*(Aqs specification forbids
+.TP
+\fB\-\-lossy\fR \fI<TYPE>\fR
+XISF: convert samples the format cannot hold to physical values of this type
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+float32
+.IP \(bu 2
+float64
+.RE
+.TP
+\fB\-q\fR, \fB\-\-quiet\fR
+Print only the counts and the errors
+.TP
+\fB\-v\fR, \fB\-\-verbose\fR
+Print every finding, the layout of each image and the memory used
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+<\fIFRAME\fR>
+Frames to convert
+.SH "EXIT STATUS"
+.nf
+  0  every input was converted
+  1  at least one input was skipped
+  2  the command line is wrong, and nothing was opened
+  3  the operating system failed, and the run stopped
+.fi

@@ -1,0 +1,3 @@
+# Compared byte for byte with what the argument definitions give, and read by shells.
+/man/* eol=lf
+/completions/* eol=lf

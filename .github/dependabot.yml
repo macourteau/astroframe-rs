@@ -39,11 +39,39 @@ updates:
       prefix: chore
       include: scope
 
+  # So is `cli/`, whose graph holds the argument parser and the libzstd encoder.
+  - package-ecosystem: cargo
+    directory: /cli
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+
+  # The image of nFPM, which writes the `.deb` and the `.rpm` of the command.
+  - package-ecosystem: docker
+    directory: /cli/packaging
+    schedule:
+      interval: weekly
+      day: monday
+    # These merge with nobody reading them, and some run beside a signing or publishing credential.
+    # A version that was tampered with is usually found within days.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+      include: scope
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
       day: monday
+    # As above.
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]

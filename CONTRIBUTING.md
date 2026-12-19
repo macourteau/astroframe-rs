@@ -16,9 +16,9 @@ change, however much it looks like a cleanup.
 ## Run this before opening a pull request
 
 Every command below runs locally, and CI runs the same ones in its `build-test`, `build`,
-`libzstd`, `msrv`, `targets`, `deny`, `ffi` and `fuzz` lanes. Find failures here before CI does.
-Among the commands for the Rust crate, only the `libzstd` ones need a C compiler; the `ffi` lane
-needs a C++17 one.
+`libzstd`, `msrv`, `targets`, `deny`, `cli`, `cli-packages`, `ffi` and `fuzz` lanes. Find failures
+here before CI does. The `libzstd` commands need a C compiler, and so does everything that builds
+the command in `cli/`; the `ffi` lane needs a C++17 one.
 
 ```sh
 # The default set is every feature but `libzstd`, the one that compiles C, so these commands
@@ -51,8 +51,9 @@ cargo test --locked --no-default-features --features read,write \
 cargo build --locked --examples --no-default-features --features read,write,xisf
 cargo test --locked --no-default-features --features read,write,xisf --test write_examples
 
-# Every declared example builds, then the examples that need no frame and the converter tool
-# over what they wrote, with no corpus variable set. The script builds the default set itself.
+# Every declared example builds, then the examples that need no frame and `astroframe convert`
+# over what they wrote, with no corpus variable set. The script builds the default sets itself, the
+# command's included, which needs a C compiler.
 cargo build --locked --examples
 tools/run-examples.sh --synthetic
 
@@ -69,7 +70,7 @@ cargo test --locked --test fuzz_replay
 # reference written `[23]` reads to rustdoc as a link to an item named `23`.
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 
-# The `libzstd` lane, the only commands that need a C compiler. The packages under `zstd`,
+# The `libzstd` lane, which needs a C compiler. The packages under `zstd`,
 # every target and build edges included, must be exactly `cc cfg-if find-msvc-tools getrandom
 # jobserver libc pkg-config r-efi shlex zstd zstd-safe zstd-sys`, and the default graph must
 # print nothing for the last command.
@@ -113,6 +114,7 @@ rustup toolchain install 1.88 --profile minimal
 RT=~/.rustup/toolchains/1.88-$(rustc -vV | sed -n 's/^host: //p')/bin
 RUSTC=$RT/rustc $RT/cargo check --locked --all-targets
 RUSTC=$RT/rustc $RT/cargo check --locked --manifest-path ffi/Cargo.toml
+RUSTC=$RT/rustc $RT/cargo check --locked --manifest-path cli/Cargo.toml
 
 # The `targets` lane: the exhaustive numeric tests and the in-memory round trips on the
 # architectures nothing else runs. `wasm32-unknown-unknown` has no clock and no runner, so it is
@@ -138,13 +140,33 @@ PATH=$NT:$PATH cargo fuzz run <target>
 
 cargo deny --all-features check licenses
 cargo deny --manifest-path ffi/Cargo.toml --config deny.toml check licenses
+cargo deny --manifest-path cli/Cargo.toml --config deny.toml check licenses
+
+# The `cli` lane, for the `astroframe` command, with its zstd encoder and without it. On Windows
+# the tests also run it from `cmd` and PowerShell.
+(cd cli && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings \
+  && cargo clippy --locked --all-targets --no-default-features -- -D warnings \
+  && cargo test --locked && cargo test --locked --no-default-features)
+
+# After a change to its arguments, the same tests fail until this has written the man pages and the
+# completions again. They are committed, and the crate's package holds them.
+(cd cli && ASTROFRAME_GENERATE=1 cargo test --locked generated)
+
+# The `cli-packages` lane, which runs when `cli/` changes: the program with what its packages hold,
+# then the packages, then each one unpacked or installed, and run. Signing a program comes between
+# the first two. On Linux it needs Rust's musl target, `musl-gcc` and Docker, and there the second
+# command writes a `.deb` and an `.rpm` as well. `build.py --source` builds an unpacked package of
+# the crate instead of the checkout.
+python3 cli/tools/build.py
+python3 cli/tools/package.py cli/dist/astroframe-VERSION-TARGET
+python3 cli/tools/check.py cli/dist/astroframe-VERSION-TARGET.tar.gz
 
 # The `ffi` lane, for the C and C++ interface. It needs a C++17 compiler, CMake and Python 3.
 # `check_coverage.py` fails when the crate has a public item the C interface has no place for:
 # carry it in `ffi/src`, or say in `ffi/core-map.txt` why it does not cross. `package.py`
 # builds the archive a user would download and runs the C++ tests against the unpacked copy.
-# `compare-examples.sh` and `compare-convert.sh` run the Rust and C++ examples side by side,
-# over any frames they are given.
+# `compare-examples.sh` runs the Rust and C++ examples side by side, and `compare-convert.sh`
+# `astroframe convert` and the C++ converter, over any frames they are given.
 (cd ffi && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings \
   && cargo clippy --locked --features libzstd -- -D warnings \
   && RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps \
@@ -166,7 +188,7 @@ allocation forms run on every push under `cargo test`.
 
 ```sh
 cargo test --release --test peak_memory_resident -- --ignored --nocapture
-# The write side's form: the 25 MP frame converted as the converter tool converts it, to FITS,
+# The write side's form: the 25 MP frame converted as `astroframe convert` converts it, to FITS,
 # to plain XISF and, with `libzstd`, to shuffled zstd XISF.
 cargo test --release --features libzstd --test peak_memory_resident_write -- --ignored --nocapture
 ```
@@ -206,7 +228,9 @@ script calls `ImageWindow.open` and `ImageWindow.saveAs` on each file.
 Bumping the version is what makes a release: the release workflow tags `v$version` from
 `Cargo.toml`, and no commit-message prefix decides the version. Update the dependency line in
 `README.md` in the same change when the major or minor version moves; `tests/write_docs.rs` fails
-until it matches, and the release workflow runs the tests before it tags.
+until it matches, and the release workflow runs the tests before it tags. The command in `cli/` has a
+version and a release of its own; see
+[`docs/releasing-the-command.md`](https://github.com/macourteau/astroframe-rs/blob/main/docs/releasing-the-command.md).
 
 **The decoded bits are part of the public API.** A change that can alter a decoded sample for any
 input that decoded before is a minor bump at `0.x` and a major one after `1.0`. The exhaustive

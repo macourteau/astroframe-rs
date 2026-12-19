@@ -1,0 +1,11 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: astroframe
+Source: https://github.com/macourteau/astroframe-rs
+Comment:
+ The program is linked statically. The texts of its own licences and of those of everything linked
+ into it are in /usr/share/doc/astroframe/licenses.
+
+Files: *
+Copyright: 2026 Marc-Antoine Courteau
+License: MIT or Apache-2.0
+ See /usr/share/doc/astroframe/licenses/astroframe-cli-*/LICENSE-MIT and LICENSE-APACHE beside it.

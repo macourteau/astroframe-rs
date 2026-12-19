@@ -26,6 +26,7 @@ exclude = [
     "/.gitignore",
     "/.oss-scanner",
     "/CLAUDE.md",
+    "/cli",
     "/deny.toml",
     "/docs",
     "/ffi",
@@ -164,12 +165,6 @@ required-features = ["write"]
 name = "14_sample_hooks"
 path = "examples/write/14_sample_hooks.rs"
 required-features = ["write"]
-
-# The converter tool: an example, so nothing installs it.
-[[example]]
-name = "convert"
-path = "examples/write/convert.rs"
-required-features = ["read", "write"]
 
 [profile.test]
 opt-level = 2

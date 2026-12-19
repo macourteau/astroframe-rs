@@ -1,0 +1,67 @@
+[package]
+name = "astroframe-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Convert FITS and XISF astronomical image frames, and show what they hold"
+repository = "https://github.com/macourteau/astroframe-rs"
+keywords = ["fits", "xisf", "astronomy", "astrophotography", "cli"]
+categories = ["command-line-utilities", "science"]
+readme = "README.md"
+# The tests build their frames with the library's fixtures, in `../tests/common`, which no package
+# of this crate can hold.
+include = ["/src", "/man", "/completions", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+# `cargo binstall astroframe-cli` installs what a release holds. It would look for a tag `v$version`.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/cli-v{ version }/astroframe-{ version }-{ target }.tar.gz"
+bin-dir = "astroframe-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/cli-v{ version }/astroframe-{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/cli-v{ version }/astroframe-{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
+# Kept out of the library's workspace, so that neither the argument parser nor libzstd's C code
+# enters the library's dependency graph or lockfile.
+[workspace]
+
+[[bin]]
+name = "astroframe"
+path = "src/main.rs"
+
+[features]
+default = ["zstd"]
+# Writing zstd, which compiles libzstd from C. Reading it needs nothing.
+zstd = ["astroframe/libzstd"]
+
+# The version is what a package from crates.io builds against, the path what a checkout does.
+[dependencies]
+astroframe = { version = "0.5.1", path = ".." }
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+# Windows shells leave wildcards to the program.
+[target.'cfg(windows)'.dependencies]
+glob = "0.3.4"
+
+[dev-dependencies]
+# They write `man/` and `completions/` from the argument definitions.
+clap_complete = "4.6.12"
+clap_mangen = "0.3.4"
+# The expansion is compiled, and its unit tests run, on every system.
+glob = "0.3.4"
+# What the library's fixtures in `../tests/common` use, at the versions `../Cargo.toml` names.
+fitsrs = "0.4.1"
+flate2 = "1.1"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+sha1 = "0.11"
+sha2 = "0.11"
+sha3 = "0.12"

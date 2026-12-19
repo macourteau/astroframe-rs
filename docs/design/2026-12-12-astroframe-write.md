@@ -3320,7 +3320,8 @@ does, gets its own lane: in the loop it would double the count for one call.
 #### Local verification
 
 The block in `CLAUDE.md` and `CONTRIBUTING.md` mirrors the table command for command, with
-`--all-features` on the `cargo deny` line alone. Only the `libzstd` commands need a C compiler.
+`--all-features` on the `cargo deny` line alone. Only the `libzstd` commands and those that build the
+command in `cli/` need a C compiler.
 
 #### Release
 
@@ -3383,7 +3384,7 @@ Cargo discovers `examples/*.rs` and `examples/<name>/main.rs` only. A file one l
 no table is silently never built, and the `-D warnings` contract stops covering it with no lane
 going red. So the manifest sets `autoexamples = false` and declares every example in an
 `[[example]]` table with its `path` and its `required-features`: `read` for `01` to `07`,
-`write` for `08`, `09`, `12`, `13` and `14`, both for `10`, `11` and `convert`.
+`write` for `08`, `09`, `12`, `13` and `14`, both for `10` and `11`.
 
 | Decision | Basis |
 | --- | --- |
@@ -3404,7 +3405,6 @@ converter, and `residency` is to a writer what `granularity()` is to a reader.
 | `12_multi_image` | `[OUT_STEM]` | Images of different geometry and sample format in one `Document`, document-scope keywords and properties, `Writer::image_index` and `remaining` driving the loop, the FITS layout that follows from the document and the same document under `FitsLayout::Extensions` |
 | `13_xisf_codecs` | `[OUT_STEM]` | The XISF options as a table: each codec with and without shuffling, a level, a subblock size, a checksum, big-endian, `Normal` storage, an embedded block. For each it prints `ImageReport::compression()` and `stored_bytes()`, including an image of noise that no codec shortens. With `libzstd` off the zstd rows print the `Cause::Build` refusal. Its files are the set the PixInsight check opens (§ Detailed Implementation → Independent validation) |
 | `14_sample_hooks` | none | A synthetic image through `SampleConverter::normalize()`, with a `SampleObserver` that reports the extent of the samples before and after and is read once `finish` has returned. The report shows the image as converted and not sample-lossless |
-| `convert` | below | A converter tool worth using, and the proof that the pieces compose |
 
 **CI runs the examples that need no frame.** A frame may not be committed, so the reading
 examples run only against the corpus. Five writing examples take none:
@@ -3414,15 +3414,16 @@ the default feature set, and grades exit status as the corpus sweep does.
 | Step | What runs |
 | --- | --- |
 | 1 | `08`, `12` and `13` write their files under a temporary directory; `09` and `14` run |
-| 2 | `convert` takes the synthetic FITS file to XISF with zlib, shuffling and SHA-1, which a default build writes, and takes that output back to FITS. It converts the multi-image pair in one invocation. It also converts a signed 16-bit FITS frame to XISF under `--lossy float32` with no `--bounds`; that run exits 0 because the converter states the range |
+| 2 | `astroframe convert` takes the synthetic FITS file to XISF with zlib, shuffling and SHA-1, which a default build writes, and takes that output back to FITS. It converts the multi-image pair in one invocation. It also converts a signed 16-bit FITS frame to XISF under `--lossy float32` with no `--bounds`; that run exits 0 because the converter states the range |
 | 3 | The exit statuses, on purpose: a repeat without `--force` exits 1 and leaves the output byte-identical; `--dry-run` into an empty directory exits 0 and leaves it empty; `--dry-run --strict` over an input with a known loss exits 1; `--strict --lossy float32` and an unknown target exit 2; an input that maps onto itself exits 1 |
 | 4 | `01_header`, `03_native_samples` and `04_metadata` over every file the chain produced. Here an exit of 1 is a failure: it is a file this crate wrote and then declined to read |
 
 No output is compared: written bytes are not API, and the test suite owns bit identity. The
 frames are synthetic gradients with invented keywords.
 
-**The converter tool** is `examples/write/convert.rs`, an example and not a binary target, so
-nothing installs it. It is run with `cargo run --release --example convert --`.
+**The converter tool** is `astroframe convert`, a subcommand of the crate in `cli/`
+([its design](2026-12-18-astroframe-cli.md)). It uses the public API of this library and nothing
+else of it. Below, `convert` stands for `astroframe convert`.
 
 ```text
 convert FRAME... --to fits|xisf [options]    frames and options in any order; `--` ends options
@@ -3440,7 +3441,7 @@ convert FRAME... --to fits|xisf [options]    frames and options in any order; `-
 
 | Decision | Basis |
 | --- | --- |
-| **Arguments are parsed by hand** | The grammar is a dozen flags with no subcommands, and the reading examples parse `std::env::args()` themselves. A parser crate would be a dev-dependency of the whole crate for one example |
+| **The arguments are defined with `clap`** | `cli/` is a workspace of its own, so the parser reaches no user of the library |
 | **The input format is the reader's own sniff; inputs are paths** | `Reader::format()` answers and file names are not consulted. Standard input is not accepted: the document is described before the first byte is written, so the tool reads headers and then pixels with a second reader, and a pipe cannot be read twice |
 | **A setting of the other format is a usage error** | `--codec` with `--to fits` would refuse every plan at step 2a of § Errors → Write validation order. The tool says so once, before opening anything. A codec the build lacks is left to the plan, whose `Cause::Build` finding names the feature |
 | **One options value serves every input** | It is built once, before the loop, and each input calls `options.plan(&document)` |
@@ -3469,7 +3470,7 @@ The temporary name and the rename are the tool's because `WritePlan::create` app
 | --- | --- |
 | The output is the input's stem plus `.fits` or `.xisf`, in `--out-dir` or beside the input | §9.6 requires the `.xisf` suffix for a monolithic file. `-o` with `--to xisf` and another suffix is a usage error |
 | An existing output is kept and the input skipped, unless `--force` | A converter must not destroy a file because two names collided. The check guards against accidents and is not a lock |
-| The output is never the input, compared after canonicalization | A same-format conversion with no `--out-dir` is refused for that input, with a message naming `--out-dir` |
+| The output is never an input of the run, even with `--force`, compared after canonicalization | A same-format conversion with no `--out-dir` is refused for that input, with a message naming `--out-dir`. Converting `b.fits` and `b.xisf` together would replace the second before it is read |
 | An output written earlier in the same run is never replaced, even with `--force` | `a.fit` and `a.fits` map to one output name, and `--force` would leave one output and no word about the other |
 | `--out-dir` must exist | The tool creates files, not directory trees |
 
@@ -3691,7 +3692,7 @@ everything about reading, the tables of the library design and of the property-b
 | **An independent LZ4 decoder in CI** (the C `lz4` crate in the `libzstd` lane) | A second C build, and a crate whose last release was 23 months before the encoder survey. liblz4 decodes the synthetic set once, maintainer-local (§ Independent validation) |
 | **An `arbitrary`-derived structured fuzz input** | It would put `arbitrary` in the crate's dev-dependencies, since the stable replay lane decodes the same corpus, and would make a hand-written seed unreadable |
 | **Run the examples from an integration test in place of the script** | Cargo exposes built binaries to tests through `CARGO_BIN_EXE_*` for `[[bin]]` targets and not for examples. A test still reaches the example binaries a full `cargo test` builds in the same run, in the profile's `examples/` directory, and `tests/write_examples.rs` runs them for the behaviours a test states precisely. A test target run alone (`--test`) builds no example, so it grades whatever binary is there; the script builds before it runs, which is why it, and not a test, is what the `build` job and the corpus sweep run |
-| **The converter as a `[[bin]]` target or a workspace member; an argument-parsing dependency or a `--verify` flag for it** | A `[[bin]]` target or workspace member would be installed by `cargo install` and become a product with its own compatibility surface. An example is compiled under `-D warnings`, swept by the script, and promises nothing. The others are a dev-dependency of the whole crate for a dozen flags, and the cross-format comparison rule with two whole images in an example. The corpus round trip is that comparison |
+| **The converter as a `[[bin]]` target of the library or a member of its workspace; a `--verify` flag for it** | Either would put an argument parser in the library's dependency graph or lockfile. The crate in `cli/` is a workspace of its own. `--verify` would be the cross-format comparison rule, with two whole images in memory, in a converter. The corpus round trip is that comparison |
 
 ## Acceptance Criteria
 
@@ -4567,8 +4568,8 @@ evidence. Entries are referred to by their question, not by number.
     _Reason: Sharing changes size only, and the reader flattens it. The writer would have to generate identifiers unique against the caller's `id`s. It changes no file already written._
 13. **Deferred** — Should `Keyword` and `Property` gain typed constructors, and metadata converters a trait form?
     _Reason: The reader reports text, so the writer takes text. Both are additions beside what exists._
-14. **Out of scope** — Should the converter be an installed binary?
-    _Reason: A binary is a product with a compatibility surface of its own, flags included. The tool is a cargo example, and nothing blocks a separate crate that depends on this one._
+14. **Out of scope** — Should the library install the converter as a binary?
+    _Reason: A binary is a product with a compatibility surface of its own, flags included. It is the separate crate in `cli/`, which depends on this one and has a design and a version of its own._
 15. **Deferred** — Should more sample converters be built in, float-to-integer included?
     _Reason: Quantizing needs a rounding rule and an out-of-range policy with no one obvious answer. The rest are a few lines of `Conversion::map`. This is the named follow-up set._
 16. **Out of scope** — Should a conversion take shapes beyond an element-wise `map`: chains, run-level, fallible, stateful or position-aware functions?

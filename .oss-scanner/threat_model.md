@@ -244,16 +244,16 @@ Lower priority: the empty and partial feature sets, and 32-bit `usize` narrowing
 the target may not be installed here, so reason about it from `limits::narrow`).
 
 Out of scope: `tools/`, `reference/` (a gitignored specification copy), `.github/`, the
-`examples/` drivers other than the converter tool (below), the harness code in `tests/` and `fuzz/`, and dev-dependencies
-such as `fitsrs`. Bugs inside `quick-xml`, `lz4_flex`, `flate2` / `miniz_oxide`, `ruzstd`,
-`base64`, the RustCrypto hashes or libzstd (through `zstd`) are in scope only when astroframe
-hands the dependency input it was supposed to bound first (a window, an output length, a header)
-or misuses its API.
+`examples/` drivers, the harness code in `tests/` and `fuzz/`, and dev-dependencies such as
+`fitsrs`. Bugs inside `quick-xml`, `lz4_flex`, `flate2` / `miniz_oxide`, `ruzstd`, `base64`, the
+RustCrypto hashes or libzstd (through `zstd`) are in scope only when astroframe hands the dependency
+input it was supposed to bound first (a window, an output length, a header) or misuses its API.
 
-## The converter tool
+## The command
 
-`examples/write/convert.rs` (`cargo run --release --features libzstd --example convert -- FRAME...
---to fits|xisf [options]`) is the pipeline a downstream converter runs: `Reader::open`,
+`astroframe convert FRAME... --to fits|xisf [options]` is a command users install. Its crate is
+`cli/`, a workspace of its own (`cargo run --release --manifest-path cli/Cargo.toml -- convert ...`),
+and `cli/src/convert.rs` is the pipeline a downstream converter runs: `Reader::open`,
 `push_header` for every position, every property block fetched, `plan`, a temporary file
 beside the output, a second reader streaming chunks to `write_at`, `finish`, sync and rename. It
 is in scope as the end-to-end route by which a hostile frame becomes a file someone else trusts,
@@ -262,29 +262,35 @@ and a reproducer that drives it is welcome alongside the library-level test.
 What it promises, from its module comment:
 
 - The output path comes from the command line and the input's file name only, never from the
-  frame's content. It is never the input, never an output this run already wrote, and never an
-  existing file unless `--force`. The temporary file is opened with `create_new` and removed on
-  any failure after it exists.
+  frame's content. It is never an input of the run, never an output this run already wrote, and
+  never an existing file unless `--force`. The temporary file is opened with `create_new` and
+  removed on any failure after it exists.
 - With `--strict`, any loss skips the input: nothing is written when a finding is `NotWritten`,
   `Altered`, or converts samples.
 - A frame whose second read does not match the header pass (a declined or extra position) is an
   error, never a file written from a plan made for different bytes.
-- What a frame says about itself is never printed. Findings name keywords and properties, and
-  those names come from the frame.
+- Values from the frame are not reported, except that the reason an input is skipped or a property
+  not carried can quote what is wrong. Findings name keywords and properties, and those names come
+  from the frame. Control characters in either are escaped (`cli/src/text.rs`).
 
-How to rate it: the library's defects found through the tool keep the library's rating, for
+`astroframe info FRAME... [--metadata] [--json]` (`cli/src/info.rs`) walks the headers and decodes
+no pixel. It prints values from the frame under `--metadata` alone, so without it a value reaching
+either stream, a quotation in a decline reason included, is Low. Control characters are escaped in
+its JSON too, and the JSON is one well-formed document whatever the frames hold.
+
+How to rate it: the library's defects found through the command keep the library's rating, for
 example an output whose reread differs from the source with no finding naming the difference
-(Low, W3), or a structure change in the output (High). For the tool's own code: an output or
+(Low, W3), or a structure change in the output (High). For the command's own code: an output or
 temporary path derived from frame content, or any file opened that the command line did not
-name, is Critical. Writing over the input or an existing file without `--force`, a partial file
-left at the output name, or a lossy file written under `--strict`, is Medium. Frame text reaching
+name, is Critical. Writing over an input of the run, or over an existing file without `--force`, a
+partial file left at the output name, or a lossy file written under `--strict`, is Medium. Frame text reaching
 the terminal unescaped (control characters or escape sequences in a keyword or property name) is
 Low. Command-line parsing on the operator's own arguments is not a finding.
 
 ## How to exercise it
 
 The checkout is at `/src`. The image is offline (`CARGO_NET_OFFLINE=true`) with every dependency of
-the root crate and of `fuzz/` (its own workspace) fetched. Already built: `cargo test --locked
+the root crate, of `fuzz/` and of `cli/` (workspaces of their own) fetched. Already built: `cargo test --locked
 --features libzstd --all-targets --no-run` and `cargo test --locked --no-default-features --features
 read,write,fits,xisf --no-run`. `cargo +nightly fuzz build` (AddressSanitizer) is attempted too; nightly
 drift can make it fail, and that failure is not a finding.

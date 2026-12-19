@@ -1,0 +1,16 @@
+pkgbase = astroframe
+	pkgdesc = Convert FITS and XISF astronomical image frames, and show what they hold
+	pkgver = @VERSION@
+	pkgrel = 1
+	url = https://github.com/macourteau/astroframe-rs
+	arch = x86_64
+	arch = aarch64
+	license = MIT OR Apache-2.0
+	makedepends = cargo
+	depends = glibc
+	depends = libgcc
+	options = !lto
+	source = astroframe-@VERSION@.tar.gz::https://static.crates.io/crates/astroframe-cli/astroframe-cli-@VERSION@.crate
+	sha256sums = @SHA256:astroframe-cli-@VERSION@.crate@
+
+pkgname = astroframe

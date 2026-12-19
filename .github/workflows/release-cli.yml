@@ -1,0 +1,401 @@
+# crates.io matches a Trusted Publishing configuration by the name of this file, so renaming it breaks
+# publishing.
+name: Release the command
+
+# The `astroframe` command, from the version in `cli/Cargo.toml` to every place that installs it. As in
+# `release.yml` raising that version on `main` is the release, and its tag is `cli-v$version`.
+#
+# Nothing is released while the variable CLI_RELEASE_ENABLED is not `true`. Run by hand, it is a trial:
+# it builds, signs and checks everything, and stops before anything leaves the run.
+# `docs/releasing-the-command.md` says how to run it, and how to resume a release that failed.
+#
+# The numbers are those of the procedure in `docs/design/2026-12-18-astroframe-cli.md`, whose order is
+# not to be changed: nothing is public until all of it has passed, and no channel points at something
+# missing. The decisions of steps 5 to 8 are in `cli/tools/release.py` and `cli/tools/channels.py`,
+# where they are tested.
+on:
+  push:
+    branches: [main]
+    paths:
+      - cli/Cargo.toml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish, instead of stopping once everything is built, signed and checked
+        type: boolean
+        default: false
+
+# Each job asks for what it needs beyond this.
+permissions:
+  contents: read
+
+# Releases wait for each other, and one that has started is never cancelled. GitHub keeps one waiting
+# run and cancels it when another arrives. A trial stands in nobody's way.
+concurrency:
+  group: ${{ (github.event_name == 'push' || inputs.publish) && 'release-cli' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "3"
+
+# Every action is pinned by commit: what is built here is signed, and some jobs hold a credential.
+# Dependabot updates the pins, with the versions beside them.
+#
+# The jobs that name an environment hold a credential. They compile nothing and never run the program.
+# The environments keep the credentials of Apple, of Azure and crates.io, and of the package managers
+# from each other.
+#
+# A run can be resumed for 30 days, so the files that its jobs hand on are kept for longer.
+jobs:
+  plan:
+    name: What this run does
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          ENABLED: ${{ vars.CLI_RELEASE_ENABLED }}
+          PUBLISH: ${{ inputs.publish }}
+        run: python3 cli/tools/release.py plan
+
+  # ------------------------------------------------------------------------------------------- 1
+  # The library comes from crates.io, here and in everything built from this package.
+  crate:
+    name: 1. Package the crate
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
+      - run: cargo package --locked
+        working-directory: cli
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crate
+          path: cli/target/package/*.crate
+          if-no-files-found: error
+          retention-days: 45
+
+  # ------------------------------------------------------------------------------------------- 2
+  build:
+    name: 2. Build and test (${{ matrix.target }})
+    needs: crate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
+      - name: Rust's musl target, and a C compiler for it
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add "$(uname -m)-unknown-linux-musl"
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crate
+          path: source
+      # Outside `cli/`: cargo would take the package for a member of the workspace there.
+      - name: Unpack the package
+        run: tar -xzf ./*.crate
+        working-directory: source
+      - name: Test
+        run: python3 cli/tools/test_package.py source/astroframe-cli-*/
+      - name: Build
+        run: python3 cli/tools/build.py --source source/astroframe-cli-*/
+      # The directory `cli/dist` holds the one that `package.py` takes.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.target }}
+          path: cli/dist
+          if-no-files-found: error
+          retention-days: 45
+
+  # ------------------------------------------------------------------------------------------- 3
+  sign-macos:
+    name: 3. Sign and notarize (macOS)
+    needs: build
+    runs-on: macos-latest
+    environment: release-macos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: program-*-apple-darwin
+          merge-multiple: true
+          path: cli/dist
+      - name: Sign, notarize and verify
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_P12_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: cli/tools/sign-macos.sh cli/dist/*-aarch64-*/astroframe cli/dist/*-x86_64-*/astroframe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-macos
+          path: cli/dist
+          if-no-files-found: error
+          retention-days: 45
+
+  sign-windows:
+    name: 3. Sign (Windows)
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # what Azure takes for a token that can sign
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: program-*-windows-msvc
+          merge-multiple: true
+          path: cli/dist
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osslsigncode
+      # These three name an identity and open nothing. The identity accepts this environment of this
+      # repository alone.
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and verify
+        env:
+          SIGN_ENDPOINT: eus.codesigning.azure.net
+          SIGN_ALIAS: MarcAntoineCourteau/MyProfile
+        run: |
+          cli/tools/sign-windows.sh \
+            cli/dist/*-aarch64-*/astroframe.exe cli/dist/*-x86_64-*/astroframe.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-windows
+          path: cli/dist
+          if-no-files-found: error
+          retention-days: 45
+
+  # ------------------------------------------------------------------------------------------- 4
+  package:
+    name: 4. Package and check (${{ matrix.target }})
+    needs: [plan, sign-macos, sign-windows]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # For macOS and Windows, the programs come from the jobs that signed them and from nowhere
+        # else.
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            programs: program-x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            programs: program-aarch64-unknown-linux-musl
+          - { os: macos-latest, target: aarch64-apple-darwin, programs: signed-macos }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, programs: signed-macos }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, programs: signed-windows }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, programs: signed-windows }
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: astroframe-${{ needs.plan.outputs.version }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.programs }}
+          path: cli/dist
+      - name: Package
+        run: python3 cli/tools/package.py "cli/dist/$NAME"
+      - name: Check each package
+        run: |
+          shopt -s nullglob
+          python3 cli/tools/check.py cli/dist/*.{tar.gz,zip,deb,rpm}
+      # Of what is in the archive, where a user unpacks it.
+      - name: The signature (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir unpacked
+          tar -xzf "cli/dist/$NAME.tar.gz" -C unpacked
+          cli/tools/verify-macos.sh "unpacked/$NAME/astroframe"
+      - name: The signature (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Expand-Archive "cli/dist/$env:NAME.zip" unpacked
+          cli/tools/verify-windows.ps1 "unpacked/$env:NAME/astroframe.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: |
+            cli/dist/*.tar.gz
+            cli/dist/*.zip
+            cli/dist/*.deb
+            cli/dist/*.rpm
+          if-no-files-found: error
+          retention-days: 45
+
+  checksums:
+    name: 4. Checksums and attestation
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # sign the attestation
+      attestations: write # store it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crate
+          path: dist
+      - run: python3 cli/tools/release.py sums dist
+      # `gh attestation verify` then tells a file built here from any other.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist
+          if-no-files-found: error
+          retention-days: 45
+
+  # --------------------------------------------------------------------------------------- 5 to 7
+  # One job, so that each step looks again at what the step before it left, whenever it is resumed.
+  publish:
+    name: 5 to 7. Publish
+    needs: [plan, checksums]
+    # Not built when this commit's package is out already: then the draft has the files.
+    if: >-
+      !cancelled() && needs.plan.outputs.publish == 'true'
+      && (needs.checksums.result == 'success' || needs.plan.outputs.build == 'false')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # the release and its tag
+      id-token: write # what crates.io takes for a token that lives for minutes
+    env:
+      FILES: ${{ needs.plan.outputs.build == 'true' && 'dist' || '' }}
+      CRATE: ${{ needs.plan.outputs.build == 'true' && format('dist/astroframe-cli-{0}.crate', needs.plan.outputs.version) || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # cargo packages the crate again to publish it, with `--no-verify`, which compiles nothing.
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.FILES
+        with:
+          name: release
+          path: dist
+      - name: 5. The draft release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 cli/tools/release.py draft ${FILES:+"$FILES"}
+      # The first release stops here: crates.io takes a new crate only from a person with a token.
+      - name: 6. Is the crate published?
+        id: crate
+        run: python3 cli/tools/release.py crate-wanted ${CRATE:+"$CRATE"}
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+        if: steps.crate.outputs.wanted == 'true'
+      - name: 6. Publish the crate
+        if: steps.crate.outputs.wanted == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: python3 cli/tools/release.py crate "$CRATE"
+      - name: 7. Publish the release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 cli/tools/release.py publish
+
+  # ------------------------------------------------------------------------------------------- 8
+  # A job for each channel, so that one which fails stops no other and is resumed alone. A channel is
+  # off until its secret exists.
+  tap:
+    name: 8. Homebrew tap
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: release-channels
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python3 cli/tools/channels.py tap "$VERSION"
+
+  winget:
+    name: 8. winget
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: release-channels
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python3 cli/tools/channels.py winget "$VERSION"
+
+  aur:
+    name: 8. AUR
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: release-channels
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python3 cli/tools/channels.py aur "$VERSION"

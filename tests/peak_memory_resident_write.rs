@@ -5,7 +5,7 @@
 //! the operating system holds means something only on a quiet machine, so no lane runs it and
 //! `CLAUDE.md` carries the invocation.
 //!
-//! Each conversion is the converter tool's load (`examples/write/convert.rs`): the 25 MP frame
+//! Each conversion is the load of `astroframe convert` (`cli/src/convert.rs`): the 25 MP frame
 //! read from a real FITS file, its header pushed into a `Document`, planned, and its samples
 //! copied chunk by chunk from a reader to a writer on a real file. Above the process baseline,
 //! the FITS and uncompressed XISF targets stay within 0.25 `S`, and shuffled `zstd` within the
@@ -86,7 +86,7 @@ fn options(format: Format) -> WriteOptions {
     WriteOptions::new(format).with_creation_time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
 }
 
-/// The header pass of the converter tool: every position's header pushed into a document.
+/// The header pass of `astroframe convert`: every position's header pushed into a document.
 fn document(source: &Path) -> Document {
     let mut reader = Reader::open(source).expect("opens the source");
     let mut document = Document::new();

@@ -11,6 +11,8 @@
 # Test corpora (large, and may carry observatory location metadata)
 /test-data/
 
+__pycache__/
+
 # cargo vendor output from the deps-greps lane, when run locally
 /vendor/
 /normal-graph.txt

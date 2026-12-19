@@ -1,0 +1,45 @@
+# Maintainer: Marc-Antoine Courteau <security@macourteau.dev>
+pkgname=astroframe
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Convert FITS and XISF astronomical image frames, and show what they hold"
+arch=('x86_64' 'aarch64')
+url="https://github.com/macourteau/astroframe-rs"
+license=('MIT OR Apache-2.0')
+depends=('glibc' 'libgcc')
+makedepends=('cargo')
+# makepkg's link-time optimization is gcc's, and rustc cannot link the C objects of libzstd it gives.
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::https://static.crates.io/crates/astroframe-cli/astroframe-cli-$pkgver.crate")
+sha256sums=('@SHA256:astroframe-cli-@VERSION@.crate@')
+
+prepare() {
+  cd "astroframe-cli-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd "astroframe-cli-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "astroframe-cli-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "astroframe-cli-$pkgver"
+  install -Dm755 target/release/astroframe -t "$pkgdir/usr/bin/"
+  install -Dm644 man/*.1 -t "$pkgdir/usr/share/man/man1/"
+  install -Dm644 completions/astroframe.bash "$pkgdir/usr/share/bash-completion/completions/astroframe"
+  install -Dm644 completions/_astroframe -t "$pkgdir/usr/share/zsh/site-functions/"
+  install -Dm644 completions/astroframe.fish -t "$pkgdir/usr/share/fish/vendor_completions.d/"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 LICENSE-MIT LICENSE-APACHE -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

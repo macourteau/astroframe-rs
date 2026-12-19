@@ -21,11 +21,12 @@ RUN rustup toolchain install nightly --profile minimal \
 COPY . /src
 WORKDIR /src
 
-# `fuzz/` and `ffi/` are workspaces with lockfiles of their own, so the root fetch does not reach
+# `fuzz/`, `ffi/` and `cli/` are workspaces with lockfiles of their own, so the root fetch does not reach
 # them.
 RUN cargo fetch --locked \
     && cargo fetch --locked --manifest-path fuzz/Cargo.toml \
-    && cargo fetch --locked --manifest-path ffi/Cargo.toml
+    && cargo fetch --locked --manifest-path ffi/Cargo.toml \
+    && cargo fetch --locked --manifest-path cli/Cargo.toml
 
 # The two feature configurations whose test sets differ. `--features libzstd` is the default set
 # with the zstd encoder, every feature, and builds every target, examples included, compiling
@@ -33,6 +34,9 @@ RUN cargo fetch --locked \
 # off. A step that fails here fails the image.
 RUN cargo test --locked --features libzstd --all-targets --no-run \
     && cargo test --locked --no-default-features --features read,write,fits,xisf --no-run
+
+# The `astroframe` command, which the threat model puts in scope, and its tests.
+RUN cargo test --locked --manifest-path cli/Cargo.toml --no-run
 
 # The fuzz targets, with AddressSanitizer. A nightly that cannot build them must not fail the
 # image: their dependencies are fetched above either way, and `tests/fuzz_replay.rs` replays the

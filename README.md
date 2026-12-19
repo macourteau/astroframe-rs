@@ -4,6 +4,10 @@
 
 A Rust library that reads and writes **FITS** and **XISF** astronomical image frames.
 
+To convert frames from the command line, or see what they hold, see
+[`cli/`](https://github.com/macourteau/astroframe-rs/tree/main/cli), which holds the
+`astroframe` command.
+
 Reading a frame gives you its header metadata (geometry, exposure, gain, pixel scale, pointing,
 timestamps) and its pixels. The pixels come either in the file's own sample type or normalized
 to `f32` in `[0,1]`, row-major and channel-planar.
@@ -226,7 +230,6 @@ allocated; the crate documentation has the table.
   input and multi-channel bounds.
 - Writing: one image to both formats, the losslessness query, a streamed copy, converters,
   several images in one file, the XISF codecs and the sample hooks.
-- A converter tool between FITS and XISF, `cargo run --example convert`.
 
 ## Block-valued XISF properties
 
