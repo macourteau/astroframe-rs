@@ -1,7 +1,6 @@
 class Astroframe < Formula
   desc "Convert FITS and XISF astronomical image frames, and show what they hold"
   homepage "https://github.com/macourteau/astroframe-rs"
-  version "@VERSION@"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
@@ -37,11 +36,9 @@ class Astroframe < Formula
   end
 
   test do
-    card = ->(key, value) { "#{key.ljust(8)}= #{value.rjust(20)}".ljust(80) }
-    header = [["SIMPLE", "T"], ["BITPIX", "8"], ["NAXIS", "2"], ["NAXIS1", "4"], ["NAXIS2", "3"]]
-    (testpath/"frame.fits").binwrite(
-      "#{header.map(&card).join}END".ljust(2880) + "\x01" * 12 + "\0" * 2868,
-    )
+    values = { "SIMPLE" => "T", "BITPIX" => "8", "NAXIS" => "2", "NAXIS1" => "4", "NAXIS2" => "3" }
+    cards = values.map { |key, value| "#{key.ljust(8)}= #{value.rjust(20)}".ljust(80) }
+    (testpath/"frame.fits").binwrite([*cards, "END"].join.ljust(2880) + "\0".ljust(2880, "\0"))
     system bin/"astroframe", "convert", "frame.fits", "--to", "xisf"
     assert_match "4 x 3", shell_output("#{bin}/astroframe info frame.xisf")
   end

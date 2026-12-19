@@ -152,7 +152,7 @@ def tap(version):
         update_repository(
             channel, os.environ.get("TAP_REMOTE", "git@github.com:macourteau/homebrew-tap.git"),
             "main", key, homebrew_files(version, published_sums(version)), version,
-            r'^  version "([^"]+)"', may_be_empty=True,
+            r"/cli-v([^/]+)/", may_be_empty=True,
         )  # fmt: skip
 
 

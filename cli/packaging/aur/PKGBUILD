@@ -6,7 +6,7 @@ pkgdesc="Convert FITS and XISF astronomical image frames, and show what they hol
 arch=('x86_64' 'aarch64')
 url="https://github.com/macourteau/astroframe-rs"
 license=('MIT OR Apache-2.0')
-depends=('gcc-libs' 'glibc')
+depends=('glibc' 'libgcc')
 makedepends=('cargo')
 # makepkg's link-time optimization is gcc's, and rustc cannot link the C objects of libzstd it gives.
 options=('!lto')

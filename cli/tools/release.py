@@ -68,7 +68,7 @@ def expected_files(version):
     return {
         crate_name(version),
         *(f"astroframe-{version}-{target}.{suffix}" for target, suffix in targets.items()),
-        *(f"astroframe_{version}_{arch}.deb" for arch in ("amd64", "arm64")),
+        *(f"astroframe_{version}-1_{arch}.deb" for arch in ("amd64", "arm64")),
         *(f"astroframe-{version}-1.{arch}.rpm" for arch in ("x86_64", "aarch64")),
     }
 

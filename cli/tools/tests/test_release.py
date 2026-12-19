@@ -510,7 +510,11 @@ class Channels(Case):
         self.assertEqual(self.history("TAP"), [f"astroframe {VERSION}"])
 
     def test_a_later_version_stays(self):
-        self.commit(self.place / "tap.git", "Formula/astroframe.rb", '  version "99.10.0"\n')
+        self.commit(
+            self.place / "tap.git",
+            "Formula/astroframe.rb",
+            'url "https://example.org/cli-v99.10.0/a"\n',
+        )
         self.commit(self.place / "aur-used.git", "PKGBUILD", "pkgver=99.10.0\n")
         self.world.winget_versions = ["0.0.1", "99.9.0", "99.10.0"]
         for command in (channels.tap, channels.aur, channels.winget):
@@ -555,6 +559,21 @@ class Channels(Case):
         self.assertEqual(len(files), 6)
         for file in files:
             self.assertIsNone(re.search(r"@[A-Z]", file.read_text()), file)
+
+    def test_srcinfo_says_what_pkgbuild_says(self):
+        """`makepkg --printsrcinfo` writes it, and only Arch Linux has that."""
+        into = self.place / "recipes"
+        self.does(channels.render, VERSION, into)
+        fields = ("pkgdesc pkgver pkgrel url arch license makedepends depends options source "
+                  "sha256sums").split()  # fmt: skip
+        script = "source ./PKGBUILD; echo pkgbase = $pkgname; for name; do field=$name[@]; "
+        script += 'for value in "${!field}"; do echo "\t$name = $value"; done; done; '
+        script += "echo; echo pkgname = $pkgname"
+        bash = ["bash", "-c", script.replace("\t", "$(printf '\\t')"), "bash", *fields]
+        said = subprocess.run(
+            bash, cwd=into / "aur", check=True, stdout=subprocess.PIPE, encoding="utf-8"
+        ).stdout  # fmt: skip
+        self.assertEqual(said, (into / "aur/.SRCINFO").read_text())
 
     def test_the_order_of_versions(self):
         ordered = ["0.1.0-rc.1", "0.1.0", "0.1.9", "0.1.10", "0.2.0", "1.0.0"]

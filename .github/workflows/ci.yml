@@ -384,6 +384,13 @@ jobs:
           for file in LICENSE-MIT LICENSE-APACHE README.md src/main.rs man/* completions/*; do
             grep -qxF "$file" <<<"$files" || { echo "$file is not in the package" >&2; exit 1; }
           done
+      # Each system tests what a release runs there: the signature checks of its own programs, and on
+      # Linux those of Windows programs and the decisions of `release-cli.yml`.
+      - name: A tool that the release scripts use
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osslsigncode
+      - name: Release scripts
+        run: python3 -m unittest discover tools/tests
 
   # Whether `cli-packages` runs: six builds are too many for a pull request that does not touch what
   # makes the packages. A change to the library does not count, since the `cli` lane tests the command
