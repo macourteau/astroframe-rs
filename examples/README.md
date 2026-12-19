@@ -2,10 +2,13 @@
 
 There are two sets of programs, each ordered simplest first. The reading programs, `01` to `07`,
 each take a frame path on the command line and work on both FITS and XISF. The writing programs
-continue the numbering at `08`. Three of those take a frame: `10_streamed_copy` copies it,
-`11_converters` plans writes of it, and `convert`, the converter tool, takes any number of frames
-to the other format. The rest build what they write and need no frame; `09_lossless_query` writes
-nothing at all.
+continue the numbering at `08`. Two of those take a frame: `10_streamed_copy` copies it, and
+`11_converters` plans writes of it. The rest build what they write and need no frame;
+`09_lossless_query` writes nothing at all.
+
+For a complete program built from these pieces, see `astroframe convert` in
+[`cli/`](https://github.com/macourteau/astroframe-rs/tree/main/cli). It converts any number of
+frames to the other format.
 
 ```sh
 cargo run --release --example 01_header -- /path/to/frame.fits
@@ -30,7 +33,6 @@ slowly enough to be misleading about this crate's speed.
 | `12_multi_image` | Images of different geometry and sample format in one `Document`, with keywords and properties of its own. `Writer::image_index` and `remaining` drive the loop. The FITS layout that follows from the document, and the same document under `FitsLayout::Extensions`. |
 | `13_xisf_codecs` | The XISF options as a table: each codec with and without shuffling, a level, a subblock size, a checksum, big-endian, `Normal` storage and an embedded block. Prints `ImageReport::compression()` and `stored_bytes()` for a smooth image and for noise that no codec shortens. With `libzstd` off the zstd rows print the `Cause::Build` refusal. |
 | `14_sample_hooks` | `SampleConverter::normalize()` on a synthetic image, with a `SampleObserver` that reports the extent of the samples before and after and is read once `finish` has returned. The report shows the image as converted and not sample-lossless. |
-| `convert` | A complete converter tool built from the pieces above: `convert FRAME... --to fits\|xisf [options]`, with `--help` for the options. Each input is described from its headers, its property blocks fetched one by one, planned with one options value, checked against the output rules, and only then written, under a temporary name that is synced and renamed. Exits 0 when every input converted, 1 when one was skipped, 2 for a wrong command line and 3 when the operating system failed. |
 
 ## What they are trying to teach
 
@@ -76,8 +78,8 @@ document is complete before the first byte is written, as `10` shows.
 The files are in `examples/read/` and `examples/write/`, one program each. Cargo discovers
 examples in `examples/` itself and not a level down, so every file has an `[[example]]` table in
 `Cargo.toml` naming its path and the direction it needs: `read` for `01` to `07`, `write` for
-`08`, `09` and `12` to `14`, and both for `10`, `11` and `convert`, which read a frame and write
-one. A file with no table would never be built, and a check fails on one.
+`08`, `09` and `12` to `14`, and both for `10` and `11`, which read a frame and describe a write
+of it. A file with no table would never be built, and a check fails on one.
 
 A table names a direction and never a format. With a format compiled out, a plan for it is
 refused with `Cause::Build`, and the example prints that finding and stops.
@@ -97,10 +99,11 @@ maintainer-local step:
 ASTROFRAME_CORPUS=/path/to/corpus tools/run-examples.sh
 ```
 
-The script builds the examples, picks a spread of frames from the corpus, and runs every example
-that takes a frame over all of them. It runs each of the others once, with its output in a
-temporary directory, and grades the exit status. With the variable unset it skips and exits 0, as
-the `#[ignore]`d tests in `tests/corpus.rs` do, and for the same reason no CI lane may set it.
+The script builds the examples and the `astroframe` command, picks a spread of frames from the
+corpus, and runs the command and every example that takes a frame over all of them. It runs each
+of the others once, with its output in a temporary directory, and grades the exit status. With the
+variable unset it skips and exits 0, as the `#[ignore]`d tests in `tests/corpus.rs` do, and for the
+same reason no CI lane may set it.
 
 The script checks for a clean exit and ignores the printed text. Pinning the output would mean
 committing fixtures that encode real frame metadata, which the corpus rule exists to prevent. A

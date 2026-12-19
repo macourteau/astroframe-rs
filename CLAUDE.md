@@ -43,8 +43,9 @@ added or removed, `Note`s included, their order, a refusal's class, a `Subject` 
 breaking. A change to the bytes alone, to `Finding::detail` or any text, or to a
 `Residency::bytes` figure is not.
 
-`ffi/Cargo.lock` and `fuzz/Cargo.lock` record this crate's version, so a bump updates both:
-`cargo update -w` in each directory. The `ffi` and `msrv` lanes fail on a stale one.
+`ffi/Cargo.lock`, `cli/Cargo.lock` and `fuzz/Cargo.lock` record this crate's version, so a bump
+updates all three: `cargo update -w` in each directory. The `ffi`, `cli` and `msrv` lanes fail on a
+stale one. A breaking bump also moves the version `cli/Cargo.toml` requires.
 
 `ffi/` releases the same way under a version of its own: raising it in `ffi/Cargo.toml` has
 `release-ffi.yml` attach the prebuilt packages to a GitHub release tagged `ffi-v$version`. It is
@@ -103,8 +104,9 @@ cargo test --locked --no-default-features --features read,write \
 cargo build --locked --examples --no-default-features --features read,write,xisf
 cargo test --locked --no-default-features --features read,write,xisf --test write_examples
 
-# Every declared example builds, then the examples that need no frame and the converter tool
-# over what they wrote, with no corpus variable set. The script builds the default set itself.
+# Every declared example builds, then the examples that need no frame and `astroframe convert`
+# over what they wrote, with no corpus variable set. The script builds the default sets itself, the
+# command's included, which needs a C compiler.
 cargo build --locked --examples
 tools/run-examples.sh --synthetic
 
@@ -121,7 +123,7 @@ cargo test --locked --test fuzz_replay
 # reference written `[23]` reads to rustdoc as a link to an item named `23`.
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 
-# The `libzstd` lane, the only commands that need a C compiler. The packages under `zstd`,
+# The `libzstd` lane, which needs a C compiler. The packages under `zstd`,
 # every target and build edges included, must be exactly `cc cfg-if find-msvc-tools getrandom
 # jobserver libc pkg-config r-efi shlex zstd zstd-safe zstd-sys`, and the default graph must
 # print nothing for the last command.
@@ -165,6 +167,7 @@ rustup toolchain install 1.88 --profile minimal
 RT=~/.rustup/toolchains/1.88-$(rustc -vV | sed -n 's/^host: //p')/bin
 RUSTC=$RT/rustc $RT/cargo check --locked --all-targets
 RUSTC=$RT/rustc $RT/cargo check --locked --manifest-path ffi/Cargo.toml
+RUSTC=$RT/rustc $RT/cargo check --locked --manifest-path cli/Cargo.toml
 
 # The `targets` lane: the exhaustive numeric tests and the in-memory round trips on the
 # architectures nothing else runs. `wasm32-unknown-unknown` has no clock and no runner, so it is
@@ -190,13 +193,20 @@ PATH=$NT:$PATH cargo fuzz run <target>
 
 cargo deny --all-features check licenses
 cargo deny --manifest-path ffi/Cargo.toml --config deny.toml check licenses
+cargo deny --manifest-path cli/Cargo.toml --config deny.toml check licenses
+
+# The `cli` lane, for the `astroframe` command, with its zstd encoder and without it. On Windows
+# the tests also run it from `cmd` and PowerShell.
+(cd cli && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings \
+  && cargo clippy --locked --all-targets --no-default-features -- -D warnings \
+  && cargo test --locked && cargo test --locked --no-default-features)
 
 # The `ffi` lane, for the C and C++ interface. It needs a C++17 compiler, CMake and Python 3.
 # `check_coverage.py` fails when the crate has a public item the C interface has no place for:
 # carry it in `ffi/src`, or say in `ffi/core-map.txt` why it does not cross. `package.py`
 # builds the archive a user would download and runs the C++ tests against the unpacked copy.
-# `compare-examples.sh` and `compare-convert.sh` run the Rust and C++ examples side by side,
-# over any frames they are given.
+# `compare-examples.sh` runs the Rust and C++ examples side by side, and `compare-convert.sh`
+# `astroframe convert` and the C++ converter, over any frames they are given.
 (cd ffi && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings \
   && cargo clippy --locked --features libzstd -- -D warnings \
   && RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps \
@@ -216,7 +226,7 @@ cargo package --locked
 cargo test --release --test peak_memory_resident -- --ignored --nocapture
 
 # The write side's resident-memory form of *Peak write memory meets the stated target*, under
-# the same terms: the 25 MP frame converted as the converter tool converts it, to FITS, to
+# the same terms: the 25 MP frame converted as `astroframe convert` converts it, to FITS, to
 # plain XISF and to shuffled zstd XISF. The zstd half needs `libzstd` and says when it skips.
 cargo test --release --features libzstd --test peak_memory_resident_write -- --ignored --nocapture
 ```
