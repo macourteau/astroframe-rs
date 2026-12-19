@@ -31,3 +31,13 @@
 | 29 | CI builds the packages on pull requests that touch `cli/` or the packaging, and not on `main` | implement, step 4 | Six builds are too many for every change |
 | 30 | The packages name `security@macourteau.dev` as their maintainer | implement, step 4 | `SECURITY.md` already publishes it |
 | 31 | The command's releases have a switch of their own, not `RELEASE_ENABLED` | implement, step 5 | That one is on for the library, so merging `cli/` would start a release |
+| 32 | The release's switch is the variable `CLI_RELEASE_ENABLED`; a run started by hand is a trial unless `publish` is chosen | implement, step 5 | Merging the workflow releases nothing |
+| 33 | A version counts as published by this run when the checksum on crates.io is that of the run's `.crate`; without that file, when the published crate records this commit | implement, step 5 | It tells this package from another commit's |
+| 34 | "Re-run all jobs" drops a run's files, so after crates.io it builds nothing and finishes from the draft | implement, step 5 | Building again could give other bytes than those published |
+| 35 | Steps 5 to 7 are one job | implement, step 5 | Each checks again what the one before it left |
+| 36 | The `.crate` is attached to the GitHub release as well | implement, step 5 | It ties the draft to the published package. One more public file than the design's table lists |
+| 37 | The trial makes attestations, which are public | implement, step 5 | The design attests in step 4, before anything is published |
+| 38 | The winget pull request is made with GitHub's API from manifests kept here, under the identifier `macourteau.astroframe` | implement, step 5 | No third-party tool sees that token |
+| 39 | A resumed release never takes a channel back to an earlier version | implement, step 5 | A later release may be out by then |
+| 40 | Run files are kept for 45 days, since GitHub allows re-runs for 30 | implement, step 5 | A resumed run needs them |
+| 41 | jsign is pinned by checksum (7.7), which Dependabot cannot update | implement, step 5 | It is listed under what to update by hand in `docs/releasing-the-command.md` |
