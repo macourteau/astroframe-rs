@@ -113,8 +113,10 @@ def update_repository(channel, remote, branch, key, files, version, held_version
         private.write_text(key.strip() + "\n")
         environment = {
             **os.environ,
-            "GIT_SSH_COMMAND": f"ssh -i '{private}' -o IdentitiesOnly=yes -o IdentityAgent=none "
-            f"-o StrictHostKeyChecking=yes -o UserKnownHostsFile='{scratch / 'known_hosts'}'",
+            # This key and these host keys alone, whatever the machine is set up with.
+            "GIT_SSH_COMMAND": f"ssh -F none -i '{private}' -o IdentitiesOnly=yes "
+            f"-o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none "
+            f"-o UserKnownHostsFile='{scratch / 'known_hosts'}'",
             **{f"GIT_{who}_NAME": "github-actions[bot]" for who in ("AUTHOR", "COMMITTER")},
             **{
                 f"GIT_{who}_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com"

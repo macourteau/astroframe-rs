@@ -240,8 +240,10 @@ class World:
                 sha = self.refs.get(f"{repository}/heads/{branch}")
                 return {"object": {"sha": sha}} if sha else None
             case ["POST", "git", "refs"]:
-                name = fields["ref"].removeprefix("refs/")
-                return self.change("branch", lambda: self.refs.update({f"{repository}/{name}": fields["sha"]}) or {})  # fmt: skip
+                name = f"{repository}/{fields['ref'].removeprefix('refs/')}"
+                if name in self.refs:
+                    raise Refused("Reference already exists")
+                return self.change("branch", lambda: self.refs.update({name: fields["sha"]}) or {})
             case ["PATCH", "git", "refs", "heads", branch]:
                 return self.change("branch", lambda: self.refs.update({f"{repository}/heads/{branch}": fields["sha"]}) or {})  # fmt: skip
             case ["GET", "git", "commits", sha]:

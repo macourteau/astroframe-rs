@@ -447,6 +447,16 @@ class Steps(Case):
         self.refuses("there is no complete release", release.publish)
         self.assertEqual(self.world.tags, {})
 
+    def test_a_draft_that_would_tag_another_commit(self):
+        """Its files are right, and its crate is out."""
+        self.does(release.draft, self.files)
+        self.world.crates[VERSION] = (self.files / CRATE).read_bytes()
+        self.world.releases[0]["target_commitish"] = OTHER
+        self.refuses("was not published from the files", release.draft)
+        self.does(release.draft, self.files)
+        self.does(release.publish)
+        self.assertEqual(self.world.tags, {TAG: COMMIT})
+
     def test_a_lost_draft(self):
         """Its crate is out and its files are gone with the run's."""
         self.world.crates[VERSION] = (self.files / CRATE).read_bytes()

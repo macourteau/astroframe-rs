@@ -145,6 +145,7 @@ class WindowsSignature(Checks):
     def test_signed_by_somebody_else(self):
         for name, subject in [
             ("other", "/C=CA/O=Somebody Else/CN=Somebody Else"),
+            ("organization", "/C=CA/O=Somebody Else/CN=Marc-Antoine Courteau"),
             ("longer", "/C=CA/O=Marc-Antoine Courteau/CN=Not Marc-Antoine Courteau"),
             ("comma", "/C=CA/CN=Marc-Antoine Courteau,O=Marc-Antoine Courteau,"),
         ]:
