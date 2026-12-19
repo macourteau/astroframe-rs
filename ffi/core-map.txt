@@ -1,0 +1,175 @@
+# How each public item of the Rust crate crosses to C, where the names do not say it themselves.
+# `tools/check_coverage.py` reads this, matches what it can by name, and fails on an item that
+# neither a name nor a line here accounts for.
+#
+#   Type = af_x af_y         the members of Type are looked for in these, beside `af_type`
+#   Type::item = af_x        the item is this function, enumerator, struct or `struct.field`
+#   Type::item: reason       the item does not cross, and why
+#
+# `*` stands for any type, or for every item of one. Use it only where an item added later would
+# be accounted for by the same words.
+
+# ------------------------------------------------------------- types under another name
+
+Error = af_status
+Error::is_io = AF_STATUS_IO
+Error::is_invalid_request = AF_STATUS_INVALID_REQUEST
+Error::decline_class: the class is the status
+DeclineClass = af_status
+DeclineReason::class = af_header_info.declined
+DeclineReason::reason = af_header_info.decline_reason
+Result: a status and an `af_error`
+
+Bounds = af_bounds_state
+Bounds::Unavailable = AF_BOUNDS_STATE_NO_FORMAT_DEFAULT AF_BOUNDS_STATE_INVALID_DECLARED
+BoundsUnavailable = af_bounds_state
+Header = af_image_attributes
+Header::bounds = af_header_info.bounds_state af_image_attributes.bounds_lo af_header_info.bounds_declared
+Header::image_id = af_image_attributes.id
+Header::image_uuid = af_image_attributes.uuid
+Header::decline_reason = af_header_info.declined
+Header::keywords = af_header_keyword_count af_header_keyword
+Header::keyword = af_header_find_keyword
+Header::properties = af_header_property_count af_header_property
+Header::property = af_header_find_property
+Header::cfa = af_image_attributes.cfa_pattern
+Header::resolution = af_image_attributes.has_resolution
+
+Keyword::value_kind = af_keyword.kind
+Keyword::string = AF_VALUE_KIND_CHARACTER_STRING
+Keyword::literal = AF_VALUE_KIND_OTHER
+Keyword::commentary = AF_VALUE_KIND_COMMENTARY
+Property::property_type = af_property.type_name
+Property::value = af_property.kind
+Property::block = AF_PROPERTY_VALUE_KIND_BYTES
+PropertyBlock = af_property
+PropertyValue = af_property_value_kind
+PropertyValue::Unavailable = AF_PROPERTY_VALUE_KIND_UNAVAILABLE_EXTERNAL AF_PROPERTY_VALUE_KIND_UNAVAILABLE_INVALID
+PropertyValue::as_block = AF_PROPERTY_VALUE_KIND_BLOCK
+PropertyValue::as_bytes = af_property.bytes
+PropertyUnavailable::External = AF_PROPERTY_VALUE_KIND_UNAVAILABLE_EXTERNAL
+PropertyUnavailable::InvalidDeclared = AF_PROPERTY_VALUE_KIND_UNAVAILABLE_INVALID
+BlockBytes = af_property
+BlockBytes::as_slice = af_property.bytes
+BlockDimensions = af_dimensions
+Cfa::pattern = af_image_attributes.cfa_pattern
+Cfa::width = af_image_attributes.cfa_width
+Cfa::height = af_image_attributes.cfa_height
+Cfa::name = af_image_attributes.cfa_name
+Cfa::with_name = af_image_attributes.cfa_name
+Resolution::horizontal = af_image_attributes.resolution_horizontal
+Resolution::vertical = af_image_attributes.resolution_vertical
+Resolution::unit = af_image_attributes.resolution_unit
+DisplayFunction::* = af_image_attributes.display_function
+DisplayChannels::* = af_image_attributes.display_function
+
+Sample::widen: a sample crosses as it is
+Samples = af_sample_format
+SampleSlice = af_sample_format af_samples
+SampleSlice::try_as = af_samples.data
+SampleRange::lo = af_normalizer_range
+SampleRange::hi = af_normalizer_range
+SampleRange::reciprocal: derived from the range
+SampleRange::unsigned_default: derived from the sample type
+Scaling::Fits = af_scaling.present
+Normalizer::scaling: the caller gave it, or the header states it
+Normalizer::normalize = af_normalizer_apply
+Normalizer::normalize_into = af_normalizer_apply
+
+DecodeOptions::open = af_reader_open
+DecodeOptions::sequential = af_reader_open_source
+DecodeOptions::seekable = af_reader_open_source
+Reader::sequential = af_reader_open_source
+Reader::seekable = af_reader_open_source
+Reader::limits: the caller gave them
+Reader::options: the caller gave them
+Reader::read_property_blocks = af_document_fetch_properties af_image_fetch_properties
+Reader::chunks = af_reader_start_chunks
+Reader::for_each_chunk = af_reader_next_chunk
+Reader::read_samples_into_slice = af_reader_read_samples_into
+Reader::read_samples = af_reader_read_samples_into
+Reader::read_image = af_reader_read_image_into
+Chunk::range = af_chunk.offset
+Chunk::normalize_into = af_normalizer_apply
+Chunks::next_chunk = af_reader_next_chunk
+Image::*: the caller holds the header and the buffer
+
+Document::from_header = af_document_push_header
+Document::push = af_document_push_image
+Document::images = af_document_image_count af_document_image
+Document::images_mut = af_document_image_mut
+Document::keywords = af_document_keyword_count af_document_keyword
+Document::keywords_mut = af_document_insert_keyword af_document_remove_keyword
+Document::properties = af_document_property_count af_document_property
+Document::properties_mut = af_document_insert_property af_document_remove_property
+ImageSpec = af_image_info af_image_attributes
+ImageSpec::bounds = af_image_attributes.has_bounds
+ImageSpec::cfa = af_image_attributes.cfa_pattern
+ImageSpec::resolution = af_image_attributes.has_resolution
+ImageSpec::new = af_document_push_image
+ImageSpec::from_header = af_document_push_header
+ImageSpec::with_fits_scaling = af_image_set_fits_scaling
+ImageSpec::with_feed_order = af_image_set_feed_order
+ImageSpec::with_sample_format = af_image_set_sample_format
+ImageSpec::keywords = af_image_keyword_count af_image_keyword
+ImageSpec::keywords_mut = af_image_insert_keyword af_image_remove_keyword
+ImageSpec::properties = af_image_property_count af_image_property
+ImageSpec::properties_mut = af_image_insert_property af_image_remove_property
+
+WriteOptions = af_write_settings af_options
+WriteOptions::creation_time = af_write_settings.creation_time_seconds af_write_settings.creation_time_nanoseconds
+WriteOptions::with_creation_time = af_write_settings.has_creation_time
+WriteOptions::with_metadata_converter = af_options_add_metadata_converter
+WriteOptions::with_sample_converter = af_options_add_sample_converter
+WriteOptions::write = af_options_plan af_plan_open_sink
+WriteOptions::write_file = af_options_plan af_plan_open_file
+WritePlan = af_plan af_report_info
+WritePlan::sequential = af_plan_open_sink
+WritePlan::seekable = af_plan_open_sink
+WritePlan::create = af_plan_open_file
+WriteReport = af_report_info
+WriteReport::findings = af_report_info.finding_count af_report_finding
+WriteReport::images = af_report_info.image_count af_report_image
+Writer::with_observer = af_plan_open_file af_plan_open_sink
+Writer::is_seekable: the caller chose the sink
+Residency = af_residency_kind
+Residency::bytes = af_plan_residency
+Conversion::unchanged: what an untouched `af_conversion` means
+Conversion::with_bounds = af_conversion_set_bounds
+ConvertContext::target = af_convert_metadata
+SampleConverter::normalize = AF_BUILTIN_CONVERTER_NORMALIZE
+SampleConverter::physical_f32 = AF_BUILTIN_CONVERTER_PHYSICAL_F32
+SampleConverter::physical_f64 = AF_BUILTIN_CONVERTER_PHYSICAL_F64
+SampleConverter::where_refused = af_options_add_sample_converter af_options_add_builtin_converter
+SampleObserver = af_observer
+SampleRun = af_run
+SampleRun::range = af_run.offset
+
+# ---------------------------------------------------------------- what C does without
+
+*::as_str: a display name, which the C++ wrapper or the caller supplies
+*::new: a C struct is filled in, or the function that takes the parts makes the object
+*::is_empty: the length says it
+*::geometry: width, height and channels cross on their own
+Geometry::*: as above
+SampleFormat::bytes: known for each of the nine formats
+SampleFormat::is_integer: known for each of the nine formats
+SampleSlice::iter_f64: a loop over the samples in their own type
+Samples::zeroed: the caller allocates
+Samples::as_slice: the caller allocates
+Keywords::*: the functions of the header, document or image it belongs to
+Properties::*: the functions of the header, document or image it belongs to
+KeywordIter: an index does it
+PropertyIter: an index does it
+F64Iter: a loop over the samples in their own type
+NoObserver: a null observer
+Source: `af_source`, whose `seek` may be null
+Seekable: `af_source`, whose `seek` may be null
+Sequential: `af_source`, whose `seek` may be null
+
+# Open lists: the file's own text crosses, so a variant added later crosses too.
+ImageType::*: as text
+Orientation::*: as text
+RowOrder::*: as text
+PropertyType::*: as text
+ResolutionUnit::*: as text

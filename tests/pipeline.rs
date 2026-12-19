@@ -1061,6 +1061,32 @@ fn fits_integer_scaling_outside_the_unsigned_convention_refuses_normalized_outpu
     }
 }
 
+/// `read_samples_into_slice` fills memory the caller owns with what `read_samples` returns, and
+/// refuses a destination of another type or length as `read_samples_into` does.
+#[test]
+fn a_typed_slice_receives_the_native_samples() {
+    let data = levels(32);
+    let bytes = xisf_uncompressed(8, 4, 1, &data);
+    let mut reader = Reader::seekable(Cursor::new(bytes)).expect("construct");
+    first_image(&mut reader);
+
+    // A part of a larger allocation, which a `Samples` cannot lend.
+    let mut held = [7u16; 34];
+    reader
+        .read_samples_into_slice(&mut held[1..33])
+        .expect("the matching type and length decode");
+    assert_eq!(held[1..33], data[..]);
+    assert_eq!((held[0], held[33]), (7, 7), "nothing outside the slice");
+
+    for refused in [
+        reader.read_samples_into_slice(&mut [0i16; 32]),
+        reader.read_samples_into_slice(&mut [0u16; 31]),
+        reader.read_samples_into_slice(&mut [0u16; 33]),
+    ] {
+        assert_eq!(kind(&refused.expect_err("misuse")), "InvalidRequest");
+    }
+}
+
 // ================================================================== sources and images
 
 /// Criterion *Multi-image and source-mode behaviour*, source-mode half: `open`, `sequential`

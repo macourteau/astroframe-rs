@@ -15,7 +15,7 @@
 //! because the first has walked past them; on a pipe the caller holds or spools them.
 //!
 //! The residency the plan promises is printed for both kinds of sink before anything is written.
-//! The copy goes to a discarding sink unless a path is given.
+//! The copy goes to a discarding sink unless a path is given, which must not exist yet.
 //!
 //! ```text
 //! cargo run --release --example 10_streamed_copy -- frame.fits
@@ -25,6 +25,7 @@
 use astroframe::{
     Cause, Document, Effect, Reader, SinkKind, Source, Supply, WriteOptions, WriteReport, Writer,
 };
+use std::fs::File;
 use std::io::Write;
 
 fn main() -> astroframe::Result<()> {
@@ -84,11 +85,13 @@ fn main() -> astroframe::Result<()> {
     }
 
     // Pass two: a second reader for the pixels. The writer is generic in its sink, so one copy
-    // loop serves a discarding sink and a file.
+    // loop serves a discarding sink and a file. `create_new` refuses a file that exists, where
+    // `plan.create` would truncate it: the output may be the very frame being read. A refused
+    // plan takes the other arm, whose opener returns the refusal, so it leaves no file behind.
     let pixels = Reader::open(&frame)?;
     let report = match out {
-        Some(path) => copy(pixels, plan.create(path)?)?,
-        None => copy(pixels, plan.sequential(std::io::sink())?)?,
+        Some(path) if !plan.is_refused() => copy(pixels, plan.seekable(File::create_new(path)?)?)?,
+        _ => copy(pixels, plan.sequential(std::io::sink())?)?,
     };
     summarize(&report);
     Ok(())

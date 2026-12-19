@@ -234,6 +234,7 @@ jobs:
       # The default set: the `libzstd` call site is a few lines against a crate declaring
       # 1.64, and is not checked on the floor.
       - run: cargo check --locked --all-targets
+      - run: cargo check --locked --manifest-path ffi/Cargo.toml
 
   targets:
     name: ${{ matrix.target }}
@@ -316,6 +317,8 @@ jobs:
       # Advisories are checked on the weekly schedule rather than here, so a fresh RUSTSEC
       # advisory against a transitive dependency does not turn an unrelated push red.
       - run: cargo deny --all-features check licenses
+      # `ffi/` is a workspace of its own. `deny.toml` turns every feature on for it too.
+      - run: cargo deny --manifest-path ffi/Cargo.toml --config deny.toml check licenses
       - name: Both licence files ship, and the manifest declares the pair
         run: |
           set -eu
@@ -324,6 +327,92 @@ jobs:
           grep -qE '^license[[:space:]]*=[[:space:]]*"MIT OR Apache-2.0"' Cargo.toml \
             || { echo 'Cargo.toml must declare license = "MIT OR Apache-2.0"' >&2; exit 1; }
           echo "both licence files ship and the manifest declares the pair"
+
+  # The C and C++ interface, a crate of its own because it needs `unsafe`. Each system builds the
+  # package a user would download and runs the boundary tests against the unpacked copy; what
+  # does not depend on the system runs on Linux alone.
+  ffi:
+    name: C interface (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: ffi
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            ffi
+      - name: Lint
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --features libzstd -- -D warnings
+          cargo doc --locked --no-deps
+      - name: Every public item of the crate has its place in the C interface
+        if: runner.os == 'Linux'
+        run: python3 tools/check_coverage.py
+      # The packages carry a copy of the crate and release only under a version of their own, so
+      # without this a fix released to Rust callers would not reach C and C++ ones.
+      - name: A release of the crate comes with one of the C interface
+        if: runner.os == 'Linux'
+        run: |
+          core() { grep -A1 '^name = "astroframe"$' | sed -n 's/^version = "\(.*\)"$/\1/p'; }
+          tag="ffi-v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          status=0
+          git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null || status=$?
+          # 2 is `ls-remote` finding no such tag; anything else is a failure to look.
+          if [ "$status" = 2 ]; then echo "$tag is not released yet"; exit 0; fi
+          [ "$status" = 0 ] || exit "$status"
+          git fetch --quiet --depth 1 origin "refs/tags/$tag"
+          released="$(git show FETCH_HEAD:ffi/Cargo.lock | core)"
+          current="$(core < Cargo.lock)"
+          [ -n "$released" ] && [ -n "$current" ] || { echo "no astroframe version in ffi/Cargo.lock" >&2; exit 1; }
+          if [ "$released" != "$current" ]; then
+            echo "$tag was released with astroframe $released, and this tree has $current:" >&2
+            echo "raise the version in ffi/Cargo.toml" >&2
+            exit 1
+          fi
+          echo "$tag carries astroframe $current"
+      # It checks that the header matches the source before anything else.
+      - name: Package, and test the package
+        run: python3 tools/package.py
+      - name: Examples, from source
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
+      - name: The C++ tests under sanitizers
+        if: runner.os == 'Linux'
+        run: |
+          # As C++20 here, where CMake asks for C++17.
+          for test in boundary mapping; do
+            c++ -std=c++20 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude \
+              "tests/$test.cpp" target/package/release/libastroframe_ffi.a -o "build/${test}_sanitized"
+            "build/${test}_sanitized"
+          done
+      - name: The C++ examples do what the Rust ones do
+        if: runner.os == 'Linux'
+        run: |
+          (cd .. && cargo build --release --locked --examples)
+          frames="$(mktemp -d)"
+          build/08_write_image "$frames/08"
+          build/12_multi_image "$frames/12"
+          build/13_xisf_codecs "$frames/13"
+          find "$frames" -type f -print0 | xargs -0 tools/compare-examples.sh
+          find "$frames" -type f -print0 | xargs -0 tools/compare-convert.sh
 
   greps:
     name: Grep-shaped criteria
@@ -466,7 +555,7 @@ jobs:
           # that matches the line defining it fails on itself, which leaves deleting the check
           # as the only way to make the lane green. The bracket changes what the pattern reads
           # like and nothing about what it matches.
-          hits="$(git ls-files 'src/*' 'tests/*' 'docs/*' 'examples/*' '.github/*' 'tools/*' 'fuzz/*' '*.toml' '*.md' \
+          hits="$(git ls-files 'src/*' 'tests/*' 'docs/*' 'examples/*' '.github/*' 'tools/*' 'fuzz/*' 'ffi/*' '*.toml' '*.md' \
                   | xargs grep -nE '[A-Z]:\\|/[U]sers/|/[h]ome/[a-z]' || true)"
           [ -z "$hits" ] || { echo "$hits"; fail "a machine-local absolute path is committed"; }
 
@@ -762,7 +851,7 @@ jobs:
   ci-ok:
     name: CI
     runs-on: ubuntu-latest
-    needs: [build-test, build, libzstd, msrv, targets, deny, greps, deps-greps, tag-matches-manifest]
+    needs: [build-test, build, libzstd, msrv, targets, deny, ffi, greps, deps-greps, tag-matches-manifest]
     if: always()
     steps:
       - name: Fail unless every job succeeded or was deliberately skipped

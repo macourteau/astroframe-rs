@@ -1,6 +1,6 @@
 [package]
 name = "astroframe"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -28,6 +28,7 @@ exclude = [
     "/CLAUDE.md",
     "/deny.toml",
     "/docs",
+    "/ffi",
     "/fuzz",
     "/reference",
     "/test-data",

@@ -1,0 +1,101 @@
+name: Release C interface
+
+# The prebuilt packages of `ffi/`, attached to a GitHub release. As in `release.yml` the version in
+# the manifest is the trigger, and its tag is `ffi-v$version`. Run by hand, or before
+# FFI_RELEASE_ENABLED is set, it builds and tests the packages, keeps them as workflow artifacts
+# and releases nothing.
+on:
+  push:
+    branches: [main]
+    paths:
+      - ffi/Cargo.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-ffi
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write       # sign the attestation
+      attestations: write   # store it
+    strategy:
+      matrix:
+        # The oldest Ubuntu offered, because its glibc (2.35) is the oldest the package runs on.
+        os:
+          - ubuntu-22.04
+          - ubuntu-22.04-arm
+          - macos-latest
+          - macos-15-intel
+          - windows-latest
+          - windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98
+      - name: Package, and test the package
+        working-directory: ffi
+        run: python3 tools/package.py
+      # `gh attestation verify` then tells a package built here from any other file.
+      - uses: actions/attest-build-provenance@v4
+        if: github.event_name == 'push'
+        with:
+          subject-path: ffi/dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.os }}
+          path: ffi/dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Tag and release
+    needs: package
+    if: github.event_name == 'push' && vars.FFI_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # create the tag and the release
+    defaults:
+      run:
+        working-directory: ffi
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Has this version been tagged already?
+        id: v
+        run: |
+          set -eu
+          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          [ -n "$version" ] || { echo "could not read version from ffi/Cargo.toml" >&2; exit 1; }
+          echo "tag=ffi-v$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/ffi-v$version" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v8
+        if: steps.v.outputs.exists == 'false'
+        with:
+          path: ffi/dist
+          merge-multiple: true
+      # `gh` uploads to a draft and tags when it publishes it, so a failed run leaves no tag and can
+      # be run again.
+      - name: Tag, and attach the packages
+        if: steps.v.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -eu
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
+          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "astroframe-ffi ${TAG#ffi-v}" \
+            --notes "Prebuilt libraries for the unstable C and C++ interface. See ffi/README.md." \
+            dist/*.tar.gz dist/SHA256SUMS

@@ -515,6 +515,21 @@ mod over_a_frame {
         assert!(stdout("10_streamed_copy", &[&frame]).contains("bytes written"));
     }
 
+    /// The copy never opens a file that exists: given its own input as the output, it fails and
+    /// the frame keeps its bytes.
+    #[test]
+    fn streamed_copy_refuses_to_overwrite_its_input() {
+        let dir = Dir::new("10_same");
+        let frame = dir.join("frame.fits");
+        std::fs::write(&frame, fits_frame()).expect("writes");
+        let run = Command::new(example("10_streamed_copy"))
+            .args([&frame, &frame])
+            .output()
+            .expect("runs");
+        assert_eq!(run.status.code(), Some(1));
+        assert!(std::fs::read(&frame).expect("reads") == fits_frame());
+    }
+
     /// A block-valued property is fetched before the plan is made, so the copy carries its
     /// bytes: the properties' reread is the source's.
     #[test]

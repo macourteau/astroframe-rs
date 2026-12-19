@@ -1,0 +1,23 @@
+language = "C"
+include_guard = "ASTROFRAME_H"
+autogen_warning = "/* Generated from ffi/src by `cargo run --example generate_header`. Do not edit. */"
+cpp_compat = true
+documentation_style = "c99"
+style = "both"
+usize_is_size_t = true
+
+[enum]
+rename_variants = "QualifiedScreamingSnakeCase"
+
+# Enum values cross the boundary as `uint32_t`, so no function names these types, and one that is
+# missing here is missing from the header.
+[export]
+include = [
+  "af_format", "af_sample_format", "af_color_space", "af_pixel_storage", "af_bounds_state",
+  "af_granularity", "af_keyword_origin", "af_value_kind", "af_property_scope",
+  "af_property_value_kind", "af_dimensions", "af_byte_order", "af_equal_length_subblocks",
+  "af_feed_order", "af_conformance", "af_codec", "af_checksum", "af_block_location",
+  "af_fits_layout", "af_fits_string_padding", "af_subblocks", "af_effect", "af_cause",
+  "af_change", "af_subject", "af_sink_kind", "af_supply", "af_residency_kind",
+  "af_builtin_converter", "af_open_flags",
+]
