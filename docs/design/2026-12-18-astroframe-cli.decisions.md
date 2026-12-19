@@ -1,0 +1,13 @@
+| # | Decision | By | Why |
+|---|----------|----|-----|
+| 1 | Linux binaries target musl | design | Building on Ubuntu 22.04 needs glibc 2.35, which RHEL 9 (2.34) lacks. Check decode speed against a glibc build: musl's allocator is slower |
+| 2 | Native runners for all six targets, as `release-ffi.yml` uses | design | Artifacts are run where they were built |
+| 3 | macOS signing follows `subframe-selector-rs/scripts/sign-macos.sh`; GitHub secret names follow `frigate-viewer` | design | Proven on bare binaries; one naming scheme |
+| 4 | Windows signing follows `nina-backup/scripts/sign-windows.sh` (jsign on Linux), with `stellar-sync-agent`'s verifier | design | `nina-backup`'s own verifier accepts a forged signature, per the infra-bootstrap reference |
+| 5 | Hosted macOS runners | design | runnerd refuses public repositories |
+| 6 | The Entra credential's subject is read from this repository's `sub_claim_prefix` (immutable form is already on) | design | A subject copied from another repository fails at login |
+| 7 | `binstall` metadata names the `cli-v` tag | design | Its default looks for `v$version` |
+| 8 | The creator application is set through `with_creator_application` | design | The document states the behaviour; this is the library option for it |
+| 9 | AUR builds from source under the plain name | design | A `-bin` package can be added beside it |
+| 10 | The tap credential is a deploy key on the tap repository | design | Scoped to one repository; `asiair-commander` already uses deploy keys |
+| 11 | No ` (astroframe …)` suffix on the creator application | design | The library always writes its own name and version as `XISF:CreatorModule` |
