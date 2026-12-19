@@ -1126,7 +1126,7 @@ fn an_xisf_file_names_the_command_that_created_it() {
 fn a_frame_cannot_send_control_characters_to_the_terminal() {
     let dir = Dir::new("control");
     let bad = PropertyBlock::new(
-        "id=\"A:\u{9b}31m\" type=\"UI8Vector\" length=\"3\" \
+        "id=\"a:\u{9b}31m\" type=\"UI8Vector\" length=\"3\" \
          checksum=\"sha-1:0000000000000000000000000000000000000000\"",
         &[4, 5, 6],
         Stored::Attachment,
@@ -1144,10 +1144,10 @@ fn a_frame_cannot_send_control_characters_to_the_terminal() {
     let ran = convert(&[&frame, &skipped, &"--to", &"fits", &"-v"]);
     assert_eq!(ran.code, Some(1), "{ran}");
     assert!(
-        ran.err.contains(r"property A:\u{9b}31m is not carried"),
+        ran.err.contains(r"property a:\u{9b}31m is not carried"),
         "{ran}"
     );
-    assert!(ran.out.contains(r"property A:\u{9b}31m #0"), "{ran}");
+    assert!(ran.out.contains(r"property a:\u{9b}31m #0"), "{ran}");
     assert!(ran.err.contains("s.xisf: skipped"), "{ran}");
     let printed = format!("{}{}", ran.out, ran.err);
     assert!(

@@ -38,7 +38,7 @@ mod tests {
             Escaped(hostile).to_string(),
             r"a\u{1b}[2J\r\n\tb\u{7f}\u{9b}31m"
         );
-        let plain = r#"C:\frames "é" 漢字 'x'"#;
+        let plain = r#"a\b "é" 漢字 'x'"#;
         assert_eq!(Escaped(plain).to_string(), plain);
     }
 }
