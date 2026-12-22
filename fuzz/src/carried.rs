@@ -113,9 +113,9 @@ fn listed(finding: &Finding, keyword: &Keyword) -> bool {
 }
 
 /// Whether a `NotWritten` or `Altered` finding on an XISF copy is a row of the "still not
-/// carried" list: a string ending in a blank the source kept through a chain, a property value
-/// or a declared integer range the reader could not hand over, and an item holding a character
-/// outside `Char`.
+/// carried" list: a string ending in a blank the source kept through a chain, a commentary name
+/// whose value is white space other than the space, a property value or a declared integer range
+/// the reader could not hand over, and an item holding a character outside `Char`.
 fn listed_xisf(finding: &Finding) -> bool {
     if (finding.effect(), finding.cause()) == (Effect::NotWritten, Some(Cause::TargetFormat)) {
         match finding.subject() {
@@ -130,9 +130,18 @@ fn listed_xisf(finding: &Finding) -> bool {
     }
     match (finding.subject(), finding.effect(), finding.cause()) {
         (Subject::Keyword(k), Effect::Altered, Some(Cause::TargetFormat)) => {
-            // The reader trims every ASCII whitespace character, not the space alone.
-            k.value_kind() == ValueKind::CharacterString
-                && k.value().ends_with(|c: char| c.is_ascii_whitespace())
+            match k.value_kind() {
+                // The reader trims every ASCII whitespace character, not the space alone.
+                ValueKind::CharacterString => {
+                    k.value().ends_with(|c: char| c.is_ascii_whitespace())
+                }
+                // White space other than the space, trimmed to nothing: the empty value a copy
+                // states makes the keyword commentary.
+                ValueKind::Other => {
+                    matches!(k.name(), "" | "COMMENT" | "HISTORY") && k.value().is_empty()
+                }
+                _ => false,
+            }
         }
         (Subject::Property(_), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,
         (Subject::Attribute("bounds"), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,

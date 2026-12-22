@@ -968,6 +968,24 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
             )
             .build(),
     ));
+    // White space other than the space alone is no empty value, so these are kind `Other` with an
+    // empty text once trimmed. A copy writes `value=""`, which rereads as commentary.
+    seeds.push((
+        "xisf/copy-blank-commentary-value".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt8" {loc}>"#,
+                    r#"<FITSKeyword name="" value="&#9;" comment="blank name"/>"#,
+                    r#"<FITSKeyword name="COMMENT" value="&#9;" comment="c"/>"#,
+                    r#"<FITSKeyword name="HISTORY" value="&#10;" comment="h"/>"#,
+                    r#"<FITSKeyword name="EXPTIME" value="300" comment="s"/>"#,
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
     // A copy whose option bytes, its last before the final one read backwards, draw a zstd
     // block: creation time 0, no other-format settings, compression on, codec 2. The fuzz build
     // has no zstd encoder, and the copy is written with no codec rather than refused at 2b.
