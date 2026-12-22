@@ -424,8 +424,8 @@ mod diff {
         Continue,
     }
 
-    fn owned(keyword: &Keyword) -> Option<Owned> {
-        Some(match keyword.name().trim_ascii() {
+    fn owned(name: &str, kind: ValueKind) -> Option<Owned> {
+        Some(match name {
             "SIMPLE" => Owned::Simple,
             "XTENSION" => Owned::Xtension,
             "BITPIX" => Owned::Bitpix,
@@ -438,7 +438,7 @@ mod diff {
             "INHERIT" => Owned::Inherit,
             "CHECKSUM" | "DATASUM" => Owned::Sum,
             "END" => Owned::End,
-            "CONTINUE" if keyword.value_kind() != ValueKind::Commentary => Owned::Continue,
+            "CONTINUE" if kind != ValueKind::Commentary => Owned::Continue,
             name => {
                 let digits = name.strip_prefix("NAXIS")?;
                 let counter = (1..=3).contains(&digits.len())
@@ -447,6 +447,11 @@ mod diff {
                 return counter.then(|| Owned::NaxisN(digits.parse().expect("digits")));
             }
         })
+    }
+
+    /// [`owned`] on a FITS target, which knows a keyword by its exact name.
+    fn owned_card(k: &Keyword) -> Option<Owned> {
+        owned(k.name(), k.value_kind())
     }
 
     /// An integer as §4.2.3 spells one: an optional sign and decimal digits.
@@ -1231,7 +1236,8 @@ mod diff {
                     true => Loss::Restated,
                     false => Loss::Lost,
                 };
-                let judged = match (owned(k), p.scope) {
+                // The XISF reader reports a name trimmed, and the writer judges it as reported.
+                let judged = match (owned(k.name().trim_ascii(), k.value_kind()), p.scope) {
                     (Some(Owned::Sum), _) => Some(Loss::Restated),
                     (Some(Owned::Continue), _) => Some(Loss::Lost),
                     (Some(Owned::End), _) => None,
@@ -1315,12 +1321,12 @@ mod diff {
     ) {
         let rest: Vec<Tuple> = got
             .iter()
-            .filter(|k| owned(k).is_none())
+            .filter(|k| owned_card(k).is_none())
             .map(tuple)
             .collect();
         let mut at = 0;
         let mut extra = 0;
-        for p in list.iter().filter(|p| owned(p.keyword).is_none()) {
+        for p in list.iter().filter(|p| owned_card(p.keyword).is_none()) {
             let want = tuple(p.keyword);
             match rest[at..].iter().position(|t| *t == want) {
                 Some(k) => {
@@ -1347,7 +1353,9 @@ mod diff {
         let mut carded: Vec<&str> = Vec::new();
         for p in list {
             let k = p.keyword;
-            let Some(o) = owned(k) else { continue };
+            let Some(o) = owned_card(k) else {
+                continue;
+            };
             let name = k.name();
             let card = got.iter().find(|g| g.name() == name);
             let fact = |facts: &Facts| match facts.agrees(o, k) {
