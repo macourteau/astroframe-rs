@@ -755,6 +755,27 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
                 .data_f32(&[1.5, -0.0]),
         ]),
     ));
+    // The two cards no copy carries, where the reader still accepts the positions: `GROUPS = T`
+    // and a first `BLANK` that is no integer in a primary without data, and in the extension a
+    // `GROUPS = T` behind the one the reader consults.
+    seeds.push((
+        "fits/copy-groups-and-blank".into(),
+        common::file(&[
+            Hdu::primary()
+                .card("BITPIX", "8")
+                .card("NAXIS", "0")
+                .card("GROUPS", "T")
+                .card("BLANK", "1.5")
+                .commentary("HISTORY", "kept"),
+            Hdu::extension("IMAGE")
+                .image_2d(8, 2, 1)
+                .card("PCOUNT", "0")
+                .card("GCOUNT", "1")
+                .card("GROUPS", "F")
+                .card("GROUPS", "T")
+                .data_u8(&[1, 2]),
+        ]),
+    ));
     // The two shapes `copy_lenient` found, as `tests/fits_copy.rs` builds them: a name the
     // name field holds beside a comment its `HIERARCH` record does not, and a later `BLANK` the
     // reader does not consult.
@@ -1289,6 +1310,12 @@ fn write_seeds() -> Vec<(&'static str, String, Vec<u8>)> {
         "every-form-checksum".into(),
         cards(option(13, 1)),
     ));
+    // Names a trim would make the writer's own. A FITS target knows its keywords by exact name,
+    // so these are the caller's, under names no record holds.
+    let seed = keyword(defaults().byte(0).byte(0), 1, "\n\n\nDATASUM", "", None);
+    let seed = keyword(seed.byte(0), 1, " BITPIX", "8", None);
+    let seed = keyword(seed.byte(1), 0, "END ", "x", None).byte(1);
+    seeds.push(("write_fits_cards", "owned-names-with-blanks".into(), seed.0));
 
     // `write_xisf_text`: attributes stating text of every awkward shape, then tuples: each a
     // scope bit, a property bit, and the tuple.

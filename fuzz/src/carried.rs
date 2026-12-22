@@ -83,6 +83,20 @@ fn mandatory(name: &str) -> bool {
     ) || axis(name)
 }
 
+/// The two cards written under no setting, for which the reader declines an image position:
+/// `GROUPS = T`, wherever it stands, and a first `BLANK` that is neither a string nor an integer.
+/// An accepted position's own first `BLANK` is not that, so a copy meets one only among the
+/// document keywords, the cards of a primary without data.
+fn never_written(finding: &Finding, keyword: &Keyword) -> bool {
+    let value = keyword.value().trim();
+    keyword.value_kind() != ValueKind::CharacterString
+        && match keyword.name() {
+            "GROUPS" => value == "T",
+            "BLANK" => finding.image().is_none() && value.parse::<i64>().is_err(),
+            _ => false,
+        }
+}
+
 /// Whether a `NotWritten` or `Altered` finding on `keyword` is a row of the "still not carried"
 /// list, with that row's effect and cause.
 fn listed(finding: &Finding, keyword: &Keyword) -> bool {
@@ -95,11 +109,13 @@ fn listed(finding: &Finding, keyword: &Keyword) -> bool {
             structural(name) || matches!(name, "INHERIT" | "CHECKSUM" | "DATASUM")
         }
         // The comment of a mandatory card past fixed format; a comment holding U+FFFD that no
-        // record holds as UTF-8; an orphaned `CONTINUE` the record order would continue.
+        // record holds as UTF-8; an orphaned `CONTINUE` the record order would continue; a card
+        // written under no setting.
         (Effect::NotWritten, Some(Cause::TargetFormat)) => {
             mandatory(name)
                 || text(keyword.comment())
                 || (name == "CONTINUE" && keyword.value_kind() == ValueKind::Commentary)
+                || never_written(finding, keyword)
         }
         // Commentary holding U+FFFD that is split; a string ending in a blank the source kept
         // through a chain.
