@@ -354,6 +354,11 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
             let generated = finding.effect() == Effect::Note
                 && finding.cause() == Some(Cause::WriterOwned)
                 && matches!(finding.subject(), Subject::Property(_));
+            // The sums describe a FITS HDU's bytes, and are left out as `WriterOwned` notes.
+            let sum = finding.effect() == Effect::Note
+                && finding.cause() == Some(Cause::WriterOwned)
+                && matches!(finding.subject(), Subject::Keyword(k)
+                    if matches!(k.name(), "CHECKSUM" | "DATASUM"));
             let lost_here = matches!(finding.effect(), Effect::NotWritten | Effect::Altered);
             if lost_here {
                 assert!(
@@ -371,7 +376,9 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
                 {
                     bare_properties.push((finding.image(), p));
                 }
-                (Subject::Keyword(_), Some(p)) if lost_here => lost.push((finding.image(), p)),
+                (Subject::Keyword(_), Some(p)) if lost_here || sum => {
+                    lost.push((finding.image(), p));
+                }
                 (Subject::Property(_), Some(p)) if lost_here || generated => {
                     lost_properties.push((finding.image(), p));
                 }
