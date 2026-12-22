@@ -952,6 +952,22 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
             )
             .build(),
     ));
+    // The sums describe a FITS HDU's bytes, and an XISF copy leaves both out with a `Note`.
+    seeds.push((
+        "xisf/copy-fits-sums".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt8" {loc}>"#,
+                    r#"<FITSKeyword name="CHECKSUM" value="''" comment=""/>"#,
+                    r#"<FITSKeyword name="DATASUM" value="'0'" comment=""/>"#,
+                    r#"<FITSKeyword name="EXPTIME" value="300" comment="s"/>"#,
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
     // A copy whose option bytes, its last before the final one read backwards, draw a zstd
     // block: creation time 0, no other-format settings, compression on, codec 2. The fuzz build
     // has no zstd encoder, and the copy is written with no codec rather than refused at 2b.
