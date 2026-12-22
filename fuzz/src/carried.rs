@@ -130,7 +130,9 @@ fn listed_xisf(finding: &Finding) -> bool {
     }
     match (finding.subject(), finding.effect(), finding.cause()) {
         (Subject::Keyword(k), Effect::Altered, Some(Cause::TargetFormat)) => {
-            k.value_kind() == ValueKind::CharacterString && k.value().ends_with(' ')
+            // The reader trims every ASCII whitespace character, not the space alone.
+            k.value_kind() == ValueKind::CharacterString
+                && k.value().ends_with(|c: char| c.is_ascii_whitespace())
         }
         (Subject::Property(_), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,
         (Subject::Attribute("bounds"), Effect::NotWritten, Some(Cause::ValueUnavailable)) => true,

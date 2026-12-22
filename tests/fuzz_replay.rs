@@ -921,6 +921,37 @@ fn synthetic_seeds() -> Vec<(String, Vec<u8>)> {
             )
             .build(),
     ));
+    // Two losses on one keyword: a comment holding U+0001, and a string whose chain kept its
+    // trailing blanks. The plan has one difference finding, the comment's.
+    seeds.push((
+        "xisf/copy-non-char-comment-blank-tail".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt8" {loc}>"#,
+                    r#"<FITSKeyword name="LONG" value="'tail  &amp;'" comment=""/>"#,
+                    "<FITSKeyword name=\"CONTINUE\" value=\"''\" comment=\"c\u{1}\"/>",
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
+    // The trailing blank a chain kept is a tab, which the reader trims as it does a space.
+    seeds.push((
+        "xisf/copy-tab-tail".into(),
+        Unit::new()
+            .attached(
+                concat!(
+                    r#"<Image geometry="2:1:1" sampleFormat="UInt8" {loc}>"#,
+                    r#"<FITSKeyword name="LONG" value="'tail&#9;&amp;'" comment=""/>"#,
+                    r#"<FITSKeyword name="CONTINUE" value="''" comment=""/>"#,
+                    r#"</Image>"#
+                ),
+                vec![1, 2],
+            )
+            .build(),
+    ));
     // A copy whose option bytes, its last before the final one read backwards, draw a zstd
     // block: creation time 0, no other-format settings, compression on, codec 2. The fuzz build
     // has no zstd encoder, and the copy is written with no codec rather than refused at 2b.
@@ -1650,6 +1681,11 @@ fn copy_lenient_lane(name: &str, data: &[u8], tally: &mut Tally) {
             assert_eq!(left_out, 2, "{name}");
             tally.non_char += 1;
         }
+        // The keyword is written without its comment, so it is graded and not left out.
+        if name.ends_with("xisf-copy-non-char-comment-blank-tail") {
+            assert_eq!(left_out, 0, "{name}");
+            tally.non_char += 1;
+        }
     }
 }
 
@@ -1738,8 +1774,8 @@ fn every_seed_replays_within_the_fuzz_oracles_bound() {
             "the block rows' fixture did not reach a copy"
         );
         assert_eq!(
-            tally.non_char, 2,
-            "the fixtures of text outside Char were not both graded"
+            tally.non_char, 3,
+            "the fixtures of text outside Char were not all graded"
         );
         assert_eq!(tally.zstd_draw, 1, "the zstd-draw copy seed was not graded");
         assert!(tally.past_limits > 0, "the small-cap seed was not graded");

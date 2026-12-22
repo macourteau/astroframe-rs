@@ -454,9 +454,14 @@ pub fn check(data: &[u8], options: &DecodeOptions) -> Copied {
         };
         let as_kept = |scope: Option<usize>, at: usize, k: &Keyword| {
             let mut t = tuple(k);
-            // A `FITSKeyword` always states its comment, so one left out rereads empty.
+            // A `FITSKeyword` always states its comment, so one left out rereads empty. That is
+            // the keyword's one difference finding, so it also stands for the trailing blanks a
+            // chain kept, which one element does not carry.
             if bare_keywords.contains(&(scope, at)) {
                 t.3 = Some(String::new());
+                if t.2 == ValueKind::CharacterString {
+                    t.1.truncate(t.1.trim_ascii_end().len());
+                }
             }
             t
         };
