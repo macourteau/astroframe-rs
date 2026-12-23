@@ -1937,7 +1937,10 @@ Two keywords are written under no setting, because the reader declines the image
 that carries them. The first is `GROUPS` with the logical value `T`, which redefines a primary data
 unit as random groups (§6). The second is a `BLANK` whose kind is not `CharacterString` and whose
 value the reader's `lex_integer` does not read; that covers an empty value, a commentary record of
-that name and an integer past `i64` (§4.4.2.5). Both are `NotWritten`, `TargetFormat`. The names
+that name and an integer past `i64` (§4.4.2.5). Both are `NotWritten`, `TargetFormat`. `GROUPS = T`
+is left out even behind another `GROUPS`, where this reader does not consult it: software that takes
+the last of two cards would read the whole data unit as random groups, while a later `BLANK` bears
+only on which pixels are undefined, and is carried as an ordinary keyword. The names
 below are outside what the standard allows in an image HDU, and the reader gives none of them a
 meaning there. `Strict` leaves each out as `NotWritten`, `Conformance`. `Lenient` writes the card
 as text (§ Conformance → Rules the setting moves).
