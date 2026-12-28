@@ -284,6 +284,35 @@ fn quick_xml_resolves_only_the_five_predefined_entities_and_does_not_recurse() {
     assert_names("a declaration cannot define an entity", &e, "DOCTYPE");
 }
 
+/// What `quick-xml` refuses in a header is refused here with its reason, which its errors keep in
+/// their sources and not in their own text. U+FFFE and U+FFFF are outside XML's `Char`, so no
+/// reference may name them.
+#[test]
+fn what_the_parser_refuses_is_refused_with_its_reason() {
+    for (case, xml, reason) in [
+        (
+            "reference in an attribute",
+            r#"<Image geometry="2:2:1" sampleFormat="UInt16" id="&#xFFFE;"/>"#,
+            "0xFFFE",
+        ),
+        (
+            "reference in text",
+            r#"<Property id="A" type="String">&#65535;</Property>"#,
+            "0xFFFF",
+        ),
+        (
+            "attribute without a name",
+            r#"<Image geometry="2:2:1" sampleFormat="UInt16" =="1"/>"#,
+            "missing attribute name",
+        ),
+        ("mismatched end tag", "<a></b>", "`</b>`"),
+    ] {
+        let bytes = header_unit(xml);
+        let e = expect_at_construction(case, &bytes, Limits::default(), "Malformed");
+        assert_names(case, &e, reason);
+    }
+}
+
 /// § Hardening, row 4: *Element nesting depth — capped.*
 ///
 /// Go's parser skips unknown subtrees iteratively; a Rust parser that recurses can be made to

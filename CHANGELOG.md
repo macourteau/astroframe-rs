@@ -38,6 +38,20 @@ and whether a plan's verdict moved.**
 
 - The example `convert` is the `astroframe` command's `convert`, which installs without Rust. It is a
   crate of its own, `astroframe-cli`, so the package of this library no longer holds the example.
+- `quick-xml` 0.43, in the library, the C interface and the command. **This changes what is accepted**:
+  an XISF header is `Malformed` when it holds a character reference to U+FFFE or U+FFFF, which XML
+  does not allow, or an element with an attribute that has no name before its `=`. With
+  `attribute_value_bytes` raised above 10,000,000, so is a value longer than that which holds
+  `&lt;`, `&gt;`, `&quot;` or `&apos;`. For the command, a change to which inputs are refused is
+  breaking.
+
+**Decoded output** was compared over the 75 XISF units among the fuzz seeds and 2,000,000 mutated XISF
+headers, each read with `quick-xml` 0.42 and 0.43. Where both decode, headers and samples are equal.
+`tests/corpus_digests.rs`, run over the corpus with each, writes the same file: no sample moves, and
+no frame of it is refused that was read before.
+
+**No reread of written output moves and no plan's verdict moves.** No writing code changed, and
+`tests/write_matrix.rs` and `tests/write_validation.rs` pass as they stood at 0.5.1.
 
 ## [0.5.1] — 2026-12-18
 
