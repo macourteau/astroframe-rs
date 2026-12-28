@@ -2283,10 +2283,10 @@ syntax, not inherited from any consumer**:
 | --- | --- |
 | **let-chains under edition 2024** | **1.88** |
 | `ruzstd` 0.9 | 1.87 |
+| `quick-xml` 0.43 | 1.86 |
 | `sha1` 0.11, `sha2` 0.11, `sha3` 0.12 | 1.85 |
 | edition 2024 itself | 1.85 |
 | `lz4_flex` 0.14 | 1.81 |
-| `quick-xml` 0.41 | 1.79 |
 | `base64` 0.23, `thiserror` 2.0 | 1.71 |
 | `flate2` 1.1 | 1.67 |
 | `zstd` 0.14, `zstd-safe` 8.4, `zstd-sys` 2.2 (`libzstd` only) | 1.64 |

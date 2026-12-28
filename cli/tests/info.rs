@@ -655,6 +655,33 @@ fn a_value_appears_only_when_asked_for() {
     }
 }
 
+/// The number of an impossible character reference is the frame's text too. The XML parser names
+/// it in hexadecimal and in no quotes.
+#[test]
+fn the_number_of_a_character_reference_appears_only_when_asked_for() {
+    let dir = Dir::new("reference");
+    let property = r#"<Property id="P:A" type="String" value="&#45120000;"/>"#;
+    let text = r#"<Property id="P:A" type="String">&#45120000;</Property>"#;
+    for (name, inner) in [("attribute.xisf", property), ("text.xisf", text)] {
+        let frame = dir.put(name, &xisf_image(PLAIN, inner));
+        let shows = |ran: &Ran| {
+            let said = format!("{}{}", ran.out, ran.err).to_uppercase();
+            said.contains("45120000") || said.contains("2B07A00")
+        };
+        for json in [false, true] {
+            let mut args: Vec<&dyn AsRef<OsStr>> = vec![&frame];
+            if json {
+                args.push(&"--json");
+            }
+            let ran = info(&args);
+            assert!(!shows(&ran), "{name}: {ran}");
+            args.push(&"--metadata");
+            let ran = info(&args);
+            assert!(shows(&ran), "{name}: the reason names no number: {ran}");
+        }
+    }
+}
+
 /// Control characters in a frame's text are escaped in both forms. JSON itself leaves the ones at
 /// U+007F to U+009F alone, and parses them back from the escape.
 #[test]

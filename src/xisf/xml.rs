@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use quick_xml::escape::ParseCharRefError;
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 
@@ -219,9 +220,12 @@ pub(crate) fn parse(bytes: &[u8], limits: &Limits) -> Result<Doc> {
             // `geo\u{fffd}metry` yields an attribute nothing matches, and the file is then
             // declined for a `geometry` §11.5.1 makes mandatory on a file that carries one.
             quick_xml::Error::Encoding(_) => {
-                Error::malformed(format!("XISF header is not valid UTF-8: {e}"))
+                Error::malformed(format!("XISF header is not valid UTF-8: {}", explain(&e)))
             }
-            _ => Error::malformed(format!("XISF header is not well-formed XML: {e}")),
+            _ => Error::malformed(format!(
+                "XISF header is not well-formed XML: {}",
+                explain(&e)
+            )),
         })?;
 
         match event {
@@ -728,7 +732,10 @@ fn read_attributes(
         let value = attr
             .normalized_value(XmlVersion::Explicit1_0)
             .map_err(|e| {
-                Error::malformed(format!("XISF header attribute is not resolvable: {e}"))
+                Error::malformed(format!(
+                    "XISF header attribute is not resolvable: {}",
+                    explain(&e)
+                ))
             })?;
         let value = intern(arena, &[&value])?;
         // Duplicate attributes on one element are rejected rather than last-wins. The hash
@@ -749,6 +756,28 @@ fn read_attributes(
     Ok(out)
 }
 
+/// A parser error with its causes. `quick_xml::Error` displays only the class of the failure
+/// ("ill-formed XML"); what was wrong, and with which name, is in its sources.
+///
+/// What a reason quotes from the header is in quotes or backticks, which is how the
+/// `astroframe` command finds what to leave out. The parser puts its names in backticks and not
+/// the number of an impossible character reference, so that one is written here.
+fn explain(error: &quick_xml::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(error) = cause {
+        text.push_str(": ");
+        text.push_str(&match error.downcast_ref() {
+            Some(ParseCharRefError::InvalidCodepoint(n)) => {
+                format!("`{n}` is not a valid codepoint")
+            }
+            _ => error.to_string(),
+        });
+        cause = error.source();
+    }
+    text
+}
+
 /// Resolve one general or character reference.
 ///
 /// `quick_xml`'s default resolver handles only the five predefined XML entities and does not
@@ -758,7 +787,8 @@ fn read_attributes(
 fn resolve_entity(entity: &quick_xml::events::BytesRef<'_>) -> Result<String> {
     if let Some(c) = entity.resolve_char_ref().map_err(|e| {
         Error::malformed(format!(
-            "XISF header carries an invalid character reference: {e}"
+            "XISF header carries an invalid character reference: {}",
+            explain(&e)
         ))
     })? {
         return Ok(c.to_string());
