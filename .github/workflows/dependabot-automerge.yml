@@ -22,7 +22,7 @@ jobs:
         env:
           ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
           UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
-          PREVIOUS: ${{ steps.meta.outputs.previous-version }}
+          UPDATES: ${{ steps.meta.outputs.updated-dependencies-json }}
           NAMES: ${{ steps.meta.outputs.dependency-names }}
         run: |
           set -eu
@@ -52,12 +52,26 @@ jobs:
             # rather than as a list of per-dependency `ignore` rules: a list is silently
             # incomplete the moment a new 0.x dependency is added, and much of this crate's
             # graph is pre-1.0 by necessity.
-            major=${PREVIOUS%%.*}
-            if [ "$major" = "0" ] && [ "$UPDATE_TYPE" != "version-update:semver-patch" ]; then
-              reason="pre-1.0 minor of $PREVIOUS is a breaking change under Cargo's semantics"
+            #
+            # One crate's update has an entry per workspace, and the metadata can lack the
+            # previous version of all but the first. So every entry is read, by its new version
+            # (a minor bump from 0.x lands on 0.x), and an entry that does not say what it
+            # changes is held.
+            held=$(jq -rn 'env.UPDATES | fromjson |
+              if length == 0 then "an update without metadata" else
+                [.[]
+                 | select((.newVersion // "") == ""
+                     or ((.updateType // "") == "" and (.prevVersion // "") == "")
+                     or ((.newVersion | test("^v?0\\."))
+                         and .updateType != "version-update:semver-patch"))
+                 | "\(.dependencyName) to \(.newVersion // "")"]
+                | unique | join(", ")
+              end')
+            if [ -n "$held" ]; then
+              reason="$held: breaking under Cargo's semantics, or without the versions to tell"
             else
               verdict=merge
-              reason="$UPDATE_TYPE from $PREVIOUS"
+              reason="$UPDATE_TYPE of $NAMES"
             fi
           fi
 
