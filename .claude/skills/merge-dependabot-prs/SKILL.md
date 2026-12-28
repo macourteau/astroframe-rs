@@ -31,14 +31,14 @@ Classify each by head branch — the three kinds get different gates:
 
 | Head branch | What it can change | Gate |
 | --- | --- | --- |
-| `dependabot/cargo/…` | the library's own graph | purity gate, graph diff, CI |
-| `dependabot/cargo/fuzz/…` | the fuzz harness alone | the fuzz workspace still resolves |
+| `dependabot/cargo/…` | one crate, in every workspace that has it | by the lockfiles it edits: the root one, purity gate and graph diff; `fuzz/`, the fuzz workspace still resolves; CI for all |
 | `dependabot/github_actions/…` | workflows | CI |
 
 ## Per pull request
 
-**1. Shape.** `gh pr diff N --name-only`. A cargo bump touches `Cargo.toml` and `Cargo.lock`
-(or `fuzz/Cargo.lock`) and nothing else; an actions bump touches `.github/` and nothing else.
+**1. Shape.** `gh pr diff N --name-only`. A cargo bump touches the `Cargo.toml` and
+`Cargo.lock` of the root, `fuzz/`, `ffi/` and `cli/` and nothing else; an actions bump touches
+`.github/` and nothing else.
 Dependabot does not edit source. Anything outside that list is the end of the run — report it.
 
 Ask GitHub, not the local checkout. A `git diff origin/main...prN` reads whatever `origin/main`
@@ -52,7 +52,7 @@ git fetch origin pull/N/head:prN
 git worktree add /path/to/scratch/prN prN
 ```
 
-**3. Purity gate** — `dependabot/cargo/…` only. In the worktree:
+**3. Purity gate** — when the root `Cargo.lock` moved. In the worktree:
 
 ```sh
 tools/check-pure-rust.sh
@@ -61,7 +61,7 @@ tools/check-pure-rust.sh
 Non-zero exit means the update is not pure Rust. **Stop. Touch nothing** — no comment, no
 label, no close — and report the finding with the reach chain the script printed.
 
-**4. Graph diff** — same PR class. What entered or moved is not in the PR title:
+**4. Graph diff** — same condition. What entered or moved is not in the PR title:
 
 ```sh
 tools/check-pure-rust.sh --graph                    # on main
@@ -72,9 +72,9 @@ diff main-graph.txt head-graph.txt
 Report every line that moves. A transitive *minor* bump riding along under a patch-bump title
 is the thing this catches — `flate2` 1.1.9 → 1.1.10 carries `miniz_oxide` 0.8.9 → 0.9.1.
 
-**5. The fuzz workspace** — `dependabot/cargo/fuzz/…` only.
+**5. The fuzz workspace** — when `fuzz/Cargo.lock` moved.
 
-**Do not run the purity gate on it.** `libfuzzer-sys` builds libFuzzer through `cc`, so the
+**Do not run the purity gate inside `fuzz/`.** `libfuzzer-sys` builds libFuzzer through `cc`, so the
 workspace fails the gate by design; it is a development harness rather than something the
 crate ships, which is why `fuzz/Cargo.toml` is kept out of the parent workspace. **CI green
 says nothing here either** — no lane builds the fuzz workspace on a pull request, `heavy.yml`
@@ -132,7 +132,7 @@ up-to-date branch, so the first merge in a batch leaves every other open pull re
 `mergeStateStatus: BEHIND` — including ones touching a different lockfile, which cannot
 conflict and are held anyway. `BEHIND` is not a merge.
 
-Dependabot rebases on its own eventually. When it has not, move the branch:
+Dependabot rebases a branch that conflicts, not one that is only behind. Move that one:
 
 ```sh
 gh pr update-branch N
