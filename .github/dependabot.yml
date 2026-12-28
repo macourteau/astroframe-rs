@@ -1,51 +1,26 @@
 version: 2
 
 updates:
-  # Cargo is deliberately ungrouped. The automerge workflow withholds automerge from any
-  # pre-1.0 dependency's minor bump, and that decision reads `previous-version` from the
-  # update's metadata — which is not meaningful on a grouped pull request, where
-  # `update-type` is the highest change across the whole group. Grouping here would silently
-  # defeat the floor.
+  # One pull request per crate, across the four workspaces. `fuzz/`, `ffi/` and `cli/` have a
+  # lockfile each and depend on the library by path, so a bump that edits the root `Cargo.toml`
+  # is green only with all four lockfiles in it. Pull requests that edit the same files also
+  # conflict, and a conflict is what makes Dependabot rebase: `main` takes only up-to-date
+  # branches, and one that is merely behind would wait for a hand.
+  #
+  # Never group different crates: a crate held for review would hold the others with it.
   - package-ecosystem: cargo
-    directory: /
+    directories:
+      - /
+      - /fuzz
+      - /ffi
+      - /cli
     schedule:
       interval: weekly
       day: monday
     open-pull-requests-limit: 10
-    commit-message:
-      prefix: chore
-      include: scope
-
-  # `fuzz/` is its own workspace with its own lockfile, so the entry above does not reach it
-  # and an unlisted lockfile is one nothing updates. Ungrouped for the same reason.
-  - package-ecosystem: cargo
-    directory: /fuzz
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: chore
-      include: scope
-
-  # `ffi/` is a workspace of its own as well.
-  - package-ecosystem: cargo
-    directory: /ffi
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 5
-    commit-message:
-      prefix: chore
-      include: scope
-
-  # So is `cli/`, whose graph holds the argument parser and the libzstd encoder.
-  - package-ecosystem: cargo
-    directory: /cli
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 5
+    groups:
+      crate:
+        group-by: dependency-name
     commit-message:
       prefix: chore
       include: scope
